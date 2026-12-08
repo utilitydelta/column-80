@@ -1,16 +1,15 @@
 /**
- * `c80` — the thin CLI client. Phase 1 dispatches `verify` with zero LSP.
- * Phase 2 adds the `c80d` auto-spawn and `warm`/`status`/`stop`; phase 3 adds
- * `shape`. Keep this file a dispatcher: parsing and printing live here, real
- * work lives in `src/cli/commands/*`.
+ * `c80` — the thin CLI client. Dispatches `verify`, `shape`, `warm`, `status`,
+ * and `stop`, spawning `c80d` on demand for LSP-backed commands. Keep this file
+ * a dispatcher: parsing and printing live here, real work lives in
+ * `src/cli/commands/*`.
  */
 import * as fs from "fs";
 import * as path from "path";
 import { runVerify } from "./commands/verify";
 import { runStatus, runStop, runWarm } from "./commands/daemon";
 import { runShape } from "./commands/shape";
-import { CliCommand, CliEnvelope } from "./protocol";
-import { EXIT_REFUSAL } from "./protocol";
+import { CliCommand, CliEnvelope, EXIT_OK, EXIT_REFUSAL } from "./protocol";
 
 /** Epoch ms the process started (`performance.timeOrigin` is the Node process
  *  origin, before any bundle code ran), so `meta.coldStartMs` measures process
@@ -29,10 +28,13 @@ const USAGE = `c80 <command> [options]
 
 Commands:
   verify <file> [--remediate] [--json] [--wait-ready <ms>] [--no-wait]
-  shape <TypeName> [--file <path>|--lang <id>] [--budget <tokens>] [--json]
+  shape <TypeName> [--file <path>|--lang <id>] [--budget <tokens>] [--wait-ready <ms>] [--no-wait] [--json]
   warm [--root <dir>] [--lang <id>] [--json]
   status [--root <dir>] [--json]
-  stop [--root <dir>] [--json]`;
+  stop [--root <dir>] [--json]
+
+Options:
+  -h, --help  Show usage and exit`;
 
 function failure(command: CliCommand, message: string): CliEnvelope<never> {
   return {
@@ -41,6 +43,54 @@ function failure(command: CliCommand, message: string): CliEnvelope<never> {
     error: { code: "usage", message },
     meta: { workspaceRoot: realPath(process.cwd()), queryMs: 0, warnings: [] },
   };
+}
+
+function emitUsageError(command: CliCommand, message: string, json: boolean): void {
+  const env = failure(command, message);
+  if (json) {
+    process.stdout.write(`${JSON.stringify(env)}\n`);
+  } else {
+    process.stderr.write(`${message}\n`);
+  }
+  process.exitCode = EXIT_REFUSAL;
+}
+
+function parseValueOption(
+  rest: readonly string[],
+  index: number,
+  flagNames: readonly string[],
+): { flag: string; value: string; nextIndex: number } | { flag: string; error: string } | undefined {
+  const arg = rest[index];
+  for (const flag of flagNames) {
+    if (arg === flag) {
+      const value = rest[index + 1];
+      if (value === undefined || value.length === 0 || value.startsWith("--")) {
+        return { flag, error: `${flag} needs a value` };
+      }
+      return { flag, value, nextIndex: index + 1 };
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      const value = arg.slice(flag.length + 1);
+      if (value.length === 0) {
+        return { flag, error: `${flag} needs a value` };
+      }
+      return { flag, value, nextIndex: index };
+    }
+  }
+  return undefined;
+}
+
+function parseNonNegativeInt(raw: string): number | undefined {
+  if (!/^\d+$/.test(raw)) {
+    return undefined;
+  }
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+function parsePositiveInt(raw: string): number | undefined {
+  const n = parseNonNegativeInt(raw);
+  return n !== undefined && n > 0 ? n : undefined;
 }
 
 const KNOWN_COMMANDS: readonly CliCommand[] = ["verify", "shape", "warm", "status", "stop"];
@@ -54,6 +104,12 @@ async function main(): Promise<void> {
   const json = argv.includes("--json");
   const command = argv[0];
   const rest = argv.slice(1);
+
+  if (command === "--help" || command === "-h") {
+    process.stdout.write(`${USAGE}\n`);
+    process.exitCode = EXIT_OK;
+    return;
+  }
 
   if (command === undefined || command.startsWith("-")) {
     const env = failure("verify", `missing command\n\n${USAGE}`);
@@ -69,8 +125,15 @@ async function main(): Promise<void> {
   if (command === "verify") {
     let file: string | undefined;
     let remediate = false;
+    let noWait = false;
+    let waitReadyMs = 45_000;
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
       if (arg === "--json") {
         continue;
       }
@@ -79,68 +142,38 @@ async function main(): Promise<void> {
         continue;
       }
       if (arg === "--no-wait") {
-        continue; // verify without --remediate never waits on an LSP
-      }
-      if (arg === "--wait-ready") {
-        const value = rest[i + 1];
-        if (value === undefined || !/^\d+$/.test(value)) {
-          const env = failure("verify", "--wait-ready needs a numeric millisecond value");
-          if (json) {
-            process.stdout.write(`${JSON.stringify(env)}\n`);
-          } else {
-            process.stderr.write("--wait-ready needs a numeric millisecond value\n");
-          }
-          process.exitCode = EXIT_REFUSAL;
-          return;
-        }
-        i += 1; // accepted for CLI-shape parity; zero-LSP verify ignores it
+        noWait = true;
         continue;
       }
-      if (arg.startsWith("--wait-ready=")) {
-        if (!/^\d+$/.test(arg.slice("--wait-ready=".length))) {
-          const env = failure("verify", "--wait-ready needs a numeric millisecond value");
-          if (json) {
-            process.stdout.write(`${JSON.stringify(env)}\n`);
-          } else {
-            process.stderr.write("--wait-ready needs a numeric millisecond value\n");
-          }
-          process.exitCode = EXIT_REFUSAL;
+      const opt = parseValueOption(rest, i, ["--wait-ready"]);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          emitUsageError("verify", "--wait-ready needs a numeric millisecond value", json);
           return;
         }
+        const parsed = parseNonNegativeInt(opt.value);
+        if (parsed === undefined) {
+          emitUsageError("verify", "--wait-ready needs a numeric millisecond value", json);
+          return;
+        }
+        waitReadyMs = parsed;
+        i = opt.nextIndex;
         continue;
       }
       if (arg.startsWith("-")) {
-        const env = failure("verify", `unknown option ${arg}`);
-        if (json) {
-          process.stdout.write(`${JSON.stringify(env)}\n`);
-        } else {
-          process.stderr.write(`unknown option ${arg}\n`);
-        }
-        process.exitCode = EXIT_REFUSAL;
+        emitUsageError("verify", `unknown option ${arg}`, json);
         return;
       }
       if (file === undefined) {
         file = arg;
         continue;
       }
-      const env = failure("verify", `unexpected argument ${arg}`);
-      if (json) {
-        process.stdout.write(`${JSON.stringify(env)}\n`);
-      } else {
-        process.stderr.write(`unexpected argument ${arg}\n`);
-      }
-      process.exitCode = EXIT_REFUSAL;
+      emitUsageError("verify", `unexpected argument ${arg}`, json);
       return;
     }
 
     if (file === undefined) {
-      const env = failure("verify", "verify needs a file argument");
-      if (json) {
-        process.stdout.write(`${JSON.stringify(env)}\n`);
-      } else {
-        process.stderr.write("verify needs a file argument\n");
-      }
-      process.exitCode = EXIT_REFUSAL;
+      emitUsageError("verify", "verify needs a file argument", json);
       return;
     }
 
@@ -149,6 +182,8 @@ async function main(): Promise<void> {
       workspaceRoot: process.cwd(),
       remediate,
       json,
+      noWait,
+      waitReadyMs,
       processStartMs: PROCESS_START_MS,
     });
     if (json) {
@@ -163,46 +198,40 @@ async function main(): Promise<void> {
   if (command === "warm" || command === "status" || command === "stop") {
     let root: string | undefined;
     let lang: string | undefined;
+    const allowedFlags = command === "warm" ? ["--root", "--lang"] : ["--root"];
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
       if (arg === "--json") {
         continue;
       }
-      if (arg === "--root" || arg === "--lang") {
-        const value = rest[i + 1];
-        if (value === undefined || value.startsWith("--")) {
-          const env = failure(command, `${arg} needs a value`);
-          if (json) {
-            process.stdout.write(`${JSON.stringify(env)}\n`);
-          } else {
-            process.stderr.write(`${arg} needs a value\n`);
-          }
-          process.exitCode = EXIT_REFUSAL;
+      const opt = parseValueOption(rest, i, allowedFlags);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          emitUsageError(command, opt.error, json);
           return;
         }
-        if (arg === "--root") {
-          root = value;
+        if (opt.flag === "--root") {
+          root = opt.value;
         } else {
-          lang = value;
+          lang = opt.value;
         }
-        i += 1;
+        i = opt.nextIndex;
         continue;
       }
-      const env = failure(command, `unknown option ${arg}`);
-      if (json) {
-        process.stdout.write(`${JSON.stringify(env)}\n`);
-      } else {
-        process.stderr.write(`unknown option ${arg}\n`);
-      }
-      process.exitCode = EXIT_REFUSAL;
+      emitUsageError(command, `unknown option ${arg}`, json);
       return;
     }
     const outcome =
       command === "warm"
         ? await runWarm({ root, lang, processStartMs: PROCESS_START_MS })
         : command === "status"
-          ? await runStatus({ root, lang, processStartMs: PROCESS_START_MS })
-          : await runStop({ root, lang, processStartMs: PROCESS_START_MS });
+          ? await runStatus({ root, processStartMs: PROCESS_START_MS })
+          : await runStop({ root, processStartMs: PROCESS_START_MS });
     if (json) {
       process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
     } else {
@@ -221,6 +250,11 @@ async function main(): Promise<void> {
     let noWait = false;
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
       if (arg === "--json") {
         continue;
       }
@@ -228,83 +262,47 @@ async function main(): Promise<void> {
         noWait = true;
         continue;
       }
-      if (arg === "--file" || arg === "--lang" || arg === "--budget" || arg === "--wait-ready") {
-        const value = rest[i + 1];
-        if (value === undefined || value.startsWith("--")) {
-          const env = failure("shape", `${arg} needs a value`);
-          if (json) {
-            process.stdout.write(`${JSON.stringify(env)}\n`);
-          } else {
-            process.stderr.write(`${arg} needs a value\n`);
-          }
-          process.exitCode = EXIT_REFUSAL;
+      const opt = parseValueOption(rest, i, ["--file", "--lang", "--budget", "--wait-ready"]);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          emitUsageError("shape", opt.error, json);
           return;
         }
-        if (arg === "--file") {
-          file = value;
-        } else if (arg === "--lang") {
-          lang = value;
-        } else if (arg === "--budget") {
-          const parsed = Number(value);
-          if (!Number.isInteger(parsed) || parsed <= 0) {
-            const env = failure("shape", "--budget must be a positive integer");
-            if (json) {
-              process.stdout.write(`${JSON.stringify(env)}\n`);
-            } else {
-              process.stderr.write("--budget must be a positive integer\n");
-            }
-            process.exitCode = EXIT_REFUSAL;
+        if (opt.flag === "--file") {
+          file = opt.value;
+        } else if (opt.flag === "--lang") {
+          lang = opt.value;
+        } else if (opt.flag === "--budget") {
+          const parsed = parsePositiveInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("shape", "--budget must be a positive integer", json);
             return;
           }
           budget = parsed;
         } else {
-          const parsed = Number(value);
-          if (!Number.isInteger(parsed) || parsed < 0) {
-            const env = failure("shape", "--wait-ready must be a non-negative integer");
-            if (json) {
-              process.stdout.write(`${JSON.stringify(env)}\n`);
-            } else {
-              process.stderr.write("--wait-ready must be a non-negative integer\n");
-            }
-            process.exitCode = EXIT_REFUSAL;
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("shape", "--wait-ready must be a non-negative integer", json);
             return;
           }
           waitReadyMs = parsed;
         }
-        i += 1;
+        i = opt.nextIndex;
         continue;
       }
       if (arg.startsWith("-")) {
-        const env = failure("shape", `unknown option ${arg}`);
-        if (json) {
-          process.stdout.write(`${JSON.stringify(env)}\n`);
-        } else {
-          process.stderr.write(`unknown option ${arg}\n`);
-        }
-        process.exitCode = EXIT_REFUSAL;
+        emitUsageError("shape", `unknown option ${arg}`, json);
         return;
       }
       if (typeName === undefined) {
         typeName = arg;
         continue;
       }
-      const env = failure("shape", `unexpected argument ${arg}`);
-      if (json) {
-        process.stdout.write(`${JSON.stringify(env)}\n`);
-      } else {
-        process.stderr.write(`unexpected argument ${arg}\n`);
-      }
-      process.exitCode = EXIT_REFUSAL;
+      emitUsageError("shape", `unexpected argument ${arg}`, json);
       return;
     }
     if (typeName === undefined) {
-      const env = failure("shape", "shape needs a type name");
-      if (json) {
-        process.stdout.write(`${JSON.stringify(env)}\n`);
-      } else {
-        process.stderr.write("shape needs a type name\n");
-      }
-      process.exitCode = EXIT_REFUSAL;
+      emitUsageError("shape", "shape needs a type name", json);
       return;
     }
     const outcome = await runShape({

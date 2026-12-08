@@ -16,6 +16,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { fileURLToPath } from "url";
+import { canonicalRoot } from "./paths";
 import { ProjectPool } from "./projectPool";
 
 interface StatRecord {
@@ -29,14 +30,17 @@ interface StatRecord {
 }
 
 const HASH_CAP = 1024 * 1024;
+const TS_FAMILY = new Set(["typescript", "typescriptreact", "javascript", "javascriptreact"]);
+
+function manifestFamily(languageId: string): string {
+  return TS_FAMILY.has(languageId) ? "typescript" : languageId;
+}
 
 export interface SyncResult {
   applied: number;
   closed: number;
   invalidated: number;
 }
-
-const MANIFESTS = ["tsconfig.json", "Cargo.toml", "go.mod", "pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"];
 
 function statSafe(p: string): StatRecord | undefined {
   try {
@@ -80,30 +84,94 @@ function pathFromUri(uri: string): string | undefined {
   }
 }
 
+/** Locate the enclosing `.git` directory (handling nested monorepo packages
+ *  and git worktree/submodule `.git` pointer files). */
+function findGitDir(startDir: string): string | undefined {
+  let dir = canonicalRoot(startDir);
+  for (;;) {
+    const dotGit = path.join(dir, ".git");
+    try {
+      const st = fs.statSync(dotGit);
+      if (st.isDirectory()) {
+        return dotGit;
+      }
+      if (st.isFile()) {
+        const raw = fs.readFileSync(dotGit, "utf8");
+        const m = /^gitdir:\s*(.+)$/m.exec(raw);
+        if (m !== null) {
+          return path.resolve(dir, m[1].trim());
+        }
+      }
+    } catch {
+      // not here; keep walking up
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return undefined;
+    }
+    dir = parent;
+  }
+}
+
 export class DiskSync {
   private readonly statCache = new Map<string, StatRecord>();
   private readonly manifestCache = new Map<string, StatRecord>();
-  private gitStamp = "";
+  // Keyed per `(languageKind, canonicalProjectRoot)` so sibling packages
+  // sharing one `.git` directory each observe a checkout/index change instead
+  // of one package consuming the signal for the rest.
+  private readonly gitStamps = new Map<string, string>();
 
   constructor(private readonly pool: ProjectPool) {}
+
+  /** Seed the git-stamp and manifest-stat baselines when an extractor starts,
+   *  so a manifest edit or `git checkout` occurring between `c80 warm` and the
+   *  first query is detected on that very first query rather than silently
+   *  absorbed as "first sight". */
+  prime(projectRoot: string, languageId: string): void {
+    const root = canonicalRoot(projectRoot);
+    const family = manifestFamily(languageId);
+    const stampKey = `${family}\u0000${root}`;
+    if (!this.gitStamps.has(stampKey)) {
+      this.gitStamps.set(stampKey, this.readGitStamp(root));
+    }
+    for (const manifest of this.manifestsFor(root, family)) {
+      const mKey = `${family}\u0000${manifest}`;
+      if (!this.manifestCache.has(mKey)) {
+        const now = statSafe(manifest);
+        if (now !== undefined) {
+          this.manifestCache.set(mKey, now);
+        }
+      }
+    }
+  }
 
   /** Drain every change for this extractor before a query, under its exclusive
    *  lock so a concurrent read never sees a half-applied overlay. */
   async sync(projectRoot: string, languageId: string, extraUris: string[] = []): Promise<SyncResult> {
-    return await this.pool.withWrite(projectRoot, languageId, async (handle) => {
+    const root = canonicalRoot(projectRoot);
+    return await this.pool.withWrite(root, languageId, async (handle) => {
       let applied = 0;
       let closed = 0;
+      const family = manifestFamily(handle.languageId);
       const tracked = await handle.trackedUris();
       const uris = new Set<string>([...tracked, ...extraUris]);
 
-      // A `git checkout` can rewrite files while keeping (or restoring) their
-      // mtimes. When the git stamp moved, forget the stat records so every
-      // tracked URI is re-established from disk below.
-      const stamp = this.readGitStamp(projectRoot);
-      if (stamp !== this.gitStamp) {
-        this.gitStamp = stamp;
-        for (const uri of uris) {
-          this.statCache.delete(uri);
+      // A `git checkout` can rewrite files (including >1MB files above
+      // HASH_CAP) while keeping or restoring their mtimes. When the enclosing
+      // `.git/HEAD` or `.git/index` moved for this extractor, forget its cached
+      // stat records and bump disk snapshot versions so every file re-syncs.
+      const stampKey = `${family}\u0000${root}`;
+      const stamp = this.readGitStamp(root);
+      const prevStamp = this.gitStamps.get(stampKey);
+      if (prevStamp !== stamp) {
+        this.gitStamps.set(stampKey, stamp);
+        if (prevStamp !== undefined) {
+          for (const uri of uris) {
+            this.statCache.delete(uri);
+          }
+          if (handle.invalidateDiskVersions !== undefined) {
+            await handle.invalidateDiskVersions();
+          }
         }
       }
 
@@ -146,28 +214,29 @@ export class DiskSync {
         this.statCache.set(uri, now);
       }
 
-      // `.git/HEAD` / `.git/index` are the checkout signal; the stamp above
-      // already forced a re-establish when it moved.
-
       let invalidated = 0;
-      for (const manifest of this.manifestsFor(projectRoot)) {
+      for (const manifest of this.manifestsFor(root, family)) {
+        const mKey = `${family}\u0000${manifest}`;
         const now = statSafe(manifest);
-        const before = this.manifestCache.get(manifest);
+        const before = this.manifestCache.get(mKey);
         if (before !== undefined && !same(before, now)) {
           invalidated += 1;
         }
         if (now === undefined) {
-          this.manifestCache.delete(manifest);
+          this.manifestCache.delete(mKey);
         } else {
-          this.manifestCache.set(manifest, now);
+          this.manifestCache.set(mKey, now);
         }
       }
       if (invalidated > 0) {
-        this.pool.bumpInvalidations(projectRoot, languageId);
-        if (languageId === "typescript" || languageId === "javascript") {
+        this.pool.bumpInvalidations(root, languageId);
+        if (TS_FAMILY.has(languageId)) {
           // A tsconfig edit changes the program; restart so the next query
           // sees the new project, not a cached program built from the old one.
-          await this.pool.restart(projectRoot, languageId);
+          await this.pool.restart(root, languageId);
+          for (const uri of uris) {
+            this.statCache.delete(uri);
+          }
         }
       }
       return { applied, closed, invalidated };
@@ -175,22 +244,42 @@ export class DiskSync {
   }
 
   private readGitStamp(projectRoot: string): string {
-    const head = statSafe(path.join(projectRoot, ".git", "HEAD"));
-    const index = statSafe(path.join(projectRoot, ".git", "index"));
-    return `${head?.mtimeMs ?? 0}:${head?.size ?? 0}|${index?.mtimeMs ?? 0}:${index?.size ?? 0}`;
+    const gitDir = findGitDir(projectRoot);
+    if (gitDir === undefined) {
+      return "";
+    }
+    const head = statSafe(path.join(gitDir, "HEAD"));
+    const index = statSafe(path.join(gitDir, "index"));
+    return `${head?.mtimeMs ?? 0}:${head?.size ?? 0}:${head?.hash ?? ""}|${index?.mtimeMs ?? 0}:${index?.size ?? 0}:${index?.hash ?? ""}`;
   }
 
-  private manifestsFor(projectRoot: string): string[] {
-    const out = MANIFESTS.map((name) => path.join(projectRoot, name));
-    try {
-      for (const entry of fs.readdirSync(projectRoot)) {
-        if (entry.toLowerCase().endsWith(".csproj")) {
-          out.push(path.join(projectRoot, entry));
+  private manifestsFor(projectRoot: string, family: string): string[] {
+    switch (family) {
+      case "typescript":
+        return [path.join(projectRoot, "tsconfig.json")];
+      case "rust":
+        return [path.join(projectRoot, "Cargo.toml")];
+      case "go":
+        return [path.join(projectRoot, "go.mod")];
+      case "python":
+        return ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"].map((name) =>
+          path.join(projectRoot, name),
+        );
+      case "csharp": {
+        const out: string[] = [];
+        try {
+          for (const entry of fs.readdirSync(projectRoot)) {
+            if (entry.toLowerCase().endsWith(".csproj")) {
+              out.push(path.join(projectRoot, entry));
+            }
+          }
+        } catch {
+          // unreadable root
         }
+        return out;
       }
-    } catch {
-      // unreadable root: the named manifests still get statted (and miss)
+      default:
+        return [];
     }
-    return out;
   }
 }

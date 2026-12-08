@@ -135,20 +135,25 @@ export class PyLspExtractor implements SurfaceExtractor {
   // Uris that have received at least one publishDiagnostics (the readiness gate).
   private readonly diagsReceived = new Set<string>();
   private readonly settled = new Set<string>();
+  private startupUri?: string;
   private initialized = false;
   private dead: Error | undefined;
   private readonly pythonPath?: string;
   private readonly diagnosticMode: "openFilesOnly" | "workspace";
+  private readonly projectRoot?: string;
 
   private constructor(
     private readonly proc: ChildProcessWithoutNullStreams,
     pythonPath: string | undefined,
     diagnosticMode: "openFilesOnly" | "workspace",
+    projectRoot?: string,
   ) {
     this.pythonPath = pythonPath;
     this.diagnosticMode = diagnosticMode;
+    this.projectRoot = projectRoot;
     proc.stdout.on("data", (chunk: Buffer) => this.onData(chunk));
     proc.stderr.on("data", () => {}); // pyright logs to stderr; not the oracle's concern
+    proc.stdin?.on?.("error", (err) => this.failAll(new Error(`pyright LS stdin error: ${err.message}`)));
     proc.on("error", (err) => this.failAll(new Error(`pyright LS process error: ${err.message}`)));
     proc.on("exit", (code, signal) =>
       this.failAll(new Error(`pyright LS exited before replying (code=${code}, signal=${signal})`)),
@@ -187,7 +192,7 @@ export class PyLspExtractor implements SurfaceExtractor {
           });
     const pythonPath = opts.pythonPath ?? resolveInterpreter(opts.projectRoot);
     const diagnosticMode = opts.diagnosticMode ?? "openFilesOnly";
-    const client = new PyLspExtractor(proc, pythonPath, diagnosticMode);
+    const client = new PyLspExtractor(proc, pythonPath, diagnosticMode, opts.projectRoot);
     const rootUri = pathToUri(opts.projectRoot);
     await client.request("initialize", {
       processId: process.pid,
@@ -223,7 +228,7 @@ export class PyLspExtractor implements SurfaceExtractor {
     // to answering the server's configuration pulls.
     client.notify("workspace/didChangeConfiguration", {
       settings: {
-        python: { analysis: { useLibraryCodeForTypes: true, diagnosticMode } },
+        python: { analysis: { useLibraryCodeForTypes: true, autoImportCompletions: true, diagnosticMode } },
       },
     });
     client.initialized = true;
@@ -234,7 +239,9 @@ export class PyLspExtractor implements SurfaceExtractor {
     const startup = firstWorkspacePythonFile(opts.projectRoot);
     if (startup !== undefined) {
       try {
-        client.openDocument(pathToUri(startup), fs.readFileSync(startup, "utf8"));
+        const uri = pathToUri(startup);
+        client.startupUri = uri;
+        client.openDocument(uri, fs.readFileSync(startup, "utf8"));
       } catch {
         // unreadable: the workspace simply stays unprimed
       }
@@ -349,12 +356,27 @@ export class PyLspExtractor implements SurfaceExtractor {
         throw this.dead;
       }
       if (this.initialized) {
-        return;
+        break;
       }
       if (Date.now() > deadline) {
         throw new Error("pyright LS did not initialize before the timeout");
       }
       await delay(100);
+    }
+    // Wait for pyright's first publishDiagnostics on the startup file so
+    // workspace/symbol is actually indexed before the first query arrives.
+    if (this.startupUri !== undefined && !isExternalPythonUri(this.startupUri)) {
+      const indexDeadline = Math.min(deadline, Date.now() + READY_POLLS * 150);
+      while (!this.dead && !this.diagsReceived.has(this.startupUri) && Date.now() < indexDeadline) {
+        await delay(100);
+      }
+      if (this.dead) {
+        throw this.dead;
+      }
+      if (this.diagsReceived.has(this.startupUri) && !this.settled.has(this.startupUri)) {
+        await delay(250);
+        this.settled.add(this.startupUri);
+      }
     }
   }
 
@@ -507,7 +529,9 @@ export class PyLspExtractor implements SurfaceExtractor {
   }
 
   private async autoImportFromCompletion(cursor: SourceCursor): Promise<QualifyEdit | undefined> {
-    const name = this.wordAt(cursor);
+    const line = this.texts.get(cursor.uri)?.split("\n")[cursor.line] ?? "";
+    const { start, end } = wordBounds(line, cursor.character);
+    const name = line.slice(start, end);
     if (name.length === 0) {
       return undefined;
     }
@@ -515,7 +539,9 @@ export class PyLspExtractor implements SurfaceExtractor {
     try {
       raw = await this.request("textDocument/completion", {
         textDocument: { uri: cursor.uri },
-        position: { line: cursor.line, character: cursor.character },
+        // Position at the identifier's end so pyright matches the full prefix
+        // (start-of-identifier carries an empty prefix and returns no auto-imports).
+        position: { line: cursor.line, character: end },
         context: { triggerKind: 1 },
       });
     } catch {
@@ -528,7 +554,7 @@ export class PyLspExtractor implements SurfaceExtractor {
     }>;
     const edits = new Map<string, QualifyEdit>();
     for (const item of items) {
-      if (item.label !== name || !Array.isArray(item.additionalTextEdits) || item.additionalTextEdits.length === 0) {
+      if (item.label !== name || !Array.isArray(item.additionalTextEdits) || item.additionalTextEdits.length !== 1) {
         continue;
       }
       const te = item.additionalTextEdits[0];
@@ -590,9 +616,15 @@ export class PyLspExtractor implements SurfaceExtractor {
    *  KIND NUMBERING IS THE LSP'S, not vscode's; the two differ by one, and every
    *  transport's accessor answers in the LSP's so one translation in the rig
    *  serves all of them. */
-  async documentSymbolsForTest(uri: string): Promise<unknown> {
+  /** The raw hierarchical documentSymbol tree for a file (LSP kind numbering). */
+  async documentSymbols(uri: string): Promise<unknown> {
     await this.ready(uri);
     return this.request("textDocument/documentSymbol", { textDocument: { uri } });
+  }
+
+  /** Backward-compatible alias for `documentSymbols(uri)`. */
+  async documentSymbolsForTest(uri: string): Promise<unknown> {
+    return this.documentSymbols(uri);
   }
 
   async membersOfType(
@@ -663,6 +695,24 @@ export class PyLspExtractor implements SurfaceExtractor {
    *  `Fim.TileSite`), empty for a top-level class. */
   async resolveTypeCursorByName(name: string, hint?: TypeNameHint): Promise<SourceCursor | undefined> {
     try {
+      // If pyright started on an empty workspace (0 `.py` files) or all files
+      // were closed, lazily open the first `.py` file now so `workspace/symbol`
+      // is armed on projects that added Python files after startup.
+      if (this.versions.size === 0 && this.projectRoot !== undefined) {
+        const startup = firstWorkspacePythonFile(this.projectRoot);
+        if (startup !== undefined) {
+          const uri = pathToUri(startup);
+          this.startupUri = uri;
+          this.ensureOpen(uri);
+        }
+      }
+      // Ensure any opened workspace documents have settled with pyright before
+      // querying workspace/symbol, preventing cold/post-edit false negatives.
+      for (const uri of [...this.versions.keys()]) {
+        if (!isExternalPythonUri(uri) && !this.settled.has(uri)) {
+          await this.ready(uri);
+        }
+      }
       const candidates = workspaceSymbolCandidates(
         await this.request("workspace/symbol", { query: name }),
         pyLspSymbolRole,
@@ -673,15 +723,14 @@ export class PyLspExtractor implements SurfaceExtractor {
     }
   }
 
-  dispose(): void {
-    signalChild(this.proc);
+  /** False once the pyright LS child has exited, errored, or been disposed. */
+  isAlive(): boolean {
+    return this.dead === undefined && this.proc.exitCode === null && this.proc.signalCode === null;
   }
 
-  // The identifier word around the cursor, from the stored buffer text.
-  private wordAt(cursor: SourceCursor): string {
-    const line = this.texts.get(cursor.uri)?.split("\n")[cursor.line] ?? "";
-    const { start, end } = wordBounds(line, cursor.character);
-    return line.slice(start, end);
+  dispose(): void {
+    this.failAll(new Error("pyright LS disposed"));
+    signalChild(this.proc);
   }
 
   private identifierRange(cursor: SourceCursor): LspRange {
@@ -713,9 +762,20 @@ export class PyLspExtractor implements SurfaceExtractor {
   }
 
   private send(message: unknown): void {
+    if (this.dead !== undefined) {
+      return;
+    }
+    const stdin = this.proc.stdin as { destroyed?: boolean; writable?: boolean; write(d: unknown): unknown } | undefined;
+    if (stdin === undefined || stdin.destroyed === true || stdin.writable === false) {
+      return;
+    }
     const body = Buffer.from(JSON.stringify(message));
-    this.proc.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
-    this.proc.stdin.write(body);
+    try {
+      stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
+      stdin.write(body);
+    } catch (err) {
+      this.failAll(new Error(`pyright LS stdin write error: ${err instanceof Error ? err.message : String(err)}`));
+    }
   }
 
   private onData(chunk: Buffer): void {
@@ -907,16 +967,10 @@ function resolveServerEntry(): string {
   try {
     const pkgDir = path.dirname(require.resolve("pyright/package.json"));
     // `langserver.index.js` is the `pyright-langserver` entry (the package's
-    // `bin` map); `index.js` is the checker CLI and does not speak LSP. Prefer
-    // the langserver entry, but keep a package-local `index.js` fallback so a
-    // future layout change still resolves something beside package.json.
+    // `bin` map); `index.js` is the CLI checker and does not speak LSP.
     const langserver = path.join(pkgDir, "langserver.index.js");
     if (fs.existsSync(langserver)) {
       return langserver;
-    }
-    const plain = path.join(pkgDir, "index.js");
-    if (fs.existsSync(plain)) {
-      return plain;
     }
   } catch {
     // Not resolvable from this module (bundled into a different layout): fall
@@ -952,19 +1006,15 @@ function resolveInterpreter(root: string): string | undefined {
 // Stub and dependency files do not get `publishDiagnostics` in the open-files
 // diagnostic mode, so the readiness poll would always burn its full window.
 function isExternalPythonUri(uri: string): boolean {
-  return (
-    /\.pyi$/i.test(uri) ||
-    uri.includes(".venv") ||
-    uri.includes("site-packages") ||
-    uri.includes("node_modules")
-  );
+  return /\.pyi$/i.test(uri) || /(?:^|\/)(?:\.venv|site-packages|node_modules)(?:\/|$)/.test(uri);
 }
 
 // The nearest workspace `.py` file, first alphabetically at the shallowest
-// depth. Breadth-first so "nearest" is literal; dependency/build directories
-// are skipped so a large tree is not walked and a vendored file never wins.
-// Unreadable directories are skipped, and no file is not an error.
+// depth. Breadth-first and bounded (depth/dir caps) so huge data trees never
+// block startup and vendored directories never win.
 function firstWorkspacePythonFile(root: string): string | undefined {
+  const MAX_DEPTH = 6;
+  const MAX_DIRS = 512;
   const skip = new Set([
     "node_modules",
     ".venv",
@@ -982,10 +1032,15 @@ function firstWorkspacePythonFile(root: string): string | undefined {
     ".tox",
   ]);
   let level = [root];
-  while (level.length > 0) {
+  let visited = 0;
+  for (let depth = 0; depth <= MAX_DEPTH && level.length > 0 && visited < MAX_DIRS; depth++) {
     const files: string[] = [];
     const next: string[] = [];
     for (const dir of level.sort()) {
+      if (visited >= MAX_DIRS) {
+        break;
+      }
+      visited += 1;
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -995,7 +1050,7 @@ function firstWorkspacePythonFile(root: string): string | undefined {
       for (const entry of entries) {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
-          if (!skip.has(entry.name)) {
+          if (!skip.has(entry.name) && !entry.name.startsWith(".")) {
             next.push(full);
           }
         } else if (entry.isFile() && entry.name.endsWith(".py")) {

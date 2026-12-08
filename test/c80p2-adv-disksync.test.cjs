@@ -149,6 +149,11 @@ test("stat drain: a same-size edit with a preserved mtime must still be visible 
   const root = fixture("hash-root");
   const file = path.join(root, "src", "m.ts");
   fs.writeFileSync(file, "export interface OldSym { a: number }\n");
+  // Pin a whole-second mtime before priming statCache: on Linux ext4/tmpfs,
+  // statSync().mtimeMs carries sub-microsecond nanoseconds that utimesSync
+  // truncates, so restoring a fresh write's raw float mtimeMs drifts.
+  const pinnedSec = Math.floor(Date.now() / 1000) - 5;
+  fs.utimesSync(file, pinnedSec, pinnedSec);
   const runtimeDir = mkRuntime("hash-rt");
   const d = await startDaemon(root, runtimeDir);
   try {
@@ -158,7 +163,7 @@ test("stat drain: a same-size edit with a preserved mtime must still be visible 
     assert.ok(before && before.uri, "OldSym resolves before the edit");
     const st = fs.statSync(file);
     fs.writeFileSync(file, "export interface NewSym { a: number }\n"); // same byte length
-    fs.utimesSync(file, st.atimeMs / 1000, st.mtimeMs / 1000);
+    fs.utimesSync(file, pinnedSec, pinnedSec);
     const st2 = fs.statSync(file);
     assert.ok(st2.mtimeMs === st.mtimeMs && st2.size === st.size, "the test restored mtime and size exactly");
 

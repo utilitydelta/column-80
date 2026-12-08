@@ -151,6 +151,7 @@ export class RaLspExtractor implements SurfaceExtractor {
   private constructor(private readonly proc: ChildProcessWithoutNullStreams) {
     proc.stdout.on("data", (chunk: Buffer) => this.onData(chunk));
     proc.stderr.on("data", () => {}); // RA logs to stderr; not the oracle's concern
+    proc.stdin?.on?.("error", (err) => this.failAll(new Error(`rust-analyzer stdin error: ${err.message}`)));
     proc.on("error", (err) => this.failAll(new Error(`rust-analyzer process error: ${err.message}`)));
     proc.on("exit", (code, signal) =>
       this.failAll(new Error(`rust-analyzer exited before replying (code=${code}, signal=${signal})`)),
@@ -590,51 +591,30 @@ export class RaLspExtractor implements SurfaceExtractor {
    *  dark receiver leg while the channel said nothing.
    *
    *  KIND NUMBERING IS THE LSP'S, not vscode's; the two differ by one. */
-  async documentSymbolsForTest(uri: string): Promise<unknown> {
+  /** The raw hierarchical documentSymbol tree for a file (LSP kind numbering). */
+  async documentSymbols(uri: string): Promise<unknown> {
     return this.request("textDocument/documentSymbol", { textDocument: { uri } });
   }
 
-  /** The cursor at an exact-name type's definition, from `workspace/symbol`.
-   *  CLI/daemon use only: the product path resolves through the editor's own
-   *  symbol provider, so this is an additive method and changes no existing
-   *  consumer. Picks an exact-name TYPE (class/interface/enum/struct/type
-   *  parameter kind), preferring a workspace location over a dependency in the
-   *  cargo registry or rustlib. */
-  async resolveTypeCursorByName(name: string): Promise<SourceCursor | undefined> {
-    let raw: unknown;
-    try {
-      raw = await this.request("workspace/symbol", { query: name });
-    } catch {
-      return undefined;
-    }
-    if (!Array.isArray(raw)) {
-      return undefined;
-    }
-    const TYPE_KINDS = new Set([5, 10, 11, 23, 26]);
-    const hits = (raw as Array<{
-      name?: unknown;
-      kind?: unknown;
-      location?: { uri?: unknown; range?: { start?: { line?: unknown; character?: unknown } } };
-    }>)
-      .filter((s) => s?.name === name && typeof s.kind === "number" && TYPE_KINDS.has(s.kind))
-      .map((s) => ({
-        uri: typeof s.location?.uri === "string" ? s.location.uri : undefined,
-        line: s.location?.range?.start?.line,
-        character: s.location?.range?.start?.character,
-      }))
-      .filter(
-        (h): h is { uri: string; line: number; character: number } =>
-          h.uri !== undefined && typeof h.line === "number" && typeof h.character === "number",
-      );
-    if (hits.length === 0) {
-      return undefined;
-    }
-    const workspace = hits.filter((h) => !h.uri.includes("/.cargo/registry/") && !h.uri.includes("/rustlib/"));
-    const pick = (workspace.length > 0 ? workspace : hits)[0];
-    return { uri: pick.uri, line: pick.line, character: pick.character };
+  /** Backward-compatible alias for `documentSymbols(uri)`. */
+  async documentSymbolsForTest(uri: string): Promise<unknown> {
+    return this.documentSymbols(uri);
+  }
+
+  /** Raw `workspace/symbol` LSP query for CLI-side addressing. Deliberately
+   *  NOT `SurfaceExtractor.resolveTypeCursorByName` so `RaLspExtractor` stays
+   *  in parity with `RaCommandExtractor` on all product/live paths. */
+  async workspaceSymbols(query: string): Promise<unknown> {
+    return this.request("workspace/symbol", { query });
+  }
+
+  /** False once the rust-analyzer child has exited, errored, or been disposed. */
+  isAlive(): boolean {
+    return this.dead === undefined && this.proc.exitCode === null && this.proc.signalCode === null;
   }
 
   dispose(): void {
+    this.failAll(new Error("rust-analyzer disposed"));
     signalChild(this.proc);
   }
 
@@ -709,9 +689,20 @@ export class RaLspExtractor implements SurfaceExtractor {
   }
 
   private send(message: unknown): void {
+    if (this.dead !== undefined) {
+      return;
+    }
+    const stdin = this.proc.stdin as { destroyed?: boolean; writable?: boolean; write(d: unknown): unknown } | undefined;
+    if (stdin === undefined || stdin.destroyed === true || stdin.writable === false) {
+      return;
+    }
     const body = Buffer.from(JSON.stringify(message));
-    this.proc.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
-    this.proc.stdin.write(body);
+    try {
+      stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
+      stdin.write(body);
+    } catch (err) {
+      this.failAll(new Error(`rust-analyzer stdin write error: ${err instanceof Error ? err.message : String(err)}`));
+    }
   }
 
   private onData(chunk: Buffer): void {

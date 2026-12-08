@@ -16,7 +16,9 @@ import { parentPort } from "worker_threads";
 import { TsLsExtractor } from "../core/tsLsExtractor";
 import type { QualifyEdit, SourceCursor } from "../core/extraction";
 import { shapeWithExtractor } from "./shapeCore";
-import type { ShapeParams, ShapeResult } from "./shapeCore";
+import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
+import { remediateWithExtractor } from "./remediateCore";
+import type { RemediateParams, RemediateReply } from "./remediateCore";
 
 interface WorkerRequest {
   id: number;
@@ -114,13 +116,19 @@ class TsHost {
     }
   }
 
+  invalidateDiskVersions(): void {
+    for (const entry of this.entries) {
+      entry.invalidateDiskVersions();
+    }
+  }
+
   trackedUris(): string[] {
     return [...new Set(this.entries.flatMap((entry) => entry.trackedUris()))];
   }
 
   async documentSymbols(uri: string): Promise<unknown> {
     for (const entry of this.entries) {
-      const symbols = await entry.documentSymbolsForTest(uri);
+      const symbols = await entry.documentSymbols(uri);
       if (symbols !== undefined && symbols !== null && !(Array.isArray(symbols) && symbols.length === 0)) {
         return symbols;
       }
@@ -138,17 +146,39 @@ class TsHost {
     return undefined;
   }
 
-  async shape(params: ShapeParams): Promise<ShapeResult | undefined> {
+  async shape(params: ShapeParams): Promise<ShapeOutcomeData> {
+    const effectiveLang = params.languageId ?? "typescript";
     for (let i = 0; i < this.entries.length; i++) {
-      const result = await shapeWithExtractor(this.entries[i], "typescript", {
+      const outcome = await shapeWithExtractor(this.entries[i], effectiveLang, {
         ...params,
         projectRoot: this.roots[i] ?? params.projectRoot,
       });
-      if (result !== undefined) {
-        return result;
+      if (outcome.status !== "not-found") {
+        return outcome;
       }
     }
-    return undefined;
+    return { status: "not-found" };
+  }
+
+  async remediate(params: RemediateParams): Promise<RemediateReply> {
+    let payload: string | undefined;
+    let qualifyEdit: QualifyEdit | undefined;
+    for (const entry of this.entries) {
+      const reply = await remediateWithExtractor(entry, "typescript", params);
+      if (payload === undefined && reply.payload !== undefined) {
+        payload = reply.payload;
+      }
+      if (qualifyEdit === undefined && reply.qualifyEdit !== undefined) {
+        qualifyEdit = reply.qualifyEdit;
+      }
+      if (payload !== undefined && (!params.wantQualify || qualifyEdit !== undefined)) {
+        break;
+      }
+    }
+    return {
+      ...(payload !== undefined ? { payload } : {}),
+      ...(qualifyEdit !== undefined ? { qualifyEdit } : {}),
+    };
   }
 
   async qualifyImport(cursor: SourceCursor): Promise<QualifyEdit | undefined> {
@@ -202,6 +232,10 @@ parentPort?.on("message", (message: WorkerRequest) => {
           if (started) host.closeDocument(String(params.uri));
           reply({ id: message.id, ok: true, result: null });
           return;
+        case "invalidateDiskVersions":
+          if (started) host.invalidateDiskVersions();
+          reply({ id: message.id, ok: true, result: null });
+          return;
         case "trackedUris":
           reply({ id: message.id, ok: true, result: started ? host.trackedUris() : [] });
           return;
@@ -227,10 +261,17 @@ parentPort?.on("message", (message: WorkerRequest) => {
           const result = await host.shape({
             typeName: String(params.typeName ?? ""),
             budget: typeof params.budget === "number" ? params.budget : 600,
+            ...(typeof params.languageId === "string" ? { languageId: params.languageId } : {}),
             ...(typeof params.targetFile === "string" ? { targetFile: params.targetFile } : {}),
             ...(typeof params.projectRoot === "string" ? { projectRoot: params.projectRoot } : {}),
           });
-          reply({ id: message.id, ok: true, result: result ?? null });
+          reply({ id: message.id, ok: true, result });
+          return;
+        }
+        case "remediate": {
+          if (!started) throw new Error("ts worker is not started");
+          const result = await host.remediate(params as unknown as RemediateParams);
+          reply({ id: message.id, ok: true, result });
           return;
         }
         case "qualifyImport": {

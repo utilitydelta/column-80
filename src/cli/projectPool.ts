@@ -7,8 +7,8 @@
  * Two lock layers:
  *  - a per-extractor RW lock: shared across read queries, exclusive while
  *    disk sync mutates the overlay/handles;
- *  - a per-project-root build mutex: serializes compiler runs (phase 3's
- *    `verify`/`tests`) without blocking LSP reads on another project.
+ *  - a per-project-root build mutex: serializes compiler runs without blocking
+ *    LSP reads on another project.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -20,8 +20,10 @@ import type { SourceCursor, SurfaceExtractor, QualifyEdit } from "../core/extrac
 import type { ExtractorState, ExtractorStatus } from "./protocol";
 import { TsWorkerClient } from "./tsWorkerClient";
 import { canonicalRoot } from "./paths";
-import type { ShapeParams, ShapeResult } from "./shapeCore";
+import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
 import { shapeWithExtractor } from "./shapeCore";
+import { resolveRustTypeByName, type WorkspaceSymbolCapable } from "./addressing";
+import { remediateWithExtractor, type RemediateParams, type RemediateReply } from "./remediateCore";
 
 export type LanguageId = "rust" | "typescript" | "javascript" | "go" | "python";
 
@@ -40,11 +42,13 @@ export interface WarmExtractor {
   ensureOpen(uri: string, text?: string): Promise<void>;
   applyEdit(uri: string, text: string): Promise<void>;
   closeDocument(uri: string): Promise<void>;
+  invalidateDiskVersions?(): Promise<void>;
   documentSymbols(uri: string): Promise<unknown>;
   resolveType(name: string): Promise<SourceCursor | undefined>;
-  /** Phase 3: bounded shape by type name, and the deterministic import fix at
-   *  a diagnostic cursor. Absent means the transport cannot serve it. */
-  shape?(params: ShapeParams): Promise<ShapeResult | undefined>;
+  /** Bounded shape by type name, compiler-directed remediation surface, and
+   *  deterministic import fix at a diagnostic cursor. */
+  shape?(params: ShapeParams): Promise<ShapeOutcomeData>;
+  remediate?(params: RemediateParams): Promise<RemediateReply>;
   qualifyImport?(cursor: SourceCursor): Promise<QualifyEdit | undefined>;
   dispose(): Promise<void>;
 }
@@ -144,17 +148,19 @@ class Mutex {
 class StdioHandle implements WarmExtractor {
   readonly languageId: LanguageId;
   readonly projectRoot: string;
-  private readonly ex: SurfaceExtractor & {
-    whenReady(timeoutMs?: number): Promise<void>;
-    trackedUris(): string[];
-    ensureOpen(uri: string, text?: string): void;
-    applyEdit(uri: string, text: string): void;
-    closeDocument(uri: string): void;
-    documentSymbolsForTest(uri: string): Promise<unknown>;
-    resolveTypeCursorByName?(name: string): Promise<SourceCursor | undefined>;
-    qualifyImport?(cursor: SourceCursor): Promise<QualifyEdit | undefined>;
-    dispose(): void;
-  };
+  private readonly ex: SurfaceExtractor &
+    Partial<WorkspaceSymbolCapable> & {
+      whenReady(timeoutMs?: number): Promise<void>;
+      isAlive(): boolean;
+      trackedUris(): string[];
+      ensureOpen(uri: string, text?: string): void;
+      applyEdit(uri: string, text: string): void;
+      closeDocument(uri: string): void;
+      documentSymbols(uri: string): Promise<unknown>;
+      resolveTypeCursorByName?(name: string): Promise<SourceCursor | undefined>;
+      qualifyImport?(cursor: SourceCursor): Promise<QualifyEdit | undefined>;
+      dispose(): void;
+    };
 
   constructor(languageId: LanguageId, projectRoot: string, ex: StdioHandle["ex"]) {
     this.languageId = languageId;
@@ -166,7 +172,7 @@ class StdioHandle implements WarmExtractor {
     await this.ex.whenReady();
   }
   healthy(): boolean {
-    return true;
+    return this.ex.isAlive();
   }
   async trackedUris(): Promise<string[]> {
     return this.ex.trackedUris();
@@ -181,19 +187,35 @@ class StdioHandle implements WarmExtractor {
     this.ex.closeDocument(uri);
   }
   async documentSymbols(uri: string): Promise<unknown> {
-    return await this.ex.documentSymbolsForTest(uri);
+    return await this.ex.documentSymbols(uri);
   }
   async resolveType(name: string): Promise<SourceCursor | undefined> {
+    if (this.languageId === "rust" && typeof this.ex.workspaceSymbols === "function") {
+      const resolved = await resolveRustTypeByName(this.ex as WorkspaceSymbolCapable, name);
+      return resolved.status === "ok" ? resolved.cursor : undefined;
+    }
     if (this.ex.resolveTypeCursorByName === undefined) {
       return undefined;
     }
     return await this.ex.resolveTypeCursorByName(name);
   }
-  async shape(params: ShapeParams): Promise<ShapeResult | undefined> {
-    return await shapeWithExtractor(this.ex, this.languageId, {
-      ...params,
-      projectRoot: params.projectRoot ?? this.projectRoot,
-    });
+  async shape(params: ShapeParams): Promise<ShapeOutcomeData> {
+    const customResolve =
+      this.languageId === "rust" && typeof this.ex.workspaceSymbols === "function"
+        ? (name: string) => resolveRustTypeByName(this.ex as WorkspaceSymbolCapable, name)
+        : undefined;
+    return await shapeWithExtractor(
+      this.ex,
+      this.languageId,
+      {
+        ...params,
+        projectRoot: params.projectRoot ?? this.projectRoot,
+      },
+      customResolve,
+    );
+  }
+  async remediate(params: RemediateParams): Promise<RemediateReply> {
+    return await remediateWithExtractor(this.ex, this.languageId, params);
   }
   async qualifyImport(cursor: SourceCursor): Promise<QualifyEdit | undefined> {
     return this.ex.qualifyImport !== undefined ? await this.ex.qualifyImport(cursor) : undefined;
@@ -229,14 +251,20 @@ class TsHandle implements WarmExtractor {
   async closeDocument(uri: string): Promise<void> {
     await this.client.closeDocument(uri);
   }
+  async invalidateDiskVersions(): Promise<void> {
+    await this.client.invalidateDiskVersions();
+  }
   async documentSymbols(uri: string): Promise<unknown> {
     return await this.client.documentSymbols(uri);
   }
   async resolveType(name: string): Promise<SourceCursor | undefined> {
     return await this.client.resolveType(name);
   }
-  async shape(params: ShapeParams): Promise<ShapeResult | undefined> {
+  async shape(params: ShapeParams): Promise<ShapeOutcomeData> {
     return await this.client.shape(params);
+  }
+  async remediate(params: RemediateParams): Promise<RemediateReply> {
+    return await this.client.remediate(params);
   }
   async qualifyImport(cursor: SourceCursor): Promise<QualifyEdit | undefined> {
     return await this.client.qualifyImport(cursor);
@@ -246,14 +274,17 @@ class TsHandle implements WarmExtractor {
   }
 }
 
+type ReadyOutcome = { ok: true } | { ok: false; error: string };
+
 interface Entry {
   handle?: WarmExtractor;
   state: ExtractorState;
   invalidations: number;
   error?: string;
   starting?: Promise<WarmExtractor>;
-  /** Resolves true when the server finished indexing, false on failure. */
-  readyPromise?: Promise<boolean>;
+  /** Resolves `{ ok: true }` when indexing finishes, or `{ ok: false, error }`
+   *  on failure so a dead/broken server is never reported as perpetually warming. */
+  readyPromise?: Promise<ReadyOutcome>;
   lock: RWLock;
 }
 
@@ -439,9 +470,17 @@ export class ProjectPool {
   private readonly entries = new Map<string, Entry>();
   private readonly buildLocks = new Map<string, Mutex>();
   private readonly log: (line: string) => void;
+  private onBeforeStart?: (projectRoot: string, languageId: LanguageId) => void;
+  private disposed = false;
 
   constructor(log: (line: string) => void = () => {}) {
     this.log = log;
+  }
+
+  /** Register a hook invoked synchronously just before an extractor starts,
+   *  so `DiskSync` can snapshot manifest/git baselines at warm time. */
+  setBeforeStart(hook: (projectRoot: string, languageId: LanguageId) => void): void {
+    this.onBeforeStart = hook;
   }
 
   private key(projectRoot: string, languageId: string): string {
@@ -453,6 +492,9 @@ export class ProjectPool {
   /** Start (or join) the extractor for a key. The returned promise resolves
    *  with the handle once the server exists; readiness is tracked separately. */
   async get(projectRoot: string, languageId: string): Promise<WarmExtractor> {
+    if (this.disposed) {
+      throw new Error("project pool has been disposed");
+    }
     const kind = languageKind(languageId);
     if (kind === undefined) {
       throw new Error(`unsupported language ${languageId}`);
@@ -465,34 +507,60 @@ export class ProjectPool {
       this.entries.set(key, entry);
     }
     if (entry.handle !== undefined) {
-      if (entry.handle.healthy === undefined || entry.handle.healthy()) {
+      const alive = entry.handle.healthy === undefined || entry.handle.healthy();
+      if (alive && entry.state !== "error") {
         return entry.handle;
       }
-      // A dead worker/server is replaced rather than handed back forever.
-      this.log(`extractor ${kind}@${root} is unhealthy; restarting`);
+      // Detach synchronously BEFORE awaiting dispose so a concurrent caller
+      // installing a replacement handle can never be clobbered when dispose resolves.
+      this.log(`extractor ${kind}@${root} is unhealthy (state=${entry.state}); restarting`);
+      const stale = entry.handle;
+      entry.handle = undefined;
+      entry.state = "warming";
+      entry.error = undefined;
+      entry.readyPromise = undefined;
       try {
-        await entry.handle.dispose();
+        await stale.dispose();
       } catch {
         // dead is dead
       }
-      entry.handle = undefined;
-      entry.state = "warming";
-      entry.readyPromise = undefined;
+      // After awaiting dispose, another caller may already have started/installed a replacement.
+      const current = this.entries.get(key);
+      if (current?.handle !== undefined) {
+        const freshAlive = current.handle.healthy === undefined || current.handle.healthy();
+        if (freshAlive && current.state !== "error") {
+          return current.handle;
+        }
+      }
     }
     if (entry.starting !== undefined) {
       return await entry.starting;
     }
     entry.starting = (async () => {
       try {
+        this.onBeforeStart?.(root, kind);
         const handle = await this.start(kind, root);
+        // If the pool was disposed or this entry was evicted while `start()`
+        // was in flight, dispose the brand-new server immediately so it never
+        // leaks as an orphan child process.
+        if (this.disposed || this.entries.get(key) !== entry) {
+          try {
+            await handle.dispose();
+          } catch {
+            // best effort
+          }
+          throw new Error("project pool disposed during extractor start");
+        }
         entry!.handle = handle;
         entry!.state = "warming";
         entry!.error = undefined;
         this.markReadyWhenSettled(entry!, handle);
         return handle;
       } catch (err) {
-        entry!.state = "error";
-        entry!.error = err instanceof Error ? err.message : String(err);
+        if (!this.disposed && this.entries.get(key) === entry) {
+          entry!.state = "error";
+          entry!.error = err instanceof Error ? err.message : String(err);
+        }
         throw err;
       } finally {
         entry!.starting = undefined;
@@ -504,13 +572,11 @@ export class ProjectPool {
   private async start(kind: LanguageId, projectRoot: string): Promise<WarmExtractor> {
     switch (kind) {
       case "rust": {
-        const ex = await RaLspExtractor.start({
-          workspaceRoot: projectRoot,
-          initializationOptions: {
-            cargo: { buildScripts: { enable: true }, targetDir: true },
-            procMacro: { enable: true },
-          },
-        });
+        // Keep rust-analyzer's default `workspace` symbol search scope: setting
+        // `workspace_and_dependencies` in initializationOptions drops workspace
+        // crates on modern rust-analyzer. `addressing.ts` queries `name` first
+        // (workspace) and falls back to `${name}*` (dependencies) on a miss.
+        const ex = await RaLspExtractor.start({ workspaceRoot: projectRoot });
         return new StdioHandle("rust", projectRoot, ex);
       }
       case "go": {
@@ -518,7 +584,10 @@ export class ProjectPool {
         return new StdioHandle("go", projectRoot, ex);
       }
       case "python": {
-        const ex = await PyLspExtractor.start({ projectRoot });
+        // Use `workspace` diagnosticMode so pyright indexes all project modules
+        // for auto-import qualification (detecting both cross-module providers
+        // when `__init__.py` sorts first and ambiguous duplicate classes).
+        const ex = await PyLspExtractor.start({ projectRoot, diagnosticMode: "workspace" });
         return new StdioHandle("python", projectRoot, ex);
       }
       case "typescript": {
@@ -534,19 +603,25 @@ export class ProjectPool {
   private markReadyWhenSettled(entry: Entry, handle: WarmExtractor): void {
     if (handle.whenReady === undefined) {
       entry.state = "ready";
-      entry.readyPromise = Promise.resolve(true);
+      entry.readyPromise = Promise.resolve({ ok: true });
       return;
     }
     entry.readyPromise = handle.whenReady().then(
       () => {
+        if (entry.handle !== handle) {
+          return { ok: false, error: "extractor was replaced during startup" } as ReadyOutcome;
+        }
         entry.state = "ready";
-        return true;
+        return { ok: true } as ReadyOutcome;
       },
       (err: unknown) => {
-        entry.state = "error";
-        entry.error = err instanceof Error ? err.message : String(err);
-        this.log(`extractor ${handle.languageId}@${handle.projectRoot} failed readiness: ${entry.error}`);
-        return false;
+        const message = err instanceof Error ? err.message : String(err);
+        if (entry.handle === handle) {
+          entry.state = "error";
+          entry.error = message;
+        }
+        this.log(`extractor ${handle.languageId}@${handle.projectRoot} failed readiness: ${message}`);
+        return { ok: false, error: message } as ReadyOutcome;
       },
     );
   }
@@ -554,36 +629,78 @@ export class ProjectPool {
   /** Wait until the extractor has finished indexing, or the deadline passes.
    *  `timeoutMs <= 0` answers "ready right now?" without waiting, which is the
    *  `--no-wait` contract: a warming server is reported, never queried into a
-   *  false empty answer. */
+   *  false empty answer. When readiness actually FAILS (e.g. the server died),
+   *  evicts the dead handle and throws the real error rather than lying that
+   *  it is still warming. */
   async waitReady(projectRoot: string, languageId: string, timeoutMs: number): Promise<boolean> {
     const kind = languageKind(languageId) ?? (languageId as LanguageId);
-    const existing = this.entries.get(this.key(projectRoot, kind));
-    if (existing !== undefined && existing.state === "ready") {
+    const key = this.key(projectRoot, kind);
+    const existing = this.entries.get(key);
+    if (
+      existing !== undefined &&
+      existing.state === "ready" &&
+      existing.handle !== undefined &&
+      (existing.handle.healthy === undefined || existing.handle.healthy())
+    ) {
       return true;
     }
     if (timeoutMs <= 0) {
+      // If a previous start/readiness attempt already failed and no new start
+      // is in flight, surface the real error and drop the errored entry (do
+      // NOT leave a ghost `state: "warming"` entry behind when nothing is
+      // starting).
+      if (existing !== undefined && existing.state === "error" && existing.starting === undefined) {
+        const message = existing.error ?? `extractor ${kind}@${canonicalRoot(projectRoot)} failed`;
+        const stale = existing.handle;
+        this.entries.delete(key);
+        if (stale !== undefined) {
+          void stale.dispose().catch(() => {});
+        }
+        throw new Error(message);
+      }
       // `--no-wait` must not block on a cold start. Kick the start off and
       // report warming; the caller refuses rather than querying a partial
       // server into a false empty answer.
       void this.get(projectRoot, languageId).catch(() => {});
       return false;
     }
-    await this.get(projectRoot, languageId);
-    const entry = this.entries.get(this.key(projectRoot, kind));
-    if (entry === undefined || entry.state === "ready") {
+    const handle = await this.get(projectRoot, languageId);
+    const entry = this.entries.get(key);
+    if (entry === undefined) {
+      return true;
+    }
+    if (entry.state === "ready" && (handle.healthy === undefined || handle.healthy())) {
       return true;
     }
     if (entry.readyPromise === undefined) {
       entry.state = "ready";
       return true;
     }
-    return await Promise.race([
+    const outcome = await Promise.race([
       entry.readyPromise,
-      new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => resolve(false), timeoutMs);
+      new Promise<"timeout">((resolve) => {
+        const timer = setTimeout(() => resolve("timeout"), timeoutMs);
         timer.unref();
       }),
     ]);
+    if (outcome === "timeout") {
+      return false;
+    }
+    if (!outcome.ok) {
+      // Detach synchronously BEFORE awaiting dispose so a concurrent replacement
+      // is never clobbered.
+      if (entry.handle === handle) {
+        entry.handle = undefined;
+        entry.readyPromise = undefined;
+        try {
+          await handle.dispose();
+        } catch {
+          // already dead
+        }
+      }
+      throw new Error(outcome.error);
+    }
+    return true;
   }
 
   /** Shared read: a query cannot race a disk-sync write. */
@@ -614,7 +731,7 @@ export class ProjectPool {
 
   /** Serialize compiler work per project root; LSP reads never take this. */
   async withBuildLock<T>(projectRoot: string, fn: () => Promise<T>): Promise<T> {
-    const key = path.resolve(projectRoot);
+    const key = canonicalRoot(projectRoot);
     let mutex = this.buildLocks.get(key);
     if (mutex === undefined) {
       mutex = new Mutex();
@@ -629,7 +746,8 @@ export class ProjectPool {
   }
 
   bumpInvalidations(projectRoot: string, languageId: string): void {
-    const entry = this.entries.get(this.key(projectRoot, languageId));
+    const kind = languageKind(languageId) ?? (languageId as LanguageId);
+    const entry = this.entries.get(this.key(projectRoot, kind));
     if (entry !== undefined) {
       entry.invalidations += 1;
     }
@@ -646,14 +764,18 @@ export class ProjectPool {
     if (entry === undefined || entry.handle === undefined) {
       return;
     }
+    // Detach synchronously before awaiting dispose so a concurrent replacement
+    // is never clobbered or orphaned.
+    const stale = entry.handle;
+    entry.handle = undefined;
+    entry.state = "warming";
+    entry.error = undefined;
+    entry.readyPromise = undefined;
     try {
-      await entry.handle.dispose();
+      await stale.dispose();
     } catch {
       // A dead server is still replaceable.
     }
-    entry.handle = undefined;
-    entry.state = "warming";
-    entry.readyPromise = undefined;
     await this.get(projectRoot, languageId);
   }
 
@@ -684,16 +806,39 @@ export class ProjectPool {
   }
 
   async dispose(): Promise<void> {
-    const handles = [...this.entries.values()].map((entry) => entry.handle).filter((h): h is WarmExtractor => h !== undefined);
+    this.disposed = true;
+    const snapshot = [...this.entries.values()];
     this.entries.clear();
-    await Promise.all(
-      handles.map(async (handle) => {
+    const handles = snapshot.map((entry) => entry.handle).filter((h): h is WarmExtractor => h !== undefined);
+    const inFlight = snapshot
+      .map((entry) => entry.starting)
+      .filter((p): p is Promise<WarmExtractor> => p !== undefined);
+    await Promise.all([
+      ...handles.map(async (handle) => {
         try {
           await handle.dispose();
         } catch {
           // one dead server must not block the rest
         }
       }),
-    );
+      ...inFlight.map(async (pending) => {
+        // Await in-flight startups (bounded) so any child process finishing
+        // `initialize` during shutdown is disposed instead of orphaned.
+        try {
+          const handle = await Promise.race([
+            pending.catch(() => undefined),
+            new Promise<undefined>((resolve) => {
+              const timer = setTimeout(() => resolve(undefined), 5000);
+              timer.unref();
+            }),
+          ]);
+          if (handle !== undefined) {
+            await handle.dispose();
+          }
+        } catch {
+          // best effort
+        }
+      }),
+    ]);
   }
 }

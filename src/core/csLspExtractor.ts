@@ -119,6 +119,7 @@ export class CsLspExtractor implements SurfaceExtractor {
     this.logDir = logDir;
     proc.stdout.on("data", (chunk: Buffer) => this.onData(chunk));
     proc.stderr.on("data", () => {}); // Roslyn logs to stderr; not the oracle's concern
+    proc.stdin?.on?.("error", (err) => this.failAll(new Error(`roslyn LS stdin error: ${err.message}`)));
     proc.on("error", (err) => this.failAll(new Error(`roslyn LS process error: ${err.message}`)));
     proc.on("exit", (code, signal) =>
       this.failAll(new Error(`roslyn LS exited before replying (code=${code}, signal=${signal})`)),
@@ -582,9 +583,15 @@ export class CsLspExtractor implements SurfaceExtractor {
    *  dark receiver leg while the channel said nothing.
    *
    *  KIND NUMBERING IS THE LSP'S, not vscode's; the two differ by one. */
-  async documentSymbolsForTest(uri: string): Promise<unknown> {
+  /** The raw hierarchical documentSymbol tree for a file (LSP kind numbering). */
+  async documentSymbols(uri: string): Promise<unknown> {
     this.ensureOpen(uri);
     return this.request("textDocument/documentSymbol", { textDocument: { uri } });
+  }
+
+  /** Backward-compatible alias for `documentSymbols(uri)`. */
+  async documentSymbolsForTest(uri: string): Promise<unknown> {
+    return this.documentSymbols(uri);
   }
 
   // The workspace-symbol resolution leg: a bare type NAME -> the cursor at its
@@ -621,7 +628,13 @@ export class CsLspExtractor implements SurfaceExtractor {
     });
   }
 
+  /** False once the Roslyn LS child has exited, errored, or been disposed. */
+  isAlive(): boolean {
+    return this.dead === undefined && this.proc.exitCode === null && this.proc.signalCode === null;
+  }
+
   dispose(): void {
+    this.failAll(new Error("Roslyn LS disposed"));
     signalChild(this.proc);
     try {
       fs.rmSync(this.logDir, { recursive: true, force: true });
@@ -668,9 +681,20 @@ export class CsLspExtractor implements SurfaceExtractor {
   }
 
   private send(message: unknown): void {
+    if (this.dead !== undefined) {
+      return;
+    }
+    const stdin = this.proc.stdin as { destroyed?: boolean; writable?: boolean; write(d: unknown): unknown } | undefined;
+    if (stdin === undefined || stdin.destroyed === true || stdin.writable === false) {
+      return;
+    }
     const body = Buffer.from(JSON.stringify(message));
-    this.proc.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
-    this.proc.stdin.write(body);
+    try {
+      stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
+      stdin.write(body);
+    } catch (err) {
+      this.failAll(new Error(`roslyn LS stdin write error: ${err instanceof Error ? err.message : String(err)}`));
+    }
   }
 
   private onData(chunk: Buffer): void {

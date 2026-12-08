@@ -19,6 +19,7 @@
 
 import { spawn, ChildProcessWithoutNullStreams } from "child_process";
 import * as fs from "fs";
+import * as path from "path";
 import { fileURLToPath } from "url";
 import { signalChild } from "./signalChild";
 import type {
@@ -99,6 +100,7 @@ export class GoLspExtractor implements SurfaceExtractor {
   private constructor(private readonly proc: ChildProcessWithoutNullStreams) {
     proc.stdout.on("data", (chunk: Buffer) => this.onData(chunk));
     proc.stderr.on("data", () => {}); // gopls logs to stderr; not the surface's concern
+    proc.stdin?.on?.("error", (err) => this.failAll(new Error(`gopls stdin error: ${err.message}`)));
     proc.on("error", (err) => this.failAll(new Error(`gopls process error: ${err.message}`)));
     proc.on("exit", (code, signal) =>
       this.failAll(new Error(`gopls exited before replying (code=${code}, signal=${signal})`)),
@@ -377,7 +379,7 @@ export class GoLspExtractor implements SurfaceExtractor {
         return undefined;
       }
     }
-    return firstEditOf(action.edit);
+    return sameFileSingleEdit(action.edit, cursor.uri);
   }
 
   /** Where the workspace uses the symbol under the cursor. gopls scopes the
@@ -409,8 +411,14 @@ export class GoLspExtractor implements SurfaceExtractor {
    *  arm is unmeasured and must not be assumed.
    *
    *  KIND NUMBERING IS THE LSP'S, not vscode's. */
-  async documentSymbolsForTest(uri: string): Promise<unknown> {
+  /** The raw hierarchical documentSymbol tree for a file (LSP kind numbering). */
+  async documentSymbols(uri: string): Promise<unknown> {
     return this.request("textDocument/documentSymbol", { textDocument: { uri } });
+  }
+
+  /** Backward-compatible alias for `documentSymbols(uri)`. */
+  async documentSymbolsForTest(uri: string): Promise<unknown> {
+    return this.documentSymbols(uri);
   }
 
   async membersOfType(defCursor: SourceCursor): Promise<CompletionMember[]> {
@@ -450,7 +458,13 @@ export class GoLspExtractor implements SurfaceExtractor {
     return resolveGoTypeCursorWithHint(candidates, name, hint);
   }
 
+  /** False once the gopls child has exited, errored, or been disposed. */
+  isAlive(): boolean {
+    return this.dead === undefined && this.proc.exitCode === null && this.proc.signalCode === null;
+  }
+
   dispose(): void {
+    this.failAll(new Error("gopls disposed"));
     signalChild(this.proc);
   }
 
@@ -491,9 +505,20 @@ export class GoLspExtractor implements SurfaceExtractor {
   }
 
   private send(message: unknown): void {
+    if (this.dead !== undefined) {
+      return;
+    }
+    const stdin = this.proc.stdin as { destroyed?: boolean; writable?: boolean; write(d: unknown): unknown } | undefined;
+    if (stdin === undefined || stdin.destroyed === true || stdin.writable === false) {
+      return;
+    }
     const body = Buffer.from(JSON.stringify(message));
-    this.proc.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
-    this.proc.stdin.write(body);
+    try {
+      stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
+      stdin.write(body);
+    } catch (err) {
+      this.failAll(new Error(`gopls stdin write error: ${err instanceof Error ? err.message : String(err)}`));
+    }
   }
 
   private onData(chunk: Buffer): void {
@@ -571,23 +596,61 @@ function rangesTouch(a: LspRange, b: LspRange): boolean {
   return !before(a, b) && !before(b, a);
 }
 
-function firstEditOf(edit: LspWorkspaceEdit | undefined): QualifyEdit | undefined {
+function canonicalFilePathForUri(uri: string): string | undefined {
+  if (!uri.startsWith("file:")) {
+    return undefined;
+  }
+  try {
+    const raw = fileURLToPath(uri);
+    try {
+      return fs.realpathSync(raw);
+    } catch {
+      return path.resolve(raw);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function urisMatch(a: string, b: string): boolean {
+  if (a === b) {
+    return true;
+  }
+  const pa = canonicalFilePathForUri(a);
+  const pb = canonicalFilePathForUri(b);
+  return pa !== undefined && pb !== undefined && pa === pb;
+}
+
+/** Enforce the single-file, single-edit qualifyImport contract (matching
+ *  `src/vscode/goExtractor.ts`). Multi-edit Go import rewrites (such as
+ *  converting single-line `import "a"` into `import (\n...\n)`) are refused
+ *  rather than truncated to edit `[0]`, which would leave an unclosed `(`. */
+function sameFileSingleEdit(edit: LspWorkspaceEdit | undefined, targetUri: string): QualifyEdit | undefined {
   if (!edit) {
     return undefined;
   }
-  if (edit.changes) {
-    for (const edits of Object.values(edit.changes)) {
+  const entries: Array<{ uri: string; edits: Array<{ range: LspRange; newText: string }> }> = [];
+  if (edit.documentChanges && edit.documentChanges.length > 0) {
+    for (const change of edit.documentChanges) {
+      const docUri = change.textDocument?.uri;
+      if (typeof docUri !== "string" || !Array.isArray(change.edits)) {
+        return undefined;
+      }
+      if (change.edits.length > 0) {
+        entries.push({ uri: docUri, edits: change.edits });
+      }
+    }
+  } else if (edit.changes) {
+    for (const [docUri, edits] of Object.entries(edit.changes)) {
       if (edits && edits.length > 0) {
-        return toQualifyEdit(edits[0]);
+        entries.push({ uri: docUri, edits });
       }
     }
   }
-  for (const change of edit.documentChanges ?? []) {
-    if (change.edits && change.edits.length > 0) {
-      return toQualifyEdit(change.edits[0]);
-    }
+  if (entries.length !== 1 || !urisMatch(entries[0].uri, targetUri) || entries[0].edits.length !== 1) {
+    return undefined;
   }
-  return undefined;
+  return toQualifyEdit(entries[0].edits[0]);
 }
 
 function toQualifyEdit(edit: { range: LspRange; newText: string }): QualifyEdit {

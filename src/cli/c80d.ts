@@ -14,6 +14,7 @@ import { canonicalRoot, lockPathFor, socketPathFor } from "./paths";
 import { languagesAtRoot, projectRootForFile, ProjectPool } from "./projectPool";
 import { DiskSync } from "./diskSync";
 import { languageForFile } from "./language";
+import type { RemediateParams } from "./remediateCore";
 import type {
   DaemonRequest,
   DaemonResponse,
@@ -51,6 +52,9 @@ function readableText(uri: string): string | undefined {
 
 const pool = new ProjectPool(log);
 const disk = new DiskSync(pool);
+pool.setBeforeStart((projectRoot, languageId) => {
+  disk.prime(projectRoot, languageId);
+});
 
 let idleTimer: NodeJS.Timeout | undefined;
 let connections = 0;
@@ -85,11 +89,15 @@ function tryConnect(pathToSocket: string, timeoutMs = 300): Promise<boolean> {
   });
 }
 
-async function waitForSocket(timeoutMs: number): Promise<boolean> {
+async function waitForSocket(timeoutMs: number, ownerPid?: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await tryConnect(socketPath)) {
       return true;
+    }
+    // If the starting owner died before listening, do not stall the full 10s.
+    if (ownerPid !== undefined && !pidAlive(ownerPid)) {
+      return await tryConnect(socketPath);
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -121,19 +129,25 @@ async function acquireLock(): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       fs.mkdirSync(lockPath, { recursive: false, mode: 0o700 });
-      fs.writeFileSync(path.join(lockPath, "pid"), String(process.pid));
+      // Write `owner` before `pid` so any contender observing a live `pid`
+      // already sees its owner token.
       fs.writeFileSync(path.join(lockPath, "owner"), ownerToken);
+      fs.writeFileSync(path.join(lockPath, "pid"), String(process.pid));
       return true;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== "EEXIST") {
         throw err;
       }
-      // Learn the owner. Wait through the mkdir→pid window, and bail out the
-      // moment a socket answers.
+      // Learn the owner (capturing `inspectedOwner` alongside `ownerPid` so a
+      // brand-new starter that replaces the lock later cannot share the same
+      // inspected identity). Wait through the mkdir→pid window, and bail out
+      // the moment a socket answers.
       let ownerPid: number | undefined;
+      let inspectedOwner: string | undefined;
       const learnDeadline = Date.now() + START_GRACE_MS;
       while (Date.now() < learnDeadline) {
+        inspectedOwner = readLockOwner();
         ownerPid = readLockPid();
         if (ownerPid !== undefined) {
           break;
@@ -147,40 +161,109 @@ async function acquireLock(): Promise<boolean> {
         await sleep(50);
       }
       if (ownerPid !== undefined && ownerPid !== process.pid && pidAlive(ownerPid)) {
-        if (await waitForSocket(SOCKET_WAIT_MS)) {
+        if (await waitForSocket(SOCKET_WAIT_MS, ownerPid)) {
           return false;
         }
       }
-      // Dead pid (SIGKILL) or a stuck owner with no listener: evict.
+      // Dead pid (SIGKILL) or a stuck owner with no listener: evict atomically
+      // via rename to a unique tomb before deleting, so a racing live starter
+      // that just replaced the lock cannot have its directory deleted under it.
       if (await tryConnect(socketPath)) {
         return false;
       }
+      const tomb = `${lockPath}.stale.${process.pid}.${randomUUID().slice(0, 8)}`;
       try {
-        fs.rmSync(lockPath, { recursive: true, force: true });
+        fs.renameSync(lockPath, tomb);
       } catch {
-        // another contender is removing it; the retry decides
+        continue;
+      }
+      const movedOwner = readFileTrimmed(path.join(tomb, "owner"));
+      const movedPid = readPositiveInt(path.join(tomb, "pid"));
+      const movedLiveStarter =
+        (movedPid !== undefined &&
+          movedPid !== process.pid &&
+          pidAlive(movedPid) &&
+          (movedOwner === undefined || movedOwner !== inspectedOwner || movedPid !== ownerPid)) ||
+        (movedPid === undefined && (movedOwner !== inspectedOwner || ownerPid !== undefined));
+      if (movedLiveStarter) {
+        try {
+          fs.renameSync(tomb, lockPath);
+        } catch {
+          // Another starter already recreated lockPath; drop the moved copy so
+          // `.stale.*` dirs never leak.
+          try {
+            fs.rmSync(tomb, { recursive: true, force: true });
+          } catch {
+            // best effort
+          }
+        }
+        if (await waitForSocket(SOCKET_WAIT_MS, movedPid)) {
+          return false;
+        }
+        continue;
+      }
+      try {
+        fs.rmSync(tomb, { recursive: true, force: true });
+      } catch {
+        // best effort
       }
     }
   }
   return false;
 }
 
-function readLockPid(): number | undefined {
+function readFileTrimmed(p: string): string | undefined {
   try {
-    const raw = fs.readFileSync(path.join(lockPath, "pid"), "utf8").trim();
-    const pid = Number(raw);
-    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+    const raw = fs.readFileSync(p, "utf8").trim();
+    return raw.length > 0 ? raw : undefined;
   } catch {
     return undefined;
   }
 }
 
-function pidAlive(pid: number): boolean {
+function readPositiveInt(p: string): number | undefined {
+  const raw = readFileTrimmed(p);
+  if (raw === undefined) {
+    return undefined;
+  }
+  const value = Number(raw);
+  return Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function readLockPid(): number | undefined {
+  return readPositiveInt(path.join(lockPath, "pid"));
+}
+
+function readLockOwner(): string | undefined {
+  return readFileTrimmed(path.join(lockPath, "owner"));
+}
+
+function isLinuxZombie(pid: number): boolean {
+  if (process.platform !== "linux") {
+    return false;
+  }
   try {
-    process.kill(pid, 0);
-    return true;
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const close = stat.lastIndexOf(")");
+    if (close < 0) {
+      return false;
+    }
+    const state = stat.slice(close + 1).trimStart()[0];
+    return state === "Z" || state === "X";
   } catch {
     return false;
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  if (isLinuxZombie(pid)) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return !isLinuxZombie(pid);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
@@ -193,13 +276,10 @@ function ownsLock(): boolean {
   }
 }
 
-/** Exit without deleting socket/lock artifacts: they belong to the winner. */
+/** Exit without deleting socket/lock artifacts: they belong to the winner.
+ *  Never call `server.close()` here: on POSIX libuv unlinks `socketPath` by
+ *  pathname during close, which would delete the winner's live socket. */
 function exitAsLoser(): void {
-  try {
-    server.close();
-  } catch {
-    // never listened
-  }
   process.exit(0);
 }
 
@@ -211,21 +291,26 @@ async function shutdown(code: number): Promise<void> {
   if (idleTimer !== undefined) {
     clearTimeout(idleTimer);
   }
-  try {
-    server.close();
-  } catch {
-    // never listened
+  const owner = ownsLock();
+  if (owner) {
+    try {
+      server.close();
+    } catch {
+      // never listened
+    }
   }
   try {
     await pool.dispose();
   } catch (err) {
     log(`dispose failed: ${err instanceof Error ? err.message : String(err)}`);
   }
-  for (const p of [socketPath, lockPath]) {
-    try {
-      fs.rmSync(p, { recursive: true, force: true });
-    } catch {
-      // best effort
+  if (owner && ownsLock()) {
+    for (const p of [socketPath, lockPath]) {
+      try {
+        fs.rmSync(p, { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
     }
   }
   process.exit(code);
@@ -247,7 +332,7 @@ interface WarmTarget {
 }
 
 function warmTargets(params: Record<string, unknown>): WarmTarget[] {
-  const projectRoot = typeof params.projectRoot === "string" ? params.projectRoot : undefined;
+  const projectRoot = resolveProjectRootParam(params.projectRoot);
   const languageId = typeof params.languageId === "string" ? params.languageId : undefined;
   if (projectRoot !== undefined && languageId !== undefined) {
     return [{ projectRoot, languageId }];
@@ -277,20 +362,45 @@ async function warmResult(params: Record<string, unknown>): Promise<{ pid: numbe
   return { pid: process.pid, socketPath, warming };
 }
 
-function resolveQueryTarget(params: Record<string, unknown>): { projectRoot: string; languageId: string } {  let languageId = typeof params.languageId === "string" ? params.languageId : undefined;
-  let projectRoot = typeof params.projectRoot === "string" ? params.projectRoot : undefined;
-  const uri = typeof params.uri === "string" ? params.uri : undefined;
-  if (languageId === undefined && uri !== undefined) {
-    languageId = languageForFile(uri.replace(/^file:\/\//, ""));
+function safeFileURLToPath(uri: string): string | undefined {
+  if (!uri.startsWith("file:")) {
+    return undefined;
   }
-  if (projectRoot === undefined && uri !== undefined) {
-    const filePath = decodeURIComponent(uri.replace(/^file:\/\/\/?/, ""));
+  try {
+    return fileURLToPath(uri);
+  } catch {
+    return undefined;
+  }
+}
+
+function canonicalizeUri(uri: string): string {
+  const fsPath = safeFileURLToPath(uri);
+  return fsPath !== undefined ? pathToFileURL(canonicalRoot(fsPath)).href : uri;
+}
+
+function resolveProjectRootParam(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || raw.length === 0) {
+    return undefined;
+  }
+  return canonicalRoot(path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw));
+}
+
+function resolveQueryTarget(params: Record<string, unknown>): { projectRoot: string; languageId: string } {
+  let languageId = typeof params.languageId === "string" ? params.languageId : undefined;
+  let projectRoot = resolveProjectRootParam(params.projectRoot);
+  const uri = typeof params.uri === "string" ? params.uri : undefined;
+  const rawFilePath = uri !== undefined ? safeFileURLToPath(uri) : undefined;
+  const filePath = rawFilePath !== undefined ? canonicalRoot(rawFilePath) : undefined;
+  if (languageId === undefined && filePath !== undefined) {
+    languageId = languageForFile(filePath);
+  }
+  if (projectRoot === undefined && filePath !== undefined) {
     projectRoot = languageId !== undefined ? projectRootForFile(filePath, languageId) : undefined;
   }
   if (languageId === undefined || projectRoot === undefined) {
     throw new Error("query needs languageId and projectRoot (or a resolvable uri)");
   }
-  return { projectRoot, languageId };
+  return { projectRoot: canonicalRoot(projectRoot), languageId };
 }
 
 /** Wait for initial indexing. A warming server must be reported, never queried
@@ -318,7 +428,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       return { stopped: true };
     case "symbols": {
       const target = resolveQueryTarget(params);
-      const uri = String(params.uri ?? "");
+      const uri = canonicalizeUri(String(params.uri ?? ""));
       if (!(await ensureReady(params, target.projectRoot, target.languageId))) {
         return { warming: true, languageId: target.languageId, projectRoot: target.projectRoot };
       }
@@ -353,21 +463,22 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       }
       // A successful resolve opens the defining file so subsequent edits are
       // tracked (and a delete becomes a close).
-      const text = readableText(cursor.uri);
+      const cursorUri = canonicalizeUri(cursor.uri);
+      const text = readableText(cursorUri);
       if (text !== undefined) {
         await pool.withWrite(target.projectRoot, target.languageId, async (handle) => {
           const tracked = await handle.trackedUris();
-          if (!tracked.includes(cursor.uri)) {
-            await handle.ensureOpen(cursor.uri, text);
+          if (!tracked.includes(cursorUri)) {
+            await handle.ensureOpen(cursorUri, text);
           }
         });
       }
       // The wire is 1-based for lines (human/tool friendly); internal cursors
       // stay 0-based LSP coordinates.
-      return { uri: cursor.uri, line: cursor.line + 1, character: cursor.character };
+      return { uri: cursorUri, line: cursor.line + 1, character: cursor.character };
     }
     case "shape": {
-      const projectRoot = typeof params.projectRoot === "string" ? params.projectRoot : "";
+      const projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";
       const languageId = typeof params.languageId === "string" ? params.languageId : "";
       if (projectRoot === "" || languageId === "") {
         throw new Error("shape needs projectRoot and languageId");
@@ -375,26 +486,64 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       if (!(await ensureReady(params, projectRoot, languageId))) {
         return { warming: true, languageId, projectRoot };
       }
-      const targetFile = typeof params.targetFile === "string" ? params.targetFile : undefined;
+      const targetFile =
+        typeof params.targetFile === "string" ? canonicalRoot(path.isAbsolute(params.targetFile) ? params.targetFile : path.resolve(repoRoot, params.targetFile)) : undefined;
       const targetUri = targetFile !== undefined ? pathToFileURL(targetFile).href : undefined;
       await disk.sync(projectRoot, languageId, targetUri !== undefined ? [targetUri] : []);
-      const result = await pool.withRead(projectRoot, languageId, async (handle) => {
+      const outcome = await pool.withRead(projectRoot, languageId, async (handle) => {
         if (handle.shape === undefined) {
           throw new Error(`no shape pipeline for ${languageId}`);
         }
         return await handle.shape({
           typeName: String(params.typeName ?? ""),
+          languageId,
           budget: typeof params.budget === "number" ? params.budget : 600,
           ...(targetFile !== undefined ? { targetFile } : {}),
           projectRoot,
         });
       });
-      return result ?? null;
+      if (outcome.status === "ok") {
+        return outcome.shape;
+      }
+      if (outcome.status === "ambiguous") {
+        return { ambiguous: true, candidates: outcome.candidates };
+      }
+      return null;
+    }
+    case "remediate": {
+      const projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";
+      const languageId = typeof params.languageId === "string" ? params.languageId : "";
+      const rawFile = typeof params.file === "string" ? params.file : "";
+      const file =
+        rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
+      if (projectRoot === "" || languageId === "" || file === "") {
+        throw new Error("remediate needs projectRoot, languageId and file");
+      }
+      if (!(await ensureReady(params, projectRoot, languageId))) {
+        return { warming: true, languageId, projectRoot };
+      }
+      const uri = pathToFileURL(file).href;
+      await disk.sync(projectRoot, languageId, [uri]);
+      return await pool.withRead(projectRoot, languageId, async (handle) => {
+        if (handle.remediate === undefined) {
+          return {};
+        }
+        const remParams: RemediateParams = {
+          file,
+          wantQualify: params.wantQualify === true,
+          ...(params.cursor !== undefined ? { cursor: params.cursor as RemediateParams["cursor"] } : {}),
+          ...(params.hallucination !== undefined
+            ? { hallucination: params.hallucination as RemediateParams["hallucination"] }
+            : {}),
+        };
+        return await handle.remediate(remParams);
+      });
     }
     case "qualify": {
-      const projectRoot = typeof params.projectRoot === "string" ? params.projectRoot : "";
+      const projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";
       const languageId = typeof params.languageId === "string" ? params.languageId : "";
-      const file = typeof params.file === "string" ? params.file : "";
+      const rawFile = typeof params.file === "string" ? params.file : "";
+      const file = rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
       if (projectRoot === "" || languageId === "" || file === "") {
         throw new Error("qualify needs projectRoot, languageId and file");
       }

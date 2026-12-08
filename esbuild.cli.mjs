@@ -26,8 +26,7 @@ const options = [
   },
 ];
 
-// Daemon/worker entries land in phase 2. Build them the moment they exist so
-// this script never grows per-phase conditionals.
+// Daemon and TS worker entrypoints built alongside the thin CLI client.
 for (const [source, outfile] of [
   ["src/cli/c80d.ts", "dist/c80d.cjs"],
   ["src/cli/tsWorker.ts", "dist/tsWorker.cjs"],

@@ -2,7 +2,7 @@
  * `c80 warm`, `c80 status`, and `c80 stop`. Thin: every one of them is a
  * daemon request, except that `status` must NOT spawn a daemon.
  */
-import { canonicalRoot, socketPathFor } from "../paths";
+import { canonicalRoot, repoRootFor, socketPathFor } from "../paths";
 import { ensureDaemon, requestOnce, stopDaemon } from "../daemonClient";
 import type { DaemonStatus, WarmEntry } from "../protocol";
 import type { CliEnvelope } from "../protocol";
@@ -31,7 +31,7 @@ function meta(root: string, started: number, processStartMs?: number) {
 }
 
 export async function runWarm(opts: DaemonCommandOptions): Promise<DaemonOutcome<{ pid: number; socketPath: string; warming: WarmEntry[] }>> {
-  const root = canonicalRoot(opts.root ?? process.cwd());
+  const root = opts.root !== undefined ? canonicalRoot(opts.root) : repoRootFor(process.cwd());
   const started = Date.now();
   try {
     await ensureDaemon(root);
@@ -65,7 +65,7 @@ export async function runWarm(opts: DaemonCommandOptions): Promise<DaemonOutcome
 }
 
 export async function runStatus(opts: DaemonCommandOptions): Promise<DaemonOutcome<DaemonStatus>> {
-  const root = canonicalRoot(opts.root ?? process.cwd());
+  const root = opts.root !== undefined ? canonicalRoot(opts.root) : repoRootFor(process.cwd());
   const started = Date.now();
   const socketPath = socketPathFor(root);
   let result: DaemonStatus;
@@ -86,7 +86,7 @@ export async function runStatus(opts: DaemonCommandOptions): Promise<DaemonOutco
 }
 
 export async function runStop(opts: DaemonCommandOptions): Promise<DaemonOutcome<{ stopped: boolean }>> {
-  const root = canonicalRoot(opts.root ?? process.cwd());
+  const root = opts.root !== undefined ? canonicalRoot(opts.root) : repoRootFor(process.cwd());
   const started = Date.now();
   const wasRunning = await stopDaemon(root);
   const result = { stopped: true };

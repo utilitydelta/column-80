@@ -2,9 +2,9 @@
  * `c80 verify <file>` — the zero-LSP leg of the CLI. Runs the language's
  * `CompilerOracle` and maps its diagnostics into the frozen wire envelope.
  *
- * Zero-LSP is the invariant: this command never starts a language server and
- * never touches `c80d`. `--remediate` (phase 3) layers the LSP surface on top
- * of exactly this oracle result.
+ * Zero-LSP is the invariant: plain `verify` never starts a language server and
+ * never touches `c80d`. `--remediate` layers the LSP surface on top of exactly
+ * this oracle result.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -19,9 +19,18 @@ import {
 import { CsOracle } from "../../core/csOracle";
 import { PyOracle } from "../../core/pyOracle";
 import type { CompilerOracle } from "../../core/compilerOracle";
-import { classifyHallucination } from "../../core/compilerDirected";
 import { ensureDaemon, requestOnce } from "../daemonClient";
 import { languageForFile } from "../language";
+import { canonicalRoot, repoRootFor } from "../paths";
+import { projectRootForFile } from "../projectPool";
+import {
+  classifyDiagnosticForLanguage,
+  hallucinationLabel,
+  loadRustCrateContext,
+  localRustDefs,
+  terminalPayloadFor,
+  type RemediateReply,
+} from "../remediateCore";
 import {
   CliDiagnostic,
   CliEnvelope,
@@ -38,6 +47,10 @@ export interface VerifyOptions {
   workspaceRoot: string;
   remediate: boolean;
   json: boolean;
+  /** Do not wait for a cold daemon extractor to finish indexing. */
+  noWait?: boolean;
+  /** Milliseconds to wait for cold indexing during `--remediate`. */
+  waitReadyMs?: number;
   /** Epoch ms at process start, for the cold-start measurement. */
   processStartMs?: number;
 }
@@ -106,6 +119,23 @@ function nearestAncestorFile(filePath: string, name: string): string | undefined
 }
 
 const TS_FAMILY = new Set(["typescript", "typescriptreact", "javascript", "javascriptreact"]);
+const DAEMON_LANGUAGES = new Set([
+  "rust",
+  "typescript",
+  "typescriptreact",
+  "javascript",
+  "javascriptreact",
+  "go",
+  "python",
+]);
+
+function isValidQualifyEdit(value: unknown): value is { range: unknown; newText: string } {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const obj = value as { range?: unknown; newText?: unknown };
+  return obj.range !== null && typeof obj.range === "object" && typeof obj.newText === "string";
+}
 
 function mapDiagnostic(
   diagnostic: Diagnostic,
@@ -162,8 +192,8 @@ function textFor(result: VerifyResult): string {
 
 export async function runVerify(opts: VerifyOptions): Promise<CommandOutcome> {
   const started = Date.now();
-  const workspaceRoot = realPath(opts.workspaceRoot);
   const target = realPath(opts.file);
+  const workspaceRoot = repoRootFor(target, opts.workspaceRoot);
   // Process spawn + module load + argument parsing: the part of latency the
   // CLI itself owns. Everything after is the toolchain's.
   const coldStartMs = opts.processStartMs !== undefined ? Math.max(0, started - opts.processStartMs) : 0;
@@ -339,42 +369,143 @@ export async function runVerify(opts: VerifyOptions): Promise<CommandOutcome> {
       .map((diagnostic, index) => ({ diagnostic, mapped: diagnostics[index] }))
       .filter(({ mapped }) => mapped.inTargetFile && mapped.severity === "error");
     if (perFile.length > 0) {
-      let daemonReady = false;
-      try {
-        await ensureDaemon(workspaceRoot);
-        daemonReady = true;
-      } catch {
-        // The compiler's own rendered text is still a truthful payload.
+      const noWait = opts.noWait === true;
+      const waitReadyMs = opts.waitReadyMs ?? 45_000;
+      const daemonProjectRoot = canonicalRoot(projectRootForFile(target, languageId) ?? projectRoot);
+      const requestTimeoutMs = noWait ? 15_000 : Math.max(60_000, waitReadyMs + 15_000);
+
+      let rustLocalDefs: Set<string> | undefined;
+      let rustCrateContext: Awaited<ReturnType<typeof loadRustCrateContext>>;
+      if (languageId === "rust") {
+        try {
+          rustLocalDefs = localRustDefs(fs.readFileSync(target, "utf8"));
+        } catch {
+          rustLocalDefs = undefined;
+        }
+        const needsCrateContext = perFile.some(
+          ({ diagnostic }) => diagnostic.code === "E0432" || diagnostic.code === "E0433",
+        );
+        if (needsCrateContext) {
+          rustCrateContext = await loadRustCrateContext(projectRoot);
+        }
       }
-      for (const { diagnostic } of perFile) {
-        const primary = diagnostic.spans.find((s) => s.isPrimary) ?? diagnostic.spans[0];
+
+      const classifiedEntries = perFile.map(({ diagnostic }) => {
+        const classified = classifyDiagnosticForLanguage(
+          languageId,
+          diagnostic,
+          rustCrateContext?.resolution,
+          rustLocalDefs,
+        );
+        const terminalPayload =
+          classified.kind === "hallucination"
+            ? terminalPayloadFor(languageId, classified.hallucination, rustCrateContext?.catalogPayload)
+            : undefined;
+        return { diagnostic, classified, terminalPayload };
+      });
+
+      const needsDaemon =
+        DAEMON_LANGUAGES.has(languageId) &&
+        classifiedEntries.some(({ classified, terminalPayload }) => {
+          if (terminalPayload !== undefined) {
+            return false;
+          }
+          if (classified.kind === "hallucination") {
+            return (
+              classified.hallucination.kind !== "unresolved-crate" &&
+              classified.hallucination.kind !== "operand-mismatch"
+            );
+          }
+          return true;
+        });
+
+      let daemonReady = false;
+      let daemonWarming = false;
+      if (needsDaemon) {
+        try {
+          await ensureDaemon(workspaceRoot);
+          daemonReady = true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          meta.warnings.push(`daemon unavailable for remediation (${msg}); degraded to compiler diagnostics`);
+        }
+      }
+
+      for (const { diagnostic, classified, terminalPayload } of classifiedEntries) {
+        const label = hallucinationLabel(classified);
+        if (terminalPayload !== undefined) {
+          remediation.push({
+            file: target,
+            hallucinationClass: label,
+            payload: terminalPayload,
+          });
+          continue;
+        }
+
+        let payload: string | undefined;
         let qualifyEdit: { range: unknown; newText: string } | undefined;
-        if (daemonReady && primary !== undefined) {
+        const primary = diagnostic.spans.find((s) => s.isPrimary) ?? diagnostic.spans[0];
+        const wantsLsp =
+          classified.kind === "unresolved-name" ||
+          classified.kind === "unclassified" ||
+          (classified.kind === "hallucination" &&
+            classified.hallucination.kind !== "unresolved-crate" &&
+            classified.hallucination.kind !== "operand-mismatch");
+
+        if (daemonReady && !daemonWarming && wantsLsp) {
+          const cursor =
+            classified.kind === "hallucination"
+              ? classified.hallucination.cursor
+              : classified.kind === "unresolved-name"
+                ? classified.cursor
+                : primary !== undefined
+                  ? { line: primary.lineStart - 1, character: primary.columnStart - 1 }
+                  : undefined;
+          const wantQualify =
+            classified.kind === "unresolved-name" ||
+            classified.kind === "unclassified" ||
+            (languageId === "rust" &&
+              classified.kind === "hallucination" &&
+              classified.hallucination.kind === "unresolved-method");
           try {
-            const edit = (await requestOnce(
+            const raw = (await requestOnce(
               workspaceRoot,
-              "qualify",
+              "remediate",
               {
-                projectRoot,
+                projectRoot: daemonProjectRoot,
                 languageId,
                 file: target,
-                line: primary.lineStart - 1,
-                character: primary.columnStart - 1,
+                ...(cursor !== undefined ? { cursor } : {}),
+                ...(classified.kind === "hallucination" ? { hallucination: classified.hallucination } : {}),
+                wantQualify,
+                noWait,
+                waitReadyMs,
               },
-              20_000,
-            )) as { range: unknown; newText: string } | null;
-            if (edit !== null) {
-              qualifyEdit = { range: edit.range, newText: edit.newText };
+              requestTimeoutMs,
+            )) as (RemediateReply & { warming?: boolean }) | null;
+            if (raw !== null && typeof raw === "object" && raw.warming === true) {
+              daemonWarming = true;
+              meta.warnings.push(
+                `the ${languageId} extractor is still warming; remediation degraded to compiler diagnostics`,
+              );
+            } else if (raw !== null && typeof raw === "object") {
+              if (typeof raw.payload === "string" && raw.payload.length > 0) {
+                payload = raw.payload;
+              }
+              if (isValidQualifyEdit(raw.qualifyEdit)) {
+                qualifyEdit = { range: raw.qualifyEdit.range, newText: raw.qualifyEdit.newText };
+              }
             }
-          } catch {
-            // Optional: a server that cannot qualify degrades the entry.
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            meta.warnings.push(`remediation query degraded (${msg})`);
           }
         }
-        const classified = classifyHallucination(diagnostic);
+
         remediation.push({
           file: target,
-          hallucinationClass: classified?.kind ?? "unclassified",
-          payload: diagnostic.rendered ?? diagnostic.message,
+          hallucinationClass: label,
+          payload: payload ?? diagnostic.rendered ?? diagnostic.message,
           ...(qualifyEdit !== undefined ? { qualifyEdit } : {}),
         });
       }

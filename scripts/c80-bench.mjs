@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "..");
+const runCwd = process.cwd();
 const bin = path.join(repo, "dist", "c80.cjs");
 
 const argv = process.argv.slice(2);
@@ -31,26 +32,54 @@ let out;
 let runtimeDir;
 let harnessRoot;
 let c80Args = [];
+
+const readFlag = (args, index, flag) => {
+  const a = args[index];
+  if (a === flag) {
+    return { value: args[index + 1], nextIndex: index + 1 };
+  }
+  if (a.startsWith(`${flag}=`)) {
+    return { value: a.slice(flag.length + 1), nextIndex: index };
+  }
+  return undefined;
+};
+
+const requireHarnessValue = (flag, opt, rawArg) => {
+  if (opt.value === undefined || opt.value.length === 0 || (rawArg === flag && opt.value.startsWith("--"))) {
+    throw new Error(`${flag} needs a non-empty value`);
+  }
+  return opt.value;
+};
+
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--") {
     c80Args = argv.slice(i + 1);
     break;
   }
-  if (a === "--runs") {
-    runs = Number(argv[++i]);
+  let opt = readFlag(argv, i, "--runs");
+  if (opt !== undefined) {
+    const raw = requireHarnessValue("--runs", opt, a);
+    runs = Number(raw);
+    i = opt.nextIndex;
     continue;
   }
-  if (a === "--out") {
-    out = argv[++i];
+  opt = readFlag(argv, i, "--out");
+  if (opt !== undefined) {
+    out = requireHarnessValue("--out", opt, a);
+    i = opt.nextIndex;
     continue;
   }
-  if (a === "--runtime-dir") {
-    runtimeDir = argv[++i];
+  opt = readFlag(argv, i, "--runtime-dir");
+  if (opt !== undefined) {
+    runtimeDir = path.resolve(runCwd, requireHarnessValue("--runtime-dir", opt, a));
+    i = opt.nextIndex;
     continue;
   }
-  if (a === "--root") {
-    harnessRoot = argv[++i];
+  opt = readFlag(argv, i, "--root");
+  if (opt !== undefined) {
+    harnessRoot = requireHarnessValue("--root", opt, a);
+    i = opt.nextIndex;
     continue;
   }
   throw new Error(`unknown harness argument ${a}`);
@@ -62,17 +91,135 @@ if (!Number.isInteger(runs) || runs < 1) {
   throw new Error("--runs must be a positive integer");
 }
 
-const daemonCommand = ["warm", "status", "stop"].includes(c80Args[0]);
-// A daemon benchmark must not attach to a live workspace daemon. Give it a
-// private runtime dir and reap whatever it started.
+const subcommand = c80Args[0];
+const usesDaemon =
+  ["warm", "status", "stop", "shape"].includes(subcommand) ||
+  (subcommand === "verify" && c80Args.includes("--remediate"));
+const expectJson = c80Args.includes("--json");
+
+// Any benchmark that may spawn `c80d` must not attach to a live workspace
+// daemon. Give it a private 0700 runtime dir and reap every daemon it started.
 let createdRuntime = false;
-if (daemonCommand && runtimeDir === undefined) {
-  runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "c80bench-rt-"));
+if (usesDaemon && runtimeDir === undefined) {
+  runtimeDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "c80bench-rt-")));
+  try {
+    fs.chmodSync(runtimeDir, 0o700);
+  } catch {
+    // Windows ignores POSIX mode
+  }
   createdRuntime = true;
 }
-const rootArgIndex = c80Args.indexOf("--root");
-const root = harnessRoot ?? (rootArgIndex >= 0 ? c80Args[rootArgIndex + 1] : repo);
+
+const canonicalRoot = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+};
+
+const repoRootFor = (startPath) => {
+  let dir = canonicalRoot(startPath);
+  try {
+    if (fs.statSync(dir).isFile()) {
+      dir = path.dirname(dir);
+    }
+  } catch {
+    dir = path.dirname(dir);
+  }
+  const startDir = dir;
+  for (;;) {
+    if (fs.existsSync(path.join(dir, ".git"))) {
+      return dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return startDir;
+    }
+    dir = parent;
+  }
+};
+
+const findArgValue = (args, flag) => {
+  for (let i = 0; i < args.length; i++) {
+    const opt = readFlag(args, i, flag);
+    if (opt !== undefined && typeof opt.value === "string" && opt.value.length > 0) {
+      return opt.value;
+    }
+  }
+  return undefined;
+};
+
+const findVerifyPositional = (args) => {
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--wait-ready") {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("-")) {
+      continue;
+    }
+    return a;
+  }
+  return undefined;
+};
+
+const stopRoots = new Set();
+const addStopTarget = (targetPath) => {
+  const resolved = canonicalRoot(targetPath);
+  const baseDir = (() => {
+    try {
+      return fs.statSync(resolved).isFile() ? path.dirname(resolved) : resolved;
+    } catch {
+      return resolved;
+    }
+  })();
+  stopRoots.add(baseDir);
+  stopRoots.add(repoRootFor(resolved));
+};
+
+addStopTarget(runCwd);
+if (harnessRoot !== undefined) {
+  addStopTarget(path.resolve(runCwd, harnessRoot));
+}
+const c80Root = findArgValue(c80Args, "--root");
+if (c80Root !== undefined) {
+  addStopTarget(path.resolve(runCwd, c80Root));
+}
+const explicitFile =
+  findArgValue(c80Args, "--file") ?? (subcommand === "verify" ? findVerifyPositional(c80Args) : undefined);
+if (explicitFile !== undefined) {
+  addStopTarget(path.resolve(runCwd, explicitFile));
+}
 const childEnv = runtimeDir !== undefined ? { ...process.env, C80_RUNTIME_DIR: runtimeDir } : { ...process.env };
+
+const isProcessAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const close = stat.lastIndexOf(")");
+      if (close >= 0) {
+        const state = stat.slice(close + 1).trimStart()[0];
+        if (state === "Z" || state === "X") {
+          return false;
+        }
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+};
+
+const sleepSync = (ms) => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
 
 const percentile = (values, p) => {
   const sorted = [...values].sort((a, b) => a - b);
@@ -88,37 +235,94 @@ const stats = (values) => ({
 });
 
 const records = [];
-for (let run = 1; run <= runs; run++) {
-  const t0 = performance.now();
-  const res = spawnSync(process.execPath, [bin, ...c80Args], {
-    cwd: repo,
-    encoding: "utf8",
-    maxBuffer: 32 * 1024 * 1024,
-    env: childEnv,
-  });
-  const wallMs = performance.now() - t0;
-  let meta = {};
-  let verdict;
-  try {
-    const env = JSON.parse((res.stdout || "").trim());
-    meta = env.meta || {};
-    verdict = env.result?.verdict;
-  } catch {
-    // non-JSON or refused: keep the wall clock, record the status
+const runMetaFlags = [];
+try {
+  for (let run = 1; run <= runs; run++) {
+    const t0 = performance.now();
+    const res = spawnSync(process.execPath, [bin, ...c80Args], {
+      cwd: runCwd,
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+      env: childEnv,
+    });
+    const wallMs = performance.now() - t0;
+    const stdoutTrimmed = (res.stdout || "").trim();
+    let meta = {};
+    let verdict;
+    try {
+      const env = JSON.parse(stdoutTrimmed);
+      meta = env.meta || {};
+      verdict = env.result?.verdict;
+      if (typeof meta.workspaceRoot === "string" && meta.workspaceRoot.length > 0) {
+        addStopTarget(meta.workspaceRoot);
+      }
+    } catch {
+      // non-JSON or refused: keep the wall clock, record the status
+    }
+    records.push({
+      run,
+      phase: run === 1 ? "cold" : "hot",
+      status: res.status,
+      wallMs,
+      coldStartMs: meta.coldStartMs,
+      queryMs: meta.queryMs,
+      verdict,
+    });
+    runMetaFlags.push({ hasOutput: stdoutTrimmed.length > 0 });
+    process.stderr.write(
+      `run ${run}/${runs} (${run === 1 ? "cold" : "hot"}) wall=${wallMs.toFixed(1)}ms ` +
+        `cli=${meta.coldStartMs ?? "?"}ms query=${meta.queryMs ?? "?"}ms status=${res.status} verdict=${verdict ?? "-"}\n`,
+    );
   }
-  records.push({
-    run,
-    phase: run === 1 ? "cold" : "hot",
-    status: res.status,
-    wallMs,
-    coldStartMs: meta.coldStartMs,
-    queryMs: meta.queryMs,
-    verdict,
-  });
-  process.stderr.write(
-    `run ${run}/${runs} (${run === 1 ? "cold" : "hot"}) wall=${wallMs.toFixed(1)}ms ` +
-      `cli=${meta.coldStartMs ?? "?"}ms query=${meta.queryMs ?? "?"}ms status=${res.status} verdict=${verdict ?? "-"}\n`,
-  );
+} finally {
+  if (usesDaemon) {
+    // Reap every daemon this benchmark may have started, then drop our private runtime dir.
+    for (const root of stopRoots) {
+      try {
+        spawnSync(process.execPath, [bin, "stop", "--root", root, "--json"], {
+          cwd: runCwd,
+          encoding: "utf8",
+          timeout: 20000,
+          env: childEnv,
+        });
+      } catch {
+        // best effort
+      }
+    }
+    if (createdRuntime && runtimeDir !== undefined) {
+      // Fallback: if any lock dir survived inside our private runtime dir,
+      // signal its PID and wait briefly for exit before removing the directory.
+      const fallbackPids = [];
+      try {
+        for (const entry of fs.readdirSync(runtimeDir, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name.endsWith(".lock")) {
+            try {
+              const pid = Number(fs.readFileSync(path.join(runtimeDir, entry.name, "pid"), "utf8").trim());
+              if (Number.isInteger(pid) && pid > 0) {
+                process.kill(pid, "SIGTERM");
+                fallbackPids.push(pid);
+              }
+            } catch {
+              // already gone
+            }
+          }
+        }
+      } catch {
+        // best effort
+      }
+      if (fallbackPids.length > 0) {
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && fallbackPids.some(isProcessAlive)) {
+          sleepSync(50);
+        }
+      }
+      try {
+        fs.rmSync(runtimeDir, { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
+    }
+  }
 }
 
 const numeric = (values) => values.filter((v) => typeof v === "number");
@@ -134,14 +338,23 @@ const recordsStats = (subset) => ({
 
 const cold = records[0] ?? null;
 const hot = records.slice(1);
-const succeeded = records.some((r) => r.status === 0);
+// `verify` exit 1 (`verdict: "errors"`) is a valid measured run (compiler found
+// diagnostics, not a CLI refusal or crash). Require parsed `verdict === "errors"`
+// when `--json` was requested, and non-empty stdout when non-JSON, so Node load
+// crashes (exit 1, empty stdout) are never misreported as succeeded.
+const isValidRun = (r, index) =>
+  r.status === 0 ||
+  (subcommand === "verify" &&
+    r.status === 1 &&
+    (expectJson ? r.verdict === "errors" : runMetaFlags[index]?.hasOutput === true));
+const succeeded = records.some(isValidRun);
 const summary = {
   command: ["c80", ...c80Args],
   runs,
   succeeded,
-  notes: daemonCommand
-    ? "daemon command: run 1 is cold against this runtime dir (may spawn c80d); later runs are hot"
-    : "compile/LSP command: run 1 is cold in the OS/toolchain sense; later runs are hot",
+  notes: usesDaemon
+    ? "daemon-backed command: run 1 is cold against an isolated runtime dir (may spawn c80d); later runs are hot"
+    : "compile command: run 1 is cold in the OS/toolchain sense; later runs are hot",
   statuses: records.map((r) => ({ run: r.run, phase: r.phase, status: r.status, verdict: r.verdict })),
   cold,
   hot,
@@ -154,7 +367,7 @@ const summary = {
 
 console.log(JSON.stringify(summary, null, 2));
 if (out) {
-  const dest = path.resolve(repo, out);
+  const dest = path.resolve(runCwd, out);
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.writeFileSync(dest, `${JSON.stringify(summary, null, 2)}\n`);
   console.error(`wrote ${dest}`);
@@ -163,25 +376,4 @@ if (out) {
 // latency. Make that visible to a script.
 if (!succeeded) {
   process.exitCode = 1;
-}
-
-if (daemonCommand) {
-  // Reap the daemon this benchmark started, then drop the private runtime dir.
-  try {
-    spawnSync(process.execPath, [bin, "stop", "--root", root, "--json"], {
-      cwd: repo,
-      encoding: "utf8",
-      timeout: 20000,
-      env: childEnv,
-    });
-  } catch {
-    // best effort
-  }
-  if (createdRuntime) {
-    try {
-      fs.rmSync(runtimeDir, { recursive: true, force: true });
-    } catch {
-      // best effort
-    }
-  }
 }

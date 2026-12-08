@@ -103,25 +103,53 @@ function positionAt(text: string, offset: number): { line: number; character: nu
   return { line, character: bounded - lineStart };
 }
 
+function canonicalFsPath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function dirStatToken(dir: string): string {
+  try {
+    const st = fs.statSync(dir);
+    return `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+
 export class TsLsExtractor implements SurfaceExtractor {
   private readonly service: tsTypes.LanguageService;
-  // In-memory buffers over the disk state (unsaved editors). Keyed by resolved
-  // fs path; the version bump is what invalidates the service's program.
+  // In-memory buffers over the disk state (unsaved editors). Keyed by canonical
+  // fs path so symlinked URIs never duplicate program entries.
   private readonly overlays = new Map<string, { text: string; version: number }>();
+  // Monotonic across close+reopen cycles so TypeScript never mistakes a
+  // reopened buffer's version string for the pre-close snapshot.
+  private nextOverlayVersion = 1;
+  // Bumped on external invalidations (e.g. git checkout) so even non-overlaid
+  // files whose mtime and size were preserved still rebuild their snapshot.
+  private diskEpoch = 0;
   private disposed = false;
-  // The raw config and the construction-time file list: re-parsing the config
-  // on every program build is what makes a source file CREATED after startup
-  // visible without an fs.watch layer.
+  // Raw config + cached file list + watched-directory stat snapshot: only
+  // re-parses when explicitly invalidated or when a watched directory's stat
+  // actually changed (picking up newly created/deleted files even in the same
+  // tick, while doing zero tree walks across read-only queries).
   private readonly configData: unknown;
   private readonly projectRoot: string;
-  private readonly initialFileNames: string[];
+  private cachedFileNames: string[] = [];
+  private watchedDirs = new Map<string, string>();
+  private watchedTruncated = false;
+  private fileNamesDirty = false;
 
   private constructor(
     private readonly ts: TsModule,
     projectRoot: string,
   ) {
-    this.projectRoot = path.resolve(projectRoot);
-    const configPath = path.join(projectRoot, "tsconfig.json");
+    this.projectRoot = canonicalFsPath(projectRoot);
+    const configPath = path.join(this.projectRoot, "tsconfig.json");
     // A MISSING tsconfig runs under default options (the surface's contract).
     // A tsconfig that EXISTS but cannot be read or parsed is a named
     // start-time rejection: silently answering under options the project did
@@ -132,9 +160,8 @@ export class TsLsExtractor implements SurfaceExtractor {
     if (config.error) {
       throw tsConfigError(ts, configPath, [config.error]);
     }
-    const parsed = ts.parseJsonConfigFileContent(config.config ?? {}, ts.sys, projectRoot);
     this.configData = config.config ?? {};
-    this.initialFileNames = parsed.fileNames.map((f) => path.resolve(f));
+    const parsed = this.parseProjectFiles();
     if (configExists) {
       // Config-level failures (circular extends, bad option values) land in
       // parsed.errors. TS18003 "no inputs were found" is a project SHAPE (an
@@ -154,7 +181,7 @@ export class TsLsExtractor implements SurfaceExtractor {
       // when open, else the file's mtime+size. Dependency trees are versioned
       // constantly; they do not change mid-session, so they keep the old "1".
       getScriptVersion: (f) => {
-        const file = path.resolve(f);
+        const file = canonicalFsPath(f);
         const overlay = this.overlays.get(file);
         if (overlay !== undefined) {
           return `o${overlay.version}`;
@@ -164,20 +191,20 @@ export class TsLsExtractor implements SurfaceExtractor {
         }
         try {
           const st = fs.statSync(file);
-          return `d${Math.floor(st.mtimeMs)}:${st.size}`;
+          return `d${this.diskEpoch}:${Math.floor(st.mtimeMs)}:${st.size}`;
         } catch {
           return "missing";
         }
       },
       getScriptSnapshot: (f) => {
-        const text = this.fileText(path.resolve(f));
+        const text = this.fileText(canonicalFsPath(f));
         return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
       },
-      getCurrentDirectory: () => projectRoot,
+      getCurrentDirectory: () => this.projectRoot,
       getCompilationSettings: () => parsed.options,
       getDefaultLibFileName: (o) => ts.getDefaultLibFilePath(o),
-      fileExists: (f) => this.overlays.has(path.resolve(f)) || ts.sys.fileExists(f),
-      readFile: (f) => this.fileText(path.resolve(f)),
+      fileExists: (f) => this.overlays.has(canonicalFsPath(f)) || ts.sys.fileExists(f),
+      readFile: (f) => this.fileText(canonicalFsPath(f)),
       readDirectory: ts.sys.readDirectory,
       directoryExists: ts.sys.directoryExists,
       getDirectories: ts.sys.getDirectories,
@@ -204,13 +231,20 @@ export class TsLsExtractor implements SurfaceExtractor {
   }
 
   openDocument(uri: string, text: string): void {
-    const file = path.resolve(fileURLToPath(uri));
-    const version = (this.overlays.get(file)?.version ?? 1) + 1;
+    const file = canonicalFsPath(fileURLToPath(uri));
+    const version = ++this.nextOverlayVersion;
     this.overlays.set(file, { text, version });
   }
 
   applyEdit(uri: string, newText: string): void {
     this.openDocument(uri, newText);
+  }
+
+  /** Force non-overlaid disk snapshots to rebuild on the next query (used after
+   *  git checkout or mtime-preserving writes). */
+  invalidateDiskVersions(): void {
+    this.diskEpoch += 1;
+    this.fileNamesDirty = true;
   }
 
   /** Every URI currently carrying an in-memory overlay. This is the set
@@ -222,7 +256,7 @@ export class TsLsExtractor implements SurfaceExtractor {
   /** Idempotent open: no-op when the file is already overlaid with identical
    *  text, applyEdit when it differs, open-from-disk when `text` is omitted. */
   ensureOpen(uri: string, text?: string): void {
-    const file = path.resolve(fileURLToPath(uri));
+    const file = canonicalFsPath(fileURLToPath(uri));
     const existing = this.overlays.get(file);
     if (existing !== undefined) {
       if (text === undefined || existing.text === text) {
@@ -244,23 +278,213 @@ export class TsLsExtractor implements SurfaceExtractor {
   /** Drop the overlay. The file stays in the program if it still exists on
    *  disk (the project owns it); this only stops tracking unsaved text. */
   closeDocument(uri: string): void {
-    this.overlays.delete(path.resolve(fileURLToPath(uri)));
+    this.overlays.delete(canonicalFsPath(fileURLToPath(uri)));
+    this.fileNamesDirty = true;
   }
 
-  /** The project's file list AS IT IS NOW. Re-parsing is deliberate: the
-   *  construction-time list is frozen, so a source file created (or removed)
-   *  after startup would otherwise be invisible forever. This runs once per
-   *  program build, which a version change already made necessary. */
+  /** Parse the tsconfig file list once and record every directory whose
+   *  contents can affect `parsed.fileNames` so future `currentFileNames()`
+   *  calls skip re-walking disk until a watched directory changes.
+   *
+   *  Recursive directory watching is scoped strictly to `parsed.wildcardDirectories`
+   *  (or `cfg.include` / `readDirectory` roots when absent) and skips standard
+   *  artifact/excluded trees so unrelated root dirs (`dist/`, `docs/`, `session-*`)
+   *  never exhaust the budget and hide real source subdirs. If the dir cap is
+   *  still exceeded, `watchedTruncated` stays true so new files are never missed. */
+  private parseProjectFiles(): tsTypes.ParsedCommandLine {
+    const SKIP_DIR_NAMES = new Set([
+      "node_modules",
+      "dist",
+      "build",
+      "target",
+      "out",
+      "coverage",
+      ".venv",
+      "venv",
+      "bin",
+      "obj",
+    ]);
+    const MAX_WATCHED_DIRS = 4096;
+    const readDirRoots = new Set<string>();
+    const nonRecursiveDirs = new Set<string>();
+    const recordDir = (set: Set<string>, dir: string): void => {
+      const resolved = canonicalFsPath(dir);
+      if (!resolved.includes(`${path.sep}node_modules${path.sep}`)) {
+        set.add(resolved);
+      }
+    };
+    // Wrap only existing ParseConfigHost methods so minimal fakeTs stubs
+    // (which omit optional sys helpers) keep working verbatim.
+    const baseSys = this.ts.sys;
+    const hostSys: tsTypes.ParseConfigHost = {
+      ...baseSys,
+      ...(typeof baseSys.readDirectory === "function"
+        ? {
+            readDirectory: (rootDir, extensions, excludes, includes, depth) => {
+              recordDir(readDirRoots, rootDir);
+              return baseSys.readDirectory(rootDir, extensions, excludes, includes, depth);
+            },
+          }
+        : {}),
+    };
+    const parsed = this.ts.parseJsonConfigFileContent(this.configData, hostSys, this.projectRoot);
+    this.cachedFileNames = parsed.fileNames.map((f) => canonicalFsPath(f));
+
+    // Collect excluded directory paths declared by tsconfig `exclude`.
+    const cfg = this.configData as { include?: unknown; exclude?: unknown; files?: unknown };
+    const excludedDirs = new Set<string>();
+    if (Array.isArray(cfg?.exclude)) {
+      for (const entry of cfg.exclude) {
+        if (typeof entry !== "string") {
+          continue;
+        }
+        const head = entry.split(/[*?]/)[0].replace(/\/+$/, "");
+        if (head.length > 0) {
+          excludedDirs.add(canonicalFsPath(path.resolve(this.projectRoot, head)));
+        }
+      }
+    }
+
+    // Seed recursive roots from TypeScript's own `wildcardDirectories` when
+    // present (exact set of directories whose new files can match tsconfig).
+    const recursiveRoots = new Set<string>();
+    const wildcards = (parsed as { wildcardDirectories?: Record<string, number> }).wildcardDirectories;
+    if (wildcards !== undefined && typeof wildcards === "object") {
+      for (const [dir, flags] of Object.entries(wildcards)) {
+        // WatchDirectoryFlags.Recursive === 1 in TypeScript; non-recursive === 0.
+        if ((flags & 1) !== 0) {
+          recordDir(recursiveRoots, dir);
+        } else {
+          recordDir(nonRecursiveDirs, dir);
+        }
+      }
+    } else if (Array.isArray(cfg?.include) && cfg.include.length > 0) {
+      for (const entry of cfg.include) {
+        if (typeof entry !== "string") {
+          continue;
+        }
+        const head = entry.split(/[*?]/)[0].replace(/\/+$/, "");
+        const candidate = head.length > 0 ? path.resolve(this.projectRoot, head) : this.projectRoot;
+        try {
+          if (fs.statSync(candidate).isDirectory()) {
+            recordDir(recursiveRoots, candidate);
+          } else {
+            recordDir(nonRecursiveDirs, path.dirname(candidate));
+          }
+        } catch {
+          recordDir(nonRecursiveDirs, path.dirname(candidate));
+        }
+      }
+    } else if (readDirRoots.size > 0) {
+      for (const d of readDirRoots) {
+        recordDir(recursiveRoots, d);
+      }
+    } else if (!Array.isArray(cfg?.files)) {
+      recordDir(recursiveRoots, this.projectRoot);
+    }
+
+    // Watch parents of missing `include` directories non-recursively so creating
+    // a previously absent include root invalidates the cache without walking
+    // unrelated siblings under `projectRoot`.
+    if (Array.isArray(cfg?.include)) {
+      for (const entry of cfg.include) {
+        if (typeof entry !== "string") {
+          continue;
+        }
+        const head = entry.split(/[*?]/)[0].replace(/\/+$/, "");
+        if (head.length > 0) {
+          const candidate = path.resolve(this.projectRoot, head);
+          if (!fs.existsSync(candidate)) {
+            recordDir(nonRecursiveDirs, path.dirname(candidate));
+          }
+        }
+      }
+    }
+
+    // Also watch immediate parent directories of every discovered file
+    // (non-recursively) so deletions/additions beside known files are detected.
+    for (const file of this.cachedFileNames) {
+      recordDir(nonRecursiveDirs, path.dirname(file));
+    }
+
+    const visitedDirs = new Set<string>([...nonRecursiveDirs, ...recursiveRoots]);
+    const queue = [...recursiveRoots];
+    const seen = new Set(queue);
+    let truncated = false;
+    while (queue.length > 0) {
+      if (visitedDirs.size >= MAX_WATCHED_DIRS) {
+        truncated = true;
+        break;
+      }
+      const dir = queue.shift() as string;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || SKIP_DIR_NAMES.has(entry.name) || entry.name.startsWith(".")) {
+          continue;
+        }
+        const child = path.join(dir, entry.name);
+        if (excludedDirs.has(child) || excludedDirs.has(canonicalFsPath(child))) {
+          continue;
+        }
+        if (!seen.has(child)) {
+          if (visitedDirs.size >= MAX_WATCHED_DIRS) {
+            truncated = true;
+            break;
+          }
+          seen.add(child);
+          visitedDirs.add(child);
+          queue.push(child);
+        }
+      }
+      if (truncated) {
+        break;
+      }
+    }
+    const nextWatched = new Map<string, string>();
+    for (const dir of visitedDirs) {
+      nextWatched.set(dir, dirStatToken(dir));
+    }
+    this.watchedDirs = nextWatched;
+    this.watchedTruncated = truncated;
+    this.fileNamesDirty = false;
+    return parsed;
+  }
+
+  private watchedDirsChanged(): boolean {
+    if (this.watchedTruncated) {
+      return true;
+    }
+    for (const [dir, prev] of this.watchedDirs) {
+      if (dirStatToken(dir) !== prev) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** The project's current file list: returns the cached list in O(watchedDirs)
+   *  stat checks when no directory changed, and re-parses immediately when a
+   *  file/dir was created or removed (including within the same tick). */
   private currentFileNames(): string[] {
+    if (!this.fileNamesDirty && !this.watchedDirsChanged()) {
+      return this.cachedFileNames;
+    }
     try {
-      const parsed = this.ts.parseJsonConfigFileContent(this.configData, this.ts.sys, this.projectRoot);
-      return parsed.fileNames.map((f) => path.resolve(f));
+      this.parseProjectFiles();
+      return this.cachedFileNames;
     } catch {
-      return this.initialFileNames;
+      this.fileNamesDirty = false;
+      return this.cachedFileNames;
     }
   }
 
-  async whenReady(): Promise<void> {    // Parity with the LSP transport's readiness gate; the in-process service
+  async whenReady(): Promise<void> {
+    // Parity with the LSP transport's readiness gate; the in-process service
     // has no async indexing, so priming the program is the whole wait.
     if (!this.disposed) {
       this.service.getProgram();
@@ -622,6 +846,72 @@ export class TsLsExtractor implements SurfaceExtractor {
     }
   }
 
+  /** Checker-backed `readonly` and `?` (optional) flags for public properties
+   *  of the type declared at `defCursor`. Kept separate from `membersOfType`
+   *  so `membersOfType`'s rendered signature strings stay byte-identical with
+   *  extension contracts (`blind-v9-extractor`). */
+  fieldModifiersOfType(defCursor: SourceCursor): Map<string, { isReadonly: boolean; isOptional: boolean }> {
+    const out = new Map<string, { isReadonly: boolean; isOptional: boolean }>();
+    if (this.disposed) {
+      return out;
+    }
+    try {
+      const loc = this.locate(defCursor);
+      if (!loc) {
+        return out;
+      }
+      const program = this.service.getProgram();
+      const sourceFile = program?.getSourceFile(loc.file);
+      if (!program || !sourceFile) {
+        return out;
+      }
+      const decl = this.enclosingTypeDeclaration(sourceFile, loc.offset);
+      if (!decl || !decl.name || this.ts.isEnumDeclaration(decl)) {
+        return out;
+      }
+      const checker = program.getTypeChecker();
+      const symbol = checker.getSymbolAtLocation(decl.name);
+      if (!symbol) {
+        return out;
+      }
+      const props = checker.getPropertiesOfType(checker.getDeclaredTypeOfSymbol(symbol));
+      const internalTs = this.ts as unknown as {
+        CheckFlags?: { Readonly?: number; Mapped?: number };
+      };
+      const readonlyCheckFlag = internalTs.CheckFlags?.Readonly ?? 8;
+      const mappedCheckFlag = internalTs.CheckFlags?.Mapped ?? 262144;
+      for (const prop of props) {
+        if (this.isNonPublic(prop)) {
+          continue;
+        }
+        const isOptional = (prop.flags & this.ts.SymbolFlags.Optional) !== 0;
+        const propInternal = prop as unknown as {
+          checkFlags?: number;
+          links?: { checkFlags?: number };
+        };
+        const checkFlags = propInternal.links?.checkFlags ?? propInternal.checkFlags ?? 0;
+        let isReadonly: boolean;
+        if ((checkFlags & mappedCheckFlag) !== 0) {
+          // Mapped transient symbols (e.g. `Readonly<T>`, `-readonly`) carry
+          // their resolved readonly state in CheckFlags rather than AST decls.
+          isReadonly = (checkFlags & readonlyCheckFlag) !== 0;
+        } else {
+          const decls = [
+            ...(prop.declarations ?? []),
+            ...(prop.valueDeclaration !== undefined ? [prop.valueDeclaration] : []),
+          ];
+          isReadonly =
+            (checkFlags & readonlyCheckFlag) !== 0 ||
+            decls.some((d) => (this.ts.getCombinedModifierFlags(d) & this.ts.ModifierFlags.Readonly) !== 0);
+        }
+        out.set(prop.name, { isReadonly, isOptional });
+      }
+      return out;
+    } catch {
+      return out;
+    }
+  }
+
   /** The by-name resolution leg: a bare type NAME -> the cursor at its
    *  declaration's name token. The product transport's headless sibling, and it
    *  answers from `getNavigateToItems` - the same source the TypeScript
@@ -700,8 +990,8 @@ export class TsLsExtractor implements SurfaceExtractor {
    *
    *  KIND NUMBERING IS THE LSP'S, not vscode's - every transport's accessor
    *  answers in the LSP's so one translation in the rig serves all three. */
-  async documentSymbolsForTest(uri: string): Promise<unknown> {
-    const file = path.resolve(fileURLToPath(uri));
+  async documentSymbols(uri: string): Promise<unknown> {
+    const file = canonicalFsPath(fileURLToPath(uri));
     const sourceFile = this.service.getProgram()?.getSourceFile(file);
     if (!sourceFile) {
       return [];
@@ -737,8 +1027,13 @@ export class TsLsExtractor implements SurfaceExtractor {
     return (root?.childItems ?? []).map(walk);
   }
 
+  /** Backward-compatible alias for `documentSymbols(uri)`. */
+  async documentSymbolsForTest(uri: string): Promise<unknown> {
+    return this.documentSymbols(uri);
+  }
+
   private locate(cursor: SourceCursor): { file: string; offset: number } | undefined {
-    const file = path.resolve(fileURLToPath(cursor.uri));
+    const file = canonicalFsPath(fileURLToPath(cursor.uri));
     const text = this.fileText(file);
     if (text === undefined) {
       return undefined;

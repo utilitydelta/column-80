@@ -6,7 +6,7 @@ import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
 import { spawn } from "child_process";
-import { canonicalRoot, lockPathFor, socketPathFor } from "./paths";
+import { canonicalRoot, lockPathFor, runtimeDir, socketPathFor } from "./paths";
 import type { DaemonRequest, DaemonResponse } from "./protocol";
 
 const CONNECT_PROBE_MS = 1000;
@@ -88,16 +88,22 @@ export async function ensureDaemon(repoRoot: string, timeoutMs = 15_000): Promis
   if (!fs.existsSync(daemonPath)) {
     throw new Error(`daemon bundle missing at ${daemonPath}; run npm run build:cli`);
   }
+  const resolvedRuntimeDir = runtimeDir();
+  const childEnv: NodeJS.ProcessEnv =
+    process.env.C80_RUNTIME_DIR !== undefined && process.env.C80_RUNTIME_DIR.length > 0
+      ? { ...process.env, C80_RUNTIME_DIR: resolvedRuntimeDir }
+      : process.env;
   // Spawn with cwd = the bundle's directory and a RELATIVE entry, so the
   // process command line names the root it serves and not the installation
   // path. A process-table scan for "c80d serving root R" must not match a
   // daemon serving a different root merely because both bundles live in the
-  // same repo.
+  // same repo. Resolve C80_RUNTIME_DIR before spawning so relative values
+  // never diverge between the caller's cwd and the bundle directory.
   const child = spawn(process.execPath, ["c80d.cjs", root], {
     cwd: path.dirname(daemonPath),
     detached: true,
     stdio: "ignore",
-    env: process.env,
+    env: childEnv,
   });
   child.unref();
   const deadline = Date.now() + timeoutMs;
@@ -110,8 +116,9 @@ export async function ensureDaemon(repoRoot: string, timeoutMs = 15_000): Promis
   throw new Error(`c80d did not start for ${root} within ${timeoutMs}ms`);
 }
 
-/** Ask the daemon to stop and wait for the socket to disappear. */
-export async function stopDaemon(repoRoot: string, timeoutMs = 5000): Promise<boolean> {
+/** Ask the daemon to stop and wait for both the socket and lock directory to
+ *  disappear (the lock is removed only after `pool.dispose()` finishes). */
+export async function stopDaemon(repoRoot: string, timeoutMs = 10_000): Promise<boolean> {
   const root = canonicalRoot(repoRoot);
   const socketPath = socketPathFor(root);
   const lockPath = lockPathFor(root);
@@ -138,7 +145,9 @@ export async function stopDaemon(repoRoot: string, timeoutMs = 5000): Promise<bo
   }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (process.platform === "win32" || !fs.existsSync(socketPath)) {
+    const socketGone = process.platform === "win32" || !fs.existsSync(socketPath);
+    const lockGone = !fs.existsSync(lockPath);
+    if (socketGone && lockGone) {
       return true;
     }
     await new Promise((resolve) => setTimeout(resolve, 50));

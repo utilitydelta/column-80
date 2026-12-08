@@ -1,7 +1,7 @@
 /**
- * The `c80` CLI wire contract, shared by the CLI, the daemon (Session 1
- * phase 2) and the future MCP adapter. `--json` prints exactly one object of
- * this shape on stdout, never mixed with logs.
+ * The `c80` CLI wire contract, shared by the CLI, the `c80d` daemon, and the
+ * future MCP adapter. `--json` prints exactly one object of this shape on
+ * stdout, never mixed with logs.
  *
  * Kept in its own module so the CLI entry and the daemon cannot drift on the
  * envelope the blind tests pin.
@@ -76,13 +76,13 @@ export interface CliEnvelope<T = unknown> {
   meta: CliMeta;
 }
 
-/** Exit codes, frozen by the Phase 1 contract. */
+/** Exit codes, frozen by the CLI wire contract. */
 export const EXIT_OK = 0;
 export const EXIT_DIAGNOSTICS = 1;
 export const EXIT_REFUSAL = 2;
 
 // ---------------------------------------------------------------------------
-// c80d wire (NDJSON over the per-repo socket). Phase 2.
+// c80d wire (NDJSON over the per-repo socket).
 // ---------------------------------------------------------------------------
 
 export interface DaemonRequest {

@@ -150,10 +150,24 @@ const psLines = () => {
 const daemonProcesses = (canonicalRoot) =>
   psLines().filter((line) => line.includes("c80d.cjs") && line.includes(canonicalRoot));
 
+const isLinuxZombie = (pid) => {
+  if (process.platform !== "linux") return false;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const close = stat.lastIndexOf(")");
+    if (close < 0) return false;
+    const state = stat.slice(close + 1).trimStart()[0];
+    return state === "Z" || state === "X";
+  } catch {
+    return false;
+  }
+};
+
 const processAlive = (pid) => {
+  if (isLinuxZombie(pid)) return false;
   try {
     process.kill(pid, 0);
-    return true;
+    return !isLinuxZombie(pid);
   } catch {
     return false;
   }

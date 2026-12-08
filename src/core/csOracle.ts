@@ -323,17 +323,44 @@ export class CsOracle implements CompilerOracle {
     return path.join(dir, `cs-${hash}-${id}.sarif`);
   }
 
-  /** Ensure the per-run SARIF directory exists before dotnet writes into it.
-   *  A no-op on the legacy path, whose parent is the system temp dir. */
+  /** Ensure the per-run SARIF directory exists and is owned by this user on
+   *  POSIX before dotnet writes into it. A no-op on the legacy path, whose
+   *  parent is the system temp dir. */
   private prepareSarifDir(crateRoot: string): void {
     if (this.sarifRunId === undefined) {
       return;
     }
-    try {
-      fs.mkdirSync(path.dirname(this.sarifPath(crateRoot)), { recursive: true, mode: 0o700 });
-    } catch {
-      // The dotnet spawn will report its own failure; a directory that could
-      // not be created is not a reason to throw before it runs.
+    const dir = path.dirname(this.sarifPath(crateRoot));
+    if (process.platform !== "win32") {
+      let existing: fs.Stats | undefined;
+      try {
+        existing = fs.lstatSync(dir);
+      } catch {
+        existing = undefined;
+      }
+      if (existing !== undefined) {
+        if (existing.isSymbolicLink() || !existing.isDirectory()) {
+          throw new Error(`unsafe SARIF directory (symlink or non-directory): ${dir}`);
+        }
+        if (typeof process.getuid === "function" && existing.uid !== process.getuid()) {
+          throw new Error(`unsafe SARIF directory (not owned by current user): ${dir}`);
+        }
+      }
+    }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`unsafe SARIF directory (symlink or non-directory): ${dir}`);
+      }
+      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+        throw new Error(`unsafe SARIF directory (not owned by current user): ${dir}`);
+      }
+      try {
+        fs.chmodSync(dir, 0o700);
+      } catch {
+        // best effort on filesystems without POSIX modes
+      }
     }
   }
 

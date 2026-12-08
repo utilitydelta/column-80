@@ -6,7 +6,8 @@
 import * as path from "path";
 import { Worker } from "worker_threads";
 import type { SourceCursor, QualifyEdit } from "../core/extraction";
-import type { ShapeParams, ShapeResult } from "./shapeCore";
+import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
+import type { RemediateParams, RemediateReply } from "./remediateCore";
 
 interface Pending {
   resolve: (value: unknown) => void;
@@ -110,6 +111,10 @@ export class TsWorkerClient {
     await this.request("closeDocument", { uri });
   }
 
+  async invalidateDiskVersions(): Promise<void> {
+    await this.request("invalidateDiskVersions", {});
+  }
+
   async trackedUris(): Promise<string[]> {
     return (await this.request("trackedUris", {})) as string[];
   }
@@ -123,9 +128,12 @@ export class TsWorkerClient {
     return result ?? undefined;
   }
 
-  async shape(params: ShapeParams): Promise<ShapeResult | undefined> {
-    const result = (await this.request("shape", { ...params })) as ShapeResult | null;
-    return result ?? undefined;
+  async shape(params: ShapeParams): Promise<ShapeOutcomeData> {
+    return (await this.request("shape", { ...params })) as ShapeOutcomeData;
+  }
+
+  async remediate(params: RemediateParams): Promise<RemediateReply> {
+    return (await this.request("remediate", { ...params })) as RemediateReply;
   }
 
   async qualifyImport(cursor: SourceCursor): Promise<QualifyEdit | undefined> {

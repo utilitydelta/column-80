@@ -15,18 +15,50 @@ function uid(): string {
   return typeof process.getuid === "function" ? String(process.getuid()) : "user";
 }
 
+function ensureSafeOwnedDir(dir: string): void {
+  // Strip any trailing slash before lstatSync: on POSIX, `lstat("/link/")`
+  // follows the symlink instead of inspecting the link itself.
+  const target = path.resolve(dir);
+  if (process.platform !== "win32") {
+    let existing: fs.Stats | undefined;
+    try {
+      existing = fs.lstatSync(target);
+    } catch {
+      existing = undefined;
+    }
+    if (existing !== undefined) {
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new Error(`unsafe runtime directory (symlink or non-directory): ${target}`);
+      }
+      if (typeof process.getuid === "function" && existing.uid !== process.getuid()) {
+        throw new Error(`unsafe runtime directory (not owned by current user): ${target}`);
+      }
+    }
+  }
+  fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    const st = fs.lstatSync(target);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`unsafe runtime directory (symlink or non-directory): ${target}`);
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new Error(`unsafe runtime directory (not owned by current user): ${target}`);
+    }
+    try {
+      fs.chmodSync(target, 0o700);
+    } catch {
+      // A directory on a filesystem without POSIX modes: ownership was checked above.
+    }
+  }
+}
+
 /** The socket/lock base. `C80_RUNTIME_DIR` overrides it; the dir is created
- *  `0700` and canonicalized so two spellings of the same path agree. */
+ *  `0700`, verified not to be a symlink or foreign-owned on POSIX, and
+ *  canonicalized so two spellings of the same path agree. */
 export function runtimeDir(): string {
   const override = process.env.C80_RUNTIME_DIR;
   const dir = override && override.length > 0 ? override : path.join(os.tmpdir(), `c80-${uid()}`);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    fs.chmodSync(dir, 0o700);
-  } catch {
-    // A directory on a filesystem without modes: the hash-stable name is still
-    // what isolates it.
-  }
+  ensureSafeOwnedDir(dir);
   try {
     return fs.realpathSync(dir);
   } catch {
@@ -66,12 +98,7 @@ function baseDirFor(repoRoot: string): string {
     os.tmpdir(),
     `c80-${uid()}-${crypto.createHash("sha256").update(base).digest("hex").slice(0, 8)}`,
   );
-  fs.mkdirSync(short, { recursive: true, mode: 0o700 });
-  try {
-    fs.chmodSync(short, 0o700);
-  } catch {
-    // best effort
-  }
+  ensureSafeOwnedDir(short);
   return fs.realpathSync(short);
 }
 
@@ -93,5 +120,30 @@ export function canonicalRoot(root: string): string {
     return fs.realpathSync(root);
   } catch {
     return path.resolve(root);
+  }
+}
+
+/** Enclosing git repository root (directory containing `.git` dir or worktree
+ *  file) walking upward from `startPath`, else `canonicalRoot(fallback)`.
+ *  Ensures commands invoked from nested subdirectories share one `c80d`. */
+export function repoRootFor(startPath: string, fallback = startPath): string {
+  let start = canonicalRoot(startPath);
+  try {
+    if (fs.statSync(start).isFile()) {
+      start = path.dirname(start);
+    }
+  } catch {
+    // non-existent path: walk from its resolved path
+  }
+  let dir = start;
+  for (;;) {
+    if (fs.existsSync(path.join(dir, ".git"))) {
+      return canonicalRoot(dir);
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return canonicalRoot(fallback);
+    }
+    dir = parent;
   }
 }
