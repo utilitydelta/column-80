@@ -1,75 +1,83 @@
 # `c80` CLI & MCP Roadmap (5 Sessions)
 
-This roadmap breaks [agent-cli-mcp-plan.md](agent-cli-mcp-plan.md) into five autonomous `/implementation-loop` sessions. Each session has a bounded scope, an explicit exit bar, and hard stop gates so expensive or speculative work (standalone Roslyn, MCP, crossovers) only lands after the core CLI proves it beats grep and raw LSP on real coding-agent tasks.
+This roadmap breaks [agent-cli-mcp-plan.md](agent-cli-mcp-plan.md) into bounded autonomous `/implementation-loop` sessions with explicit exit bars and empirical stop gates.
 
-Concept and evidence live in [agent-cli-mcp.md](agent-cli-mcp.md). Technical architecture and invariants live in [agent-cli-mcp-plan.md](agent-cli-mcp-plan.md).
+Concept and evidence live in [agent-cli-mcp.md](agent-cli-mcp.md). Technical architecture and invariants live in [agent-cli-mcp-plan.md](agent-cli-mcp-plan.md). Published empirical falsification data lives in [cli-benchmark-results.md](cli-benchmark-results.md).
 
 ## Session Overview
 
 | Session | Focus | Goal file | Status |
 |---|---|---|---|
-| **1** | Pure-Node build, zero-LSP `verify`, `c80d` daemon + `diskSync` + `tsWorker`, `shape`, per-file `verify --remediate` | [docs/c80-cli/01-daemon-verify-shape/goal.md](c80-cli/01-daemon-verify-shape/goal.md) | Ready |
-| **2** | Headless call hierarchy, `c80 callers` (blast + workspace-only usages + opt-in `--reach`), `c80 tests` (`failureDigest`) | `docs/c80-cli/02-callers-tests/goal.md` | Pending S1 |
-| **3** | Three-arm falsification benchmark (`rg` vs. raw LSP vs. `c80`) across Rust, Go, and TypeScript (**Go/No-Go Gate**) | `docs/c80-cli/03-falsification-gate/goal.md` | Pending S2 |
-| **4** | Standalone C# Roslyn (`c80 setup csharp`), thin 4-tool `c80 mcp`, `PostToolUse` hook + `SKILL.md` packs | `docs/c80-cli/04-roslyn-mcp-hooks/goal.md` | Gated on S3 |
+| **1** | Pure-Node build, zero-LSP `verify`, `c80d` daemon + `diskSync` + `tsWorker`, `shape`, per-file `verify --remediate` | [docs/c80-cli/01-daemon-verify-shape/goal.md](c80-cli/01-daemon-verify-shape/goal.md) | **Done** (`a26668c`, `e608148`) |
+| **3 (Early Gate)** | Multi-arm falsification benchmark across Rust, Go, and TypeScript (`qwen3-coder:30b`/OpenCode 65 runs + `gemini-4-hydrogen-medium`/AGY 44 runs + `neon` dogfooding) | [docs/cli-benchmark-results.md](cli-benchmark-results.md) | **Done — Conditional-Go** |
+| **2** | **`c80 shape` hardening** (zero confirmation reads: `file:line`, Rust `#[derive]`, Go fixes, TS literal unions, `--file` disambiguation, batch mode) + **headless call hierarchy & `c80 callers`** | `session-v82/goal.md` | **Ready** |
+| **4** | Standalone C# Roslyn (`c80 setup csharp`), thin `c80 mcp` (for OpenCode/local models), `AGENTS.md` + `SKILL.md` packs & hooks, optional `c80 tests` (`failureDigest`) | `docs/c80-cli/04-roslyn-mcp-hooks/goal.md` | Pending S2 |
 | **5** | High-leverage crossovers (human picks 1-2 after dogfooding: VS Code bridge, `implement`, `dictate`, or `pr-pack`) | `docs/c80-cli/05-crossovers/goal.md` | Gated on S4 |
 
 ---
 
-## Session 1: Build Foundation, `c80d` Daemon, `verify`, and `shape`
+## Session 1: Build Foundation, `c80d` Daemon, `verify`, and `shape` — **DONE**
 
 Goal file: [docs/c80-cli/01-daemon-verify-shape/goal.md](c80-cli/01-daemon-verify-shape/goal.md).
 
-Delivers the complete VS-Code-free CLI runtime and proves the two highest-frequency primitives: compiler-verified checking and bounded cross-file type shapes.
-
-- **Phase 1 (Zero-LSP foundation):** `tsconfig.cli.json` (excludes `@types/vscode`), `esbuild.cli.mjs`, `npm run build:cli`, `npm run typecheck:cli`, `.vscodeignore` hygiene, `CsOracle` per-run unique SARIF path, `CARGO_NET_OFFLINE=true`, `PyOracle` `workspaceFolders`, exported `invalidateCoverageCache`, and `c80 verify <file>` across all 5 `CompilerOracle`s.
-- **Phase 2 (`c80d` daemon + `diskSync` + `tsWorker`):** Dedicated concurrency phase. Bounded `<100`-byte `0700` Unix socket path (macOS safe), atomic lockdir single-spawn, stale-socket connect probe after `SIGKILL`, RW-lock vs. per-project-root build lock, monorepo `(languageProjectRoot, languageId)` pooling, `TsLsExtractor` in `worker_threads` with solution-style `tsconfig.json` + `closeDocument`, `diskSync` (tracked-URI mtime checks + ignored-dir source watcher + `.git/HEAD` & `.git/index` watch + manifest invalidation), `pathToFileURL` Windows fix, `PyLspExtractor` 9s stub fix + startup `.py` open, `RaLspExtractor` `cargo.targetDir: true` + `whenReady` fallback, and operational commands (`c80 warm`, `c80 status`, `c80 stop`).
-- **Phase 3 (`shape` + per-file `verify --remediate`):** `c80 shape <TypeName>` calling `resolveCrossFileShape` + `walkDataShape` + `importLineFor` directly (zero edits to `src/vscode/fnGen.ts`), per-file diagnostic filtering/grouping for `c80 verify <file> --remediate`, and live self-dogfooding smoke tests against `column-80` itself.
-
-**Exit bar:** Zero `vscode` imports in CLI bundles; `npm run test:unit`, `npm run typecheck`, `npm run typecheck:cli`, and `npm run build:cli` green; 10-way parallel `c80` spawn yields exactly 1 `c80d` PID; disk edits and `git checkout` invalidate stale symbols within one query; `c80 verify` and `c80 shape` run cleanly against `column-80` on real TypeScript files.
+Shipped on `feat/c80-cli` (`a26668c`) plus Session 3 pilot/dogfood fixes (`e608148`: text-mode `--remediate` rendering, target-file warnings beneath `clean:`, `C80_DEBUG=1` stderr gate, and Go `found packages` oracle parsing). All 15,705 unit/CLI tests green, zero `vscode` imports in CLI bundles, zero edits to `src/vscode/*` or `test/blind*.test.cjs`, zero orphan daemons across 109 benchmark runs.
 
 ---
 
-## Session 2: Headless Call Hierarchy, `c80 callers`, and `c80 tests`
+## Session 3 (Run Early After S1): Falsification Benchmark & Go/No-Go Gate — **DONE (CONDITIONAL-GO)**
 
-Delivers the caller-direction and surgical-testing half of the CLI across Rust, Go, TypeScript, and Python (leaving C# Roslyn for Session 4).
+Published results: [docs/cli-benchmark-results.md](cli-benchmark-results.md).
 
-- Add `prepareCallHierarchy` and `incomingCalls` to `RaLspExtractor`, `GoLspExtractor`, `PyLspExtractor`, and `TsLsExtractor` (checking `initialize` `callHierarchyProvider` capability on stdio servers).
-- Lift `reachResolver.ts` (~60 lines) out of `src/vscode/criticizeReachResolver.ts`.
-- Generalize `orderSurfaceByRelevance` (`src/core/surfaceRelevance.ts`) header matching so relevance ordering works across TS, Go, Python, and C#, not just Rust.
-- Ship `c80 callers <file::fn> [--usages] [--reach]`: direct callers, epistemic blast count (`criticizeBlast.ts`), **workspace-only** usage windows (`usageWindows.ts` with mandatory workspace URI filter), and opt-in callee contracts (`reachResolver.ts`).
-- Ship `c80 tests <file::fn> [--discover-only]`: request-capped upward BFS (`callWalk.ts`), `testDiscovery.ts`, destructive-fixture exclusion (`testExclusion.ts`), non-forgeable test execution (`coveringTestRun.ts`), and 78x failure compression (`failureDigest.ts`). Keep TypeScript's honest test-level refusal while delivering real TS callers/blast in `c80 callers`.
+We ran the falsification gate immediately after Session 1 (before investing in `callers`, `tests`, Roslyn, or MCP) across **109 controlled runs** (`65` on local `qwen3-coder:30b`/OpenCode + `44` on `agy`/`gemini-4-hydrogen-medium`) plus live Rust dogfooding by `neon` on `celeriant-db-v8-lead`:
 
-**Exit bar:** Live fixture tests pass on Rust, Go, TypeScript, and Python; destructive C#/integration-shaped fixtures are excluded and reported by name; `provenZero` is never `true` after any failed request or hit bound; `failureDigest` stays within token budget on multi-failure captures.
+- **Raw coordinate-based LSP (`Arm B`) failed catastrophically** on `qwen3-coder:30b` (`0/10` pass, `71%` schema error rate, `22` compile failures), validating `c80`'s core premise.
+- **Weak 30B local models failed passive adoption (`0%` CLI) and compulsively double-read (`49` CLI / `25` MCP)** — aggregate pass rate tied Control (`2/9`), though thin MCP cut double-reads `-49%` and tokens `-35%` vs bash CLI.
+- **Capable agents (`agy` + `gemini-4-hydrogen-medium`) proved large efficiency gains once activated via a 2-line `AGENTS.md` pointer (`6/6` adoption vs `5/18` passive skill alone):** median **`-60%` read lines** (`297L` vs `744L`; **`-97%` on `RS-2`**!), **`-29%` total input tokens** (`-50%` on `TS-2`!), **`-17%` peak context**, **`-23%` tool calls**, and **`0/6` compile failures** (vs `7/18` Control).
+- **Go was the sole token regression (`+26%` `GO-1`, `+44%` `GO-2`)**, caused directly by Go `c80 shape` bugs (`6/11` `not-found` on real structs `Options`/`Iterator`/`Item`, empty bodies on `pkg.Type`, unexported methods starving `MEMBER_CAP`, missing `const` enums).
+- **Live dogfooding (`neon` on `celeriant-db-v8-lead`)** confirmed `c80 shape` saves real context and doubles as an API-surface smell check, rated `c80 verify --remediate` secondary to `cargo check`, and unpromptedly asked for **`c80 callers`** for cross-module Rust refactoring.
 
----
-
-## Session 3: Falsification Benchmark & Go/No-Go Gate
-
-No new features. Measure whether `c80` actually reduces cost, turns, retries, and wall-clock time for mainstream CLI harnesses (Claude Code, Codex, OpenCode, AGY).
-
-- Write the concise `SKILL.md` / `AGENTS.md` snippet teaching agents when to invoke `c80 shape`, `c80 callers`, `c80 verify`, and `c80 tests` (and when to stick with `rg`).
-- Freeze a stratified task suite sampled from real git history across **Rust, Go, and TypeScript** (single-file bugfix, cross-file feature, signature refactor) graded by independent held-out test suites, never agent-written tests.
-- Run >= 3 repetitions per task across three arms with identical git-HEAD resets and identical pre-warmed build caches:
-  - **Arm A (Control):** `rg` + file reads + raw shell commands.
-  - **Arm B (Raw LSP baseline):** raw LSP wrapper / native LSP on at least Rust (separating "any LSP beats grep" from Column 80's synthesis layer).
-  - **Arm C (Treatment):** `c80` CLI via `SKILL.md`.
-- Record and publish `docs/cli-benchmark-results.md` with separate cold vs. warm timings, separate uncached/cached/output token counts, turns, compile/test retry rounds, and transcript audits for `c80` adoption vs. redundant double-reads.
-
-**Stop gate:** If Arm C does not clearly beat both Arm A and Arm B on turns, retries, and uncached tokens, scuttle the ship and archive the branch. Do not spend Sessions 4 and 5 polishing a tool that loses its arm.
+**Roadmap changes driven by Session 3 evidence:**
+1. Pull **six audited `c80 shape` fixes** to the front of Session 2 (Phase 1) so Rust, TS, and Go eliminate forced confirmation reads.
+2. Keep **`c80 callers`** as Session 2 Phase 2 (highest real-world pull).
+3. **Defer `c80 tests`** out of Session 2 into optional Session 4 scope — agents across all 109 benchmark runs and live `celeriant-db-bots` usage already prefer repo-native test runners (`cargo test`, `go test`, `npm test`, `scripts/ff.py`).
+4. Require a **2-line `AGENTS.md` pointer** alongside `SKILL.md` in harness packs (progressive-disclosure skills alone hit only 28% activation on `hydrogen`).
 
 ---
 
-## Session 4: Standalone C# Roslyn, Thin 4-Tool `c80 mcp`, and Harness Hooks
+## Session 2: `c80 shape` Hardening + Headless Call Hierarchy & `c80 callers` — **READY**
 
-Runs only if Session 3 clears the gate.
+Goal file: `session-v82/goal.md`.
 
-- **Standalone Roslyn (`src/cli/roslynSetup.ts`):** `C80_ROSLYN_DLL` -> `~/.cache/c80/roslyn/<version>/Microsoft.CodeAnalysis.LanguageServer.dll` (populated via ratified sha256-pinned `c80 setup csharp`) -> opportunistic VS Code C# extension fallback -> honest refusal. Multi-project `.sln`/`.slnx`/`.csproj` loader on startup.
-- **C# `provenZero` honesty gate:** Verify `serverCapabilities.callHierarchyProvider` (`dotnet/roslyn` #82865) before calling `prepareCallHierarchy`. Because `workspace/projectInitializationComplete` does not guarantee stable `references`/`callHierarchy`, report `unverifiedWarm` instead of `provenZero: true` unless solution-wide readiness is positively confirmed.
-- **Thin `c80 mcp` adapter (`src/cli/mcp.ts`):** Stdio JSON-RPC 2.0 server exposing strictly 4 coarse tools (`inspect_type`, `inspect_callers`, `covering_tests`, `verify_and_diagnose`), forwarding every call over the shared `c80d` socket. Never spawns its own LSPs.
-- **Harness integration packs:** Drop-in `PostToolUse` verify/test hook for Claude Code, plus tested `SKILL.md` / config snippets for Codex, OpenCode, and AGY. Measure and record the exact per-turn token delta of the 4-tool MCP schema vs. the CLI `SKILL.md`.
+Eliminates every confirmation-read defect exposed by the 109-run audit and ships the caller-direction refactoring command across Rust, Go, TypeScript, and Python (leaving C# Roslyn for Session 4).
 
-**Exit bar:** C# `shape`/`verify`/`callers`/`tests` pass without VS Code installed; three concurrent `c80 mcp` clients share one warm `c80d`; hook smoke test runs under `--no-wait` without stalling an agent on cold start.
+- **Phase 1 (`c80 shape` Zero-Confirmation-Read Hardening):**
+  - Emit `file:line` (`definedLine`, 1-based) in `ShapeResult` and text header (`TypeName (lang) in /path/to/file:LINE`).
+  - Preserve Rust `#[derive(...)]` attributes on rendered structs/enums so agents never open source files just to confirm `Default`/`Clone`/`PartialEq`/`Eq`/`Debug`.
+  - Fix Go `c80 shape`: resolve multi-package types (`Options`, `Item`, `Iterator`) cleanly with `ambiguous-symbol` + `--file` package/file preference, resolve `pkg.Type` qualified queries (`table.Options`, `table.Table`) instead of emitting empty bodies, prioritize exported methods and struct fields over unexported helpers, and include Go `const` enum variants for named scalar types (`CompressionType`, `ChecksumVerificationMode`).
+  - Fix TypeScript literal-union / non-object type aliases (`DropCause`) so `c80 shape` prints the union RHS instead of `String.prototype` methods.
+  - Honor `--file <path>` as a disambiguator on `ambiguous-symbol` across all languages when one candidate matches the named file (or its crate/package).
+  - Support multi-symbol batch queries (`c80 shape TypeA TypeB ...`) returning per-symbol sections/results without aborting the batch on a single `not-found`.
+- **Phase 2 (Headless Call Hierarchy & `c80 callers`):**
+  - Add `prepareCallHierarchy` and `incomingCalls` to `RaLspExtractor`, `GoLspExtractor`, `PyLspExtractor`, and `TsLsExtractor` (checking `initialize` `callHierarchyProvider` capability on stdio servers).
+  - Lift `reachResolver.ts` (~60 lines) out of `src/vscode/criticizeReachResolver.ts` (zero edits to `src/vscode/*`).
+  - Generalize `orderSurfaceByRelevance` (`src/core/surfaceRelevance.ts`) header matching across TS, Go, Python, and C#.
+  - Ship `c80 callers <file::fn> [--usages] [--reach] [--json]`: direct callers, epistemic blast count (`criticizeBlast.ts`), **workspace-only** usage windows (`usageWindows.ts` with mandatory workspace URI filter), and opt-in callee contracts (`reachResolver.ts`).
+- **Phase 3 (Live Verification & Re-Benchmark Check):**
+  - Live fixture suites across Rust, Go, TypeScript, and Python; real-repo verification against `badger` (`Options`, `table.Options`, `WriteBatch`, `Entry`, `Item`, `Iterator`, `CompressionType`), `arrow-rs-object-store` (`PutOptions` derives, `Error` `--file` disambiguation), and `column-80` (`DropCause`, `c80 callers` on core functions).
+  - Quick `agy-h2-rule` Go re-check verifying Go flips from `+26–44%` token overhead to a net reduction.
+
+**Exit bar:** Zero `vscode` imports in CLI bundles; zero edits to `src/vscode/*` or `test/blind*.test.cjs`; all 6 audited `c80 shape` defects pinned by blind oracles; `c80 callers` passes live on Rust, Go, TypeScript, and Python with `provenZero` strictly honest (never `true` after any failed request or hit bound) and workspace-only URI filtering enforced on `--usages`.
+
+---
+
+## Session 4: Standalone C# Roslyn, Thin `c80 mcp`, Harness Packs & Optional `c80 tests`
+
+- **Standalone Roslyn (`src/cli/roslynSetup.ts`):** `C80_ROSLYN_DLL` -> `~/.cache/c80/roslyn/<version>/Microsoft.CodeAnalysis.LanguageServer.dll` (ratified sha256-pinned `c80 setup csharp`) -> opportunistic VS Code C# extension fallback -> honest refusal. Multi-project `.sln`/`.slnx`/`.csproj` loader + C# `provenZero` / `unverifiedWarm` honesty gate (`dotnet/roslyn` #82865).
+- **Thin `c80 mcp` adapter (`src/cli/mcp.ts`):** Stdio JSON-RPC 2.0 server forwarding over the shared `c80d` socket (never spawns its own LSPs), targeting OpenCode and smaller local models where Session 3 proved MCP beats bash CLI (`-49%` double-reads, `-35%` tokens).
+- **Harness integration packs:** Tested `SKILL.md` + mandatory 2-line `AGENTS.md` pointer packs for AGY, Claude Code, Codex, and OpenCode, plus optional `--no-wait` `PostToolUse` hook.
+- **Optional `c80 tests <file::fn>` (`failureDigest`):** Deferred from Session 2 based on Session 3 evidence; include only if real dogfooding surfaces pain with verbose test output that repo-native runners do not solve.
+
+**Exit bar:** C# `shape`/`verify`/`callers` pass without VS Code installed; three concurrent `c80 mcp` clients share one warm `c80d`; hook smoke test runs under `--no-wait` without stalling an agent on cold start.
 
 ---
 
@@ -80,4 +88,4 @@ Pick the top 1-2 slices based on what hurts most during Sessions 1-4 dogfooding.
 - **5A. VS Code warm-LSP loopback bridge + `c80 context`:** Opt-in read-only loopback socket in Column 80 sharing live editor LSPs (zero duplicate RAM, unsaved buffers, Pylance) and pinned `ContextBlockStore` ranges with terminal agents.
 - **5B. Reverse delegation (`c80 implement <file::fn>`) + surgical scope fence (`span.ts`, `scaffoldKeep.ts`):** Frontier agent drafts signatures, docs, and `// step` sketches; local Ollama 30B implements leaf bodies behind 2-round compiler-directed repair and strict byte-boundary checks.
 - **5C. Offline codebase-grounded voice dictation (`c80 dictate`):** `column80-capture` + `whisper-server` + `spokenName.ts` + `tightenRatify.ts` piping symbol-verified prompts into terminal agents.
-- **5D. AI PR-reviewer truth pack (`c80 pr-pack main..HEAD`) + doc drift lint (`c80 docs check`):** `criticizeReach` + `criticizeBlast` + `provenZero` test-gap report + `tightenRatify`/`tightenFlags` over PR diffs (and optional LLM-backed `c80 critique` if warranted).
+- **5D. AI PR-reviewer truth pack (`c80 pr-pack main..HEAD`) + doc drift lint (`c80 docs check`):** `criticizeReach` + `criticizeBlast` + `provenZero` test-gap report + `tightenRatify`/`tightenFlags` over PR diffs.
