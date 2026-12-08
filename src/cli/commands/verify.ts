@@ -173,9 +173,28 @@ function mapDiagnostic(
   };
 }
 
+function formatQualifyEdit(edit: { range: unknown; newText: string }): string {
+  const r = edit.range as { start?: { line?: unknown; character?: unknown } } | null;
+  const start = r?.start;
+  const loc =
+    start !== undefined && typeof start.line === "number" && typeof start.character === "number"
+      ? ` (line ${start.line + 1}, col ${start.character + 1})`
+      : "";
+  return `qualifyEdit${loc}: ${edit.newText.trim()}`;
+}
+
 function textFor(result: VerifyResult): string {
   if (result.verdict === "clean") {
-    return `clean: ${result.file} (${result.languageId})`;
+    const targetWarnings = result.diagnostics.filter((d) => d.inTargetFile && d.severity !== "error");
+    if (targetWarnings.length === 0) {
+      return `clean: ${result.file} (${result.languageId})`;
+    }
+    const plural = targetWarnings.length === 1 ? "warning" : "warnings";
+    const warnLines = targetWarnings.map(
+      (d) =>
+        `${d.file}:${d.line}:${d.column} ${d.severity}${d.code !== undefined ? ` ${d.code}` : ""} ${d.message}`,
+    );
+    return `clean: ${result.file} (${result.languageId}) [${targetWarnings.length} ${plural}]\n${warnLines.join("\n")}`;
   }
   if (result.verdict === "inapplicable") {
     return `inapplicable: ${result.reason ?? result.file}`;
@@ -183,11 +202,38 @@ function textFor(result: VerifyResult): string {
   if (result.verdict === "crashed") {
     return `crashed: ${result.reason ?? result.file}`;
   }
-  const lines = result.diagnostics.map(
+  const errorDiags = result.diagnostics.filter((d) => d.severity === "error");
+  const shown = errorDiags.length > 0 ? errorDiags : result.diagnostics;
+  const lines = shown.map(
     (d) =>
       `${d.file}:${d.line}:${d.column} ${d.severity}${d.code !== undefined ? ` ${d.code}` : ""} ${d.message}`,
   );
-  return lines.length > 0 ? lines.join("\n") : `errors: ${result.file}`;
+  const base = lines.length > 0 ? lines.join("\n") : `errors: ${result.file}`;
+  if (!result.remediation || result.remediation.length === 0) {
+    return base;
+  }
+  const blocks: string[] = [];
+  const seen = new Set<string>();
+  for (const rem of result.remediation) {
+    const editLine = rem.qualifyEdit !== undefined ? formatQualifyEdit(rem.qualifyEdit) : undefined;
+    const key = `${rem.hallucinationClass}\u0000${rem.payload}\u0000${editLine ?? ""}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    const parts = [`[${rem.hallucinationClass}]`];
+    if (rem.payload.trim().length > 0) {
+      parts.push(rem.payload.trim());
+    }
+    if (editLine !== undefined) {
+      parts.push(editLine);
+    }
+    blocks.push(parts.join("\n"));
+  }
+  if (blocks.length === 0) {
+    return base;
+  }
+  return `${base}\n\n--- remediation ---\n${blocks.join("\n\n")}`;
 }
 
 export async function runVerify(opts: VerifyOptions): Promise<CommandOutcome> {
@@ -286,7 +332,7 @@ export async function runVerify(opts: VerifyOptions): Promise<CommandOutcome> {
   let checked;
   try {
     checked = await runOracleCheck(oracle, target, {
-      log: (line) => process.stderr.write(`${line}\n`),
+      log: process.env.C80_DEBUG === "1" ? (line) => process.stderr.write(`${line}\n`) : undefined,
       envReason: (reason) => reasons.push(reason),
     });
   } catch (err) {

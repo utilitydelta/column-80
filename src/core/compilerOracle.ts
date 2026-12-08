@@ -743,10 +743,14 @@ function failureEvidence(stderr: string | undefined, stdout: string): string | u
 }
 
 function firstNonEmptyLine(text: string | undefined): string | undefined {
-  return text
+  const lines = text
     ?.split("\n")
     .map((l) => l.trim())
-    .find((l) => l.length > 0);
+    .filter((l) => l.length > 0);
+  if (!lines || lines.length === 0) {
+    return undefined;
+  }
+  return lines.find((l) => !l.startsWith("# ")) ?? lines[0];
 }
 
 // cargo's own verdict when it got to say one; exit code otherwise (killed

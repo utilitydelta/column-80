@@ -786,3 +786,87 @@ test("P2-F10: Python extractor started with 0 .py files resolves newly added .py
     assert.ok(defNames.includes("Order"), `expected Order in defs, got ${JSON.stringify(defNames)}`);
   });
 });
+
+// ===========================================================================
+// Session 3 pilot regressions: text-mode `--remediate` output + Go pkg errors
+// ===========================================================================
+
+test("S3-reg1: verify --remediate in text mode prints remediation payload/qualifyEdit and suppresses [oracle] stderr", async () => {
+  await withIsolatedWorkspace("ts-remediate-text", async (sb) => {
+    fs.symlinkSync(path.join(REPO_ROOT, "node_modules"), path.join(sb.ws, "node_modules"));
+    writeFiles(sb.ws, {
+      "tsconfig.json": JSON.stringify(
+        { compilerOptions: { target: "ES2020", module: "CommonJS", strict: true, noEmit: true }, include: ["src"] },
+        null,
+        2,
+      ),
+      "src/model.ts": [
+        "export interface Widget {",
+        "  readonly id: string;",
+        "  computeWeight(scale: number): number;",
+        "}",
+        "",
+      ].join("\n"),
+      "src/use.ts": [
+        'import { Widget } from "./model";',
+        "export function measure(w: Widget): number {",
+        "  return w.bogusMethod();",
+        "}",
+        "",
+      ].join("\n"),
+    });
+
+    const res = await runC80(["verify", "src/use.ts", "--remediate"], {
+      cwd: sb.ws,
+      runtimeDir: sb.runtimeDir,
+    });
+    assert.strictEqual(res.status, 1, `expected exit 1, got ${res.status}: ${res.stdout} ${res.stderr}`);
+    assert.ok(res.stdout.includes("--- remediation ---"), `expected remediation block in text output, got:\n${res.stdout}`);
+    assert.ok(res.stdout.includes("computeWeight"), `expected real Widget member 'computeWeight' in text remediation, got:\n${res.stdout}`);
+    assert.ok(!res.stderr.includes("[oracle]"), `expected no [oracle] noise on stderr by default, got:\n${res.stderr}`);
+  });
+});
+
+test("S3-reg2: Go verify surfaces package-level 'found packages' error instead of crashing", async (ctx) => {
+  if (!hasBinary("go")) {
+    ctx.skip("go not found on PATH");
+    return;
+  }
+  await withIsolatedWorkspace("go-found-packages", async (sb) => {
+    writeFiles(sb.ws, {
+      "go.mod": "module example.com/pkgmismatch\n\ngo 1.21\n",
+      "main.go": "package main\n\nfunc main() {}\n",
+      "extra.go": "package other\n\nfunc Helper() int { return 1 }\n",
+    });
+    const res = await runC80(["verify", "extra.go"], {
+      cwd: sb.ws,
+      runtimeDir: sb.runtimeDir,
+    });
+    assert.strictEqual(res.status, 1, `expected exit 1 (diagnostics, not crash exit 2), got ${res.status}: ${res.stdout} ${res.stderr}`);
+    assert.ok(
+      res.stdout.includes("found packages"),
+      `expected 'found packages' error in verify text output, got:\n${res.stdout}`,
+    );
+    assert.ok(!res.stderr.includes("[oracle]"), `expected no [oracle] stderr noise, got:\n${res.stderr}`);
+  });
+});
+
+test("S3-reg3: Rust verify text mode prints target-file warnings under clean verdict instead of hiding them", async (ctx) => {
+  if (!hasBinary("cargo")) {
+    ctx.skip("cargo not found on PATH");
+    return;
+  }
+  await withIsolatedWorkspace("rust-clean-warnings", async (sb) => {
+    writeFiles(sb.ws, {
+      "Cargo.toml": ['[package]', 'name = "warn_crate"', 'version = "0.1.0"', 'edition = "2021"', ""].join("\n"),
+      "src/lib.rs": ["use std::collections::HashMap;", "pub fn add(a: i32, b: i32) -> i32 { a + b }", ""].join("\n"),
+    });
+    const res = await runC80(["verify", "src/lib.rs"], {
+      cwd: sb.ws,
+      runtimeDir: sb.runtimeDir,
+    });
+    assert.strictEqual(res.status, 0, `expected exit 0 on warning-only crate, got ${res.status}: ${res.stdout} ${res.stderr}`);
+    assert.ok(res.stdout.startsWith("clean:"), `expected clean header, got:\n${res.stdout}`);
+    assert.ok(res.stdout.includes("warning") && res.stdout.includes("HashMap"), `expected unused import warning in text output, got:\n${res.stdout}`);
+  });
+});

@@ -98,6 +98,14 @@ const GO_INFO_LINE = /^go: (downloading|finding|extracting)/;
  *  as `file.go:line:col:`. */
 const GO_USAGE_REFUSAL = /^go: (cannot use|unknown flag|flag provided but not defined|unknown command)\b/;
 
+/** Package-level load/compile errors printed by `cmd/go` without a `file.go:line:col:`
+ *  or `go: ` prefix (for instance `found packages a (a.go) and b (b.go) in /dir`
+ *  after a `# pkg` header). These are real compile failures in user code, not
+ *  toolchain crashes, so surfacing them as span-less diagnostics keeps the
+ *  actual error visible instead of collapsing to "failed with no error to show". */
+const GO_PKG_ERROR =
+  /^(found packages |import cycle not allowed|package .+ is not in |cannot find package |no Go files in |build constraints exclude all Go files)/;
+
 export class GoOracle implements CompilerOracle {
   readonly language = "go";
   // The command the human sees on the edit-site decoration, so it must be the
@@ -271,6 +279,17 @@ export class GoOracle implements CompilerOracle {
           kind: "compile-error",
           level: "error",
           message: line.slice("go: ".length),
+          spans: [],
+          suggestions: [],
+          rendered: line,
+        });
+        continue;
+      }
+      if (GO_PKG_ERROR.test(line)) {
+        out.push({
+          kind: "compile-error",
+          level: "error",
+          message: line,
           spans: [],
           suggestions: [],
           rendered: line,
