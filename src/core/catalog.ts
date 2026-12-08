@@ -151,7 +151,7 @@ export function buildCatalog(metadata: CargoMetadata): CatalogEntry[] {
 // empty catalog, not a crash).
 const spawnRun: RunCommandFn = (cmd: CheckCommand) =>
   new Promise((resolve, reject) => {
-    const child = spawn(cmd.command, cmd.args, { cwd: cmd.cwd });
+    const child = spawn(cmd.command, cmd.args, { cwd: cmd.cwd, env: { ...process.env, ...(cmd.env ?? {}) } });
     let stdout = "";
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", () => {});
@@ -196,7 +196,13 @@ export async function fetchCatalog(
     if (hostTriple) {
       args.push("--filter-platform", hostTriple);
     }
-    const result = await runCommand({ command: "cargo", args, cwd: crateRoot });
+    const result = await runCommand({
+      command: "cargo",
+      args,
+      cwd: crateRoot,
+      // Offline after setup: resolution reads the local registry only.
+      env: { CARGO_NET_OFFLINE: "true" },
+    });
     if (result.exitCode !== 0) {
       return [];
     }
@@ -220,7 +226,12 @@ export async function fetchMetadataJson(
     if (hostTriple) {
       args.push("--filter-platform", hostTriple);
     }
-    const result = await runCommand({ command: "cargo", args, cwd: crateRoot });
+    const result = await runCommand({
+      command: "cargo",
+      args,
+      cwd: crateRoot,
+      env: { CARGO_NET_OFFLINE: "true" },
+    });
     if (result.exitCode !== 0) {
       return undefined;
     }

@@ -35,7 +35,7 @@ import { ChildProcessWithoutNullStreams, spawn } from "child_process";
 import { signalChild } from "./signalChild";
 import * as fs from "fs";
 import * as path from "path";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import {
   CompletionMember,
   DefinitionLocation,
@@ -227,6 +227,18 @@ export class PyLspExtractor implements SurfaceExtractor {
       },
     });
     client.initialized = true;
+    // pyright only indexes files it has been told about, so `workspace/symbol`
+    // is unarmed until at least one doc is open. Open the nearest workspace
+    // `.py` file (first alphabetically) so the daemon can answer symbol queries
+    // without a request first touching a file. None/unreadable is not an error.
+    const startup = firstWorkspacePythonFile(opts.projectRoot);
+    if (startup !== undefined) {
+      try {
+        client.openDocument(pathToUri(startup), fs.readFileSync(startup, "utf8"));
+      } catch {
+        // unreadable: the workspace simply stays unprimed
+      }
+    }
     return client;
   }
 
@@ -239,6 +251,10 @@ export class PyLspExtractor implements SurfaceExtractor {
   }
 
   applyEdit(uri: string, newText: string): void {
+    // The buffer moved: the next query must be allowed to settle again, and the
+    // old diagnostics no longer describe this text.
+    this.settled.delete(uri);
+    this.diagsReceived.delete(uri);
     const old = this.texts.get(uri);
     if (old === undefined) {
       this.openDocument(uri, newText);
@@ -257,23 +273,63 @@ export class PyLspExtractor implements SurfaceExtractor {
 
   // Lazily open a document from disk the first time it is queried, so a caller
   // that only named the root (never pushed a buffer) still gets served.
-  private ensureOpen(uri: string): void {
+  // `text`, when given, is used instead of reading disk; the no-text path is
+  // exactly the lazy open this method always had.
+  ensureOpen(uri: string, text?: string): void {
     if (this.versions.has(uri)) {
+      if (text !== undefined && this.texts.get(uri) !== text) {
+        this.applyEdit(uri, text);
+      }
       return;
     }
-    let text: string;
-    try {
-      text = fs.readFileSync(fileURLToPath(uri), "utf8");
-    } catch {
-      return; // not on disk and not pushed: the request degrades honestly
+    let value = text;
+    if (value === undefined) {
+      try {
+        value = fs.readFileSync(fileURLToPath(uri), "utf8");
+      } catch {
+        return; // not on disk and not pushed: the request degrades honestly
+      }
     }
-    this.openDocument(uri, text);
+    this.openDocument(uri, value);
+  }
+
+  /** Every URI currently open in this server session (what diskSync must stat). */
+  trackedUris(): string[] {
+    return [...this.versions.keys()];
+  }
+
+  /** Send textDocument/didClose and drop the URI from every tracked map
+   *  (`versions`, `texts`, and the readiness gates). Idempotent: an untracked
+   *  URI sends nothing. */
+  closeDocument(uri: string): void {
+    if (!this.versions.has(uri)) {
+      this.texts.delete(uri);
+      this.diagsReceived.delete(uri);
+      this.settled.delete(uri);
+      return;
+    }
+    this.versions.delete(uri);
+    this.texts.delete(uri);
+    this.diagsReceived.delete(uri);
+    this.settled.delete(uri);
+    this.notify("textDocument/didClose", { textDocument: { uri } });
+  }
+
+  /** workspace/didChangeWatchedFiles (types: 1=created, 2=changed, 3=deleted). */
+  notifyWatchedFiles(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): void {
+    this.notify("workspace/didChangeWatchedFiles", { changes });
   }
 
   // Open the doc and wait for pyright to index it (the first publishDiagnostics),
   // then a small settle so the first query is not racing the cold index.
+  // External/stub URIs (`.pyi`, `.venv`, `site-packages`, `node_modules`) get
+  // no publishDiagnostics in the open-files diagnostic mode, so waiting for one
+  // burns the full poll window on every query. Open and return.
   private async ready(uri: string): Promise<void> {
     this.ensureOpen(uri);
+    if (isExternalPythonUri(uri)) {
+      return;
+    }
     for (let i = 0; i < READY_POLLS; i++) {
       if (this.dead || this.diagsReceived.has(uri)) {
         break;
@@ -826,7 +882,7 @@ function hoverMarkdown(contents: unknown): string {
 }
 
 function pathToUri(fsPath: string): string {
-  return "file://" + fsPath.split("/").map(encodeURIComponent).join("/");
+  return pathToFileURL(fsPath).href;
 }
 
 // The bundled pyright-langserver entry, resolved by walking node_modules from
@@ -843,6 +899,29 @@ function pathToUri(fsPath: string): string {
 // plainly; and a GUI-launched editor has no node on PATH for the shebang to
 // find. It worked under F5 because a dev checkout has the whole .bin directory.
 function resolveServerEntry(): string {
+  // Resolve the installed package through Node's own resolver first. The
+  // upward walk below predates this: it assumes the extension's node_modules
+  // sits above `__dirname`, which is true in a dev checkout but not under every
+  // install layout. `require.resolve` honours the same package.json `bin` map
+  // npm used to install it.
+  try {
+    const pkgDir = path.dirname(require.resolve("pyright/package.json"));
+    // `langserver.index.js` is the `pyright-langserver` entry (the package's
+    // `bin` map); `index.js` is the checker CLI and does not speak LSP. Prefer
+    // the langserver entry, but keep a package-local `index.js` fallback so a
+    // future layout change still resolves something beside package.json.
+    const langserver = path.join(pkgDir, "langserver.index.js");
+    if (fs.existsSync(langserver)) {
+      return langserver;
+    }
+    const plain = path.join(pkgDir, "index.js");
+    if (fs.existsSync(plain)) {
+      return plain;
+    }
+  } catch {
+    // Not resolvable from this module (bundled into a different layout): fall
+    // back to the historical upward walk.
+  }
   let dir = __dirname;
   for (;;) {
     const candidate = path.join(dir, "node_modules", "pyright", "langserver.index.js");
@@ -868,6 +947,69 @@ function resolveInterpreter(root: string): string | undefined {
     path.join(root, "venv", "Scripts", "python.exe"),
   ];
   return candidates.find((c) => fs.existsSync(c));
+}
+
+// Stub and dependency files do not get `publishDiagnostics` in the open-files
+// diagnostic mode, so the readiness poll would always burn its full window.
+function isExternalPythonUri(uri: string): boolean {
+  return (
+    /\.pyi$/i.test(uri) ||
+    uri.includes(".venv") ||
+    uri.includes("site-packages") ||
+    uri.includes("node_modules")
+  );
+}
+
+// The nearest workspace `.py` file, first alphabetically at the shallowest
+// depth. Breadth-first so "nearest" is literal; dependency/build directories
+// are skipped so a large tree is not walked and a vendored file never wins.
+// Unreadable directories are skipped, and no file is not an error.
+function firstWorkspacePythonFile(root: string): string | undefined {
+  const skip = new Set([
+    "node_modules",
+    ".venv",
+    "venv",
+    "site-packages",
+    "target",
+    "dist",
+    "build",
+    "obj",
+    "bin",
+    ".git",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".tox",
+  ]);
+  let level = [root];
+  while (level.length > 0) {
+    const files: string[] = [];
+    const next: string[] = [];
+    for (const dir of level.sort()) {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (!skip.has(entry.name)) {
+            next.push(full);
+          }
+        } else if (entry.isFile() && entry.name.endsWith(".py")) {
+          files.push(full);
+        }
+      }
+    }
+    files.sort();
+    if (files.length > 0) {
+      return files[0];
+    }
+    level = next;
+  }
+  return undefined;
 }
 
 function delay(ms: number): Promise<void> {

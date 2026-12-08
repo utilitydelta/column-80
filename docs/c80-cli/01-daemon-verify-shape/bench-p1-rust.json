@@ -1,0 +1,130 @@
+{
+  "command": [
+    "c80",
+    "verify",
+    "/Users/tysonbrown/work/celeriant/celeriant-db/celeriant_msg/src/lib.rs",
+    "--json"
+  ],
+  "runs": 3,
+  "succeeded": true,
+  "statuses": [
+    {
+      "run": 1,
+      "phase": "cold",
+      "status": 0,
+      "verdict": "clean"
+    },
+    {
+      "run": 2,
+      "phase": "hot",
+      "status": 0,
+      "verdict": "clean"
+    },
+    {
+      "run": 3,
+      "phase": "hot",
+      "status": 0,
+      "verdict": "clean"
+    }
+  ],
+  "cold": {
+    "run": 1,
+    "phase": "cold",
+    "status": 0,
+    "wallMs": 710.2230420000001,
+    "coldStartMs": 13.3349609375,
+    "queryMs": 667,
+    "verdict": "clean"
+  },
+  "hot": [
+    {
+      "run": 2,
+      "phase": "hot",
+      "status": 0,
+      "wallMs": 119.854917,
+      "coldStartMs": 13.77587890625,
+      "queryMs": 93,
+      "verdict": "clean"
+    },
+    {
+      "run": 3,
+      "phase": "hot",
+      "status": 0,
+      "wallMs": 118.32062499999995,
+      "coldStartMs": 13.032958984375,
+      "queryMs": 92,
+      "verdict": "clean"
+    }
+  ],
+  "stats": {
+    "all": {
+      "wallMs": {
+        "min": 118.32062499999995,
+        "p50": 119.854917,
+        "p95": 710.2230420000001,
+        "max": 710.2230420000001
+      },
+      "coldStartMs": {
+        "min": 13.032958984375,
+        "p50": 13.3349609375,
+        "p95": 13.77587890625,
+        "max": 13.77587890625
+      },
+      "queryMs": {
+        "min": 92,
+        "p50": 93,
+        "p95": 667,
+        "max": 667
+      }
+    },
+    "hot": {
+      "wallMs": {
+        "min": 118.32062499999995,
+        "p50": 118.32062499999995,
+        "p95": 119.854917,
+        "max": 119.854917
+      },
+      "coldStartMs": {
+        "min": 13.032958984375,
+        "p50": 13.032958984375,
+        "p95": 13.77587890625,
+        "max": 13.77587890625
+      },
+      "queryMs": {
+        "min": 92,
+        "p50": 92,
+        "p95": 93,
+        "max": 93
+      }
+    }
+  },
+  "records": [
+    {
+      "run": 1,
+      "phase": "cold",
+      "status": 0,
+      "wallMs": 710.2230420000001,
+      "coldStartMs": 13.3349609375,
+      "queryMs": 667,
+      "verdict": "clean"
+    },
+    {
+      "run": 2,
+      "phase": "hot",
+      "status": 0,
+      "wallMs": 119.854917,
+      "coldStartMs": 13.77587890625,
+      "queryMs": 93,
+      "verdict": "clean"
+    },
+    {
+      "run": 3,
+      "phase": "hot",
+      "status": 0,
+      "wallMs": 118.32062499999995,
+      "coldStartMs": 13.032958984375,
+      "queryMs": 92,
+      "verdict": "clean"
+    }
+  ]
+}

@@ -29,7 +29,7 @@ import { signalChild } from "./signalChild";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import {
   CompletionMember,
   DefinitionLocation,
@@ -258,17 +258,46 @@ export class CsLspExtractor implements SurfaceExtractor {
   // Lazily open a document from disk the first time it is queried, so a caller
   // that only loaded the project (never pushed a buffer) still gets served —
   // Roslyn needs the file open before it answers textDocument/* on it.
-  private ensureOpen(uri: string): void {
+  // `text`, when given, is used instead of reading disk; the no-text path is
+  // exactly the lazy open this method always had.
+  ensureOpen(uri: string, text?: string): void {
     if (this.versions.has(uri)) {
+      if (text !== undefined && this.texts.get(uri) !== text) {
+        this.applyEdit(uri, text);
+      }
       return;
     }
-    let text: string;
-    try {
-      text = fs.readFileSync(fileURLToPath(uri), "utf8");
-    } catch {
-      return; // not on disk and not pushed: the request will degrade honestly
+    let value = text;
+    if (value === undefined) {
+      try {
+        value = fs.readFileSync(fileURLToPath(uri), "utf8");
+      } catch {
+        return; // not on disk and not pushed: the request will degrade honestly
+      }
     }
-    this.openDocument(uri, text);
+    this.openDocument(uri, value);
+  }
+
+  /** Every URI currently open in this server session (what diskSync must stat). */
+  trackedUris(): string[] {
+    return [...this.versions.keys()];
+  }
+
+  /** Send textDocument/didClose and drop the URI from every tracked map.
+   *  Idempotent: an untracked URI sends nothing. */
+  closeDocument(uri: string): void {
+    if (!this.versions.has(uri)) {
+      this.texts.delete(uri);
+      return;
+    }
+    this.versions.delete(uri);
+    this.texts.delete(uri);
+    this.notify("textDocument/didClose", { textDocument: { uri } });
+  }
+
+  /** workspace/didChangeWatchedFiles (types: 1=created, 2=changed, 3=deleted). */
+  notifyWatchedFiles(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): void {
+    this.notify("workspace/didChangeWatchedFiles", { changes });
   }
 
   async whenReady(timeoutMs = 120_000): Promise<void> {
@@ -783,7 +812,7 @@ function firstEditOf(edit: LspWorkspaceEdit | undefined): QualifyEdit | undefine
 }
 
 function pathToUri(fsPath: string): string {
-  return "file://" + fsPath.split("/").map(encodeURIComponent).join("/");
+  return pathToFileURL(fsPath).href;
 }
 
 function delay(ms: number): Promise<void> {

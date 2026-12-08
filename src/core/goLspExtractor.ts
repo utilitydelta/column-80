@@ -18,6 +18,8 @@
  */
 
 import { spawn, ChildProcessWithoutNullStreams } from "child_process";
+import * as fs from "fs";
+import { fileURLToPath } from "url";
 import { signalChild } from "./signalChild";
 import type {
   CompletionMember,
@@ -176,6 +178,51 @@ export class GoLspExtractor implements SurfaceExtractor {
       textDocument: { uri, version },
       contentChanges: [{ text }],
     });
+  }
+
+  /** Every URI currently open in this server session (what diskSync must stat). */
+  trackedUris(): string[] {
+    return [...this.versions.keys()];
+  }
+
+  /** Idempotent: open when absent, applyEdit when the text changed, no-op when
+   *  identical. Without `text`, the document is read from disk (silently
+   *  degrades when it is not there). */
+  ensureOpen(uri: string, text?: string): void {
+    if (this.versions.has(uri)) {
+      if (text !== undefined && this.texts.get(uri) !== text) {
+        this.applyEdit(uri, text);
+      }
+      return;
+    }
+    let value = text;
+    if (value === undefined) {
+      try {
+        value = fs.readFileSync(fileURLToPath(uri), "utf8");
+      } catch {
+        return; // not on disk and not pushed: the request degrades honestly
+      }
+    }
+    this.openDocument(uri, value);
+  }
+
+  /** Send textDocument/didClose and drop the URI from every tracked map.
+   *  Idempotent: an untracked URI sends nothing. */
+  closeDocument(uri: string): void {
+    if (!this.versions.has(uri)) {
+      this.texts.delete(uri);
+      this.diagnostics.delete(uri);
+      return;
+    }
+    this.versions.delete(uri);
+    this.texts.delete(uri);
+    this.diagnostics.delete(uri);
+    this.notify("textDocument/didClose", { textDocument: { uri } });
+  }
+
+  /** workspace/didChangeWatchedFiles (types: 1=created, 2=changed, 3=deleted). */
+  notifyWatchedFiles(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): void {
+    this.notify("workspace/didChangeWatchedFiles", { changes });
   }
 
   async whenReady(timeoutMs = 120_000): Promise<void> {

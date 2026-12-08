@@ -696,10 +696,16 @@ export interface RunOracleCheckOptions {
 const STDERR_EVIDENCE_CAP = 500;
 const spawnRunCommand: RunCommandFn = (cmd, signal) =>
   new Promise((resolve, reject) => {
+    // Offline after setup: every cargo spawn is pinned to the local registry
+    // unless the host already chose otherwise. Done at the spawn seam rather
+    // than in `RustOracle.buildCheckCommand` because the frozen
+    // `blind4-oracle-run` contract pins that command object exactly.
+    const offline =
+      cmd.command === "cargo" ? { CARGO_NET_OFFLINE: process.env.CARGO_NET_OFFLINE ?? "true" } : {};
     const child = spawn(cmd.command, cmd.args, {
       cwd: cmd.cwd,
       signal,
-      env: cmd.env ? { ...process.env, ...cmd.env } : undefined,
+      env: { ...process.env, ...offline, ...(cmd.env ?? {}) },
     });
     let stdout = "";
     let stderr = "";
@@ -797,6 +803,51 @@ const coverageWinner = new Map<string, string | undefined>();
 const coverageDark = new Map<string, string[]>();
 
 /**
+ * The canonical root a coverage cache entry is keyed by. macOS `/var` and
+ * `/private/var` name the same directory, so a clear that canonicalizes while
+ * the write does not would miss every entry. Resolves symlinks when the path
+ * exists; falls back to `path.resolve` for a root that is gone.
+ */
+function canonicalCoverageRoot(root: string): string {
+  try {
+    return fs.realpathSync(root);
+  } catch {
+    return path.resolve(root);
+  }
+}
+
+/** Drop the remembered coverage answers for one root (or every root when
+ *  omitted), so a manifest edit heals a stale verdict without restarting the
+ *  host. A long-lived `c80d` watches `tsconfig.json`/`*.csproj`; without this
+ *  its answered-dark twin would keep a newly covered file dark, and its
+ *  answered-positive twin would keep an excluded file green, for the life of
+ *  the process. Keys are `${canonicalRoot}\u0000${filePath}`, so the root
+ *  prefix scopes the clear exactly.
+ */
+export function invalidateCoverageCache(root?: string): void {
+  if (root === undefined) {
+    coverageWinner.clear();
+    coverageDark.clear();
+    return;
+  }
+  const want = canonicalCoverageRoot(root);
+  const matches = (key: string): boolean => {
+    const sep = key.indexOf("\u0000");
+    return sep >= 0 && canonicalCoverageRoot(key.slice(0, sep)) === want;
+  };
+  for (const key of coverageWinner.keys()) {
+    if (matches(key)) {
+      coverageWinner.delete(key);
+    }
+  }
+  for (const key of coverageDark.keys()) {
+    if (matches(key)) {
+      coverageDark.delete(key);
+    }
+  }
+}
+
+/**
  * Will the check for `filePath` actually COMPILE it?
  *
  * ADDED session-v69 phase 6. `runOracleCheck` already asks this of the file it
@@ -891,7 +942,7 @@ export async function runOracleCheck(
   // trusting the check alone.
   let checkProject: string | undefined;
   if (oracle.buildCoverageCommand && oracle.fileCovered) {
-    const key = `${crateRoot}\u0000${filePath}`;
+    const key = `${canonicalCoverageRoot(crateRoot)}\u0000${filePath}`;
     const cachedDark = coverageDark.get(key);
     if (cachedDark !== undefined) {
       // An answered dark verdict, remembered: zero probes on the repeat

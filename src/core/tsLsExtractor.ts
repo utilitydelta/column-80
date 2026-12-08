@@ -109,11 +109,18 @@ export class TsLsExtractor implements SurfaceExtractor {
   // fs path; the version bump is what invalidates the service's program.
   private readonly overlays = new Map<string, { text: string; version: number }>();
   private disposed = false;
+  // The raw config and the construction-time file list: re-parsing the config
+  // on every program build is what makes a source file CREATED after startup
+  // visible without an fs.watch layer.
+  private readonly configData: unknown;
+  private readonly projectRoot: string;
+  private readonly initialFileNames: string[];
 
   private constructor(
     private readonly ts: TsModule,
     projectRoot: string,
   ) {
+    this.projectRoot = path.resolve(projectRoot);
     const configPath = path.join(projectRoot, "tsconfig.json");
     // A MISSING tsconfig runs under default options (the surface's contract).
     // A tsconfig that EXISTS but cannot be read or parsed is a named
@@ -126,6 +133,8 @@ export class TsLsExtractor implements SurfaceExtractor {
       throw tsConfigError(ts, configPath, [config.error]);
     }
     const parsed = ts.parseJsonConfigFileContent(config.config ?? {}, ts.sys, projectRoot);
+    this.configData = config.config ?? {};
+    this.initialFileNames = parsed.fileNames.map((f) => path.resolve(f));
     if (configExists) {
       // Config-level failures (circular extends, bad option values) land in
       // parsed.errors. TS18003 "no inputs were found" is a project SHAPE (an
@@ -137,8 +146,29 @@ export class TsLsExtractor implements SurfaceExtractor {
       }
     }
     const host: tsTypes.LanguageServiceHost = {
-      getScriptFileNames: () => [...new Set([...parsed.fileNames.map((f) => path.resolve(f)), ...this.overlays.keys()])],
-      getScriptVersion: (f) => String(this.overlays.get(path.resolve(f))?.version ?? 1),
+      getScriptFileNames: () => [...new Set([...this.currentFileNames(), ...this.overlays.keys()])],
+      // A disk edit to a file that was never overlaid must still rebuild the
+      // program, or `c80d`'s stat-drain would apply to nothing and a file
+      // rewritten in place (or reverted by `git checkout`) would answer from a
+      // cached TextSource forever. The version is therefore the overlay version
+      // when open, else the file's mtime+size. Dependency trees are versioned
+      // constantly; they do not change mid-session, so they keep the old "1".
+      getScriptVersion: (f) => {
+        const file = path.resolve(f);
+        const overlay = this.overlays.get(file);
+        if (overlay !== undefined) {
+          return `o${overlay.version}`;
+        }
+        if (file.includes(`${path.sep}node_modules${path.sep}`)) {
+          return "1";
+        }
+        try {
+          const st = fs.statSync(file);
+          return `d${Math.floor(st.mtimeMs)}:${st.size}`;
+        } catch {
+          return "missing";
+        }
+      },
       getScriptSnapshot: (f) => {
         const text = this.fileText(path.resolve(f));
         return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
@@ -183,8 +213,54 @@ export class TsLsExtractor implements SurfaceExtractor {
     this.openDocument(uri, newText);
   }
 
-  async whenReady(): Promise<void> {
-    // Parity with the LSP transport's readiness gate; the in-process service
+  /** Every URI currently carrying an in-memory overlay. This is the set
+   *  `c80d`'s disk sync must stat: each one can diverge from disk. */
+  trackedUris(): string[] {
+    return [...this.overlays.keys()].map((file) => pathToFileURL(file).href);
+  }
+
+  /** Idempotent open: no-op when the file is already overlaid with identical
+   *  text, applyEdit when it differs, open-from-disk when `text` is omitted. */
+  ensureOpen(uri: string, text?: string): void {
+    const file = path.resolve(fileURLToPath(uri));
+    const existing = this.overlays.get(file);
+    if (existing !== undefined) {
+      if (text === undefined || existing.text === text) {
+        return;
+      }
+      this.openDocument(uri, text);
+      return;
+    }
+    if (text === undefined) {
+      try {
+        text = fs.readFileSync(file, "utf8");
+      } catch {
+        return; // unreadable: nothing to open, and not an error for the caller
+      }
+    }
+    this.openDocument(uri, text);
+  }
+
+  /** Drop the overlay. The file stays in the program if it still exists on
+   *  disk (the project owns it); this only stops tracking unsaved text. */
+  closeDocument(uri: string): void {
+    this.overlays.delete(path.resolve(fileURLToPath(uri)));
+  }
+
+  /** The project's file list AS IT IS NOW. Re-parsing is deliberate: the
+   *  construction-time list is frozen, so a source file created (or removed)
+   *  after startup would otherwise be invisible forever. This runs once per
+   *  program build, which a version change already made necessary. */
+  private currentFileNames(): string[] {
+    try {
+      const parsed = this.ts.parseJsonConfigFileContent(this.configData, this.ts.sys, this.projectRoot);
+      return parsed.fileNames.map((f) => path.resolve(f));
+    } catch {
+      return this.initialFileNames;
+    }
+  }
+
+  async whenReady(): Promise<void> {    // Parity with the LSP transport's readiness gate; the in-process service
     // has no async indexing, so priming the program is the whole wait.
     if (!this.disposed) {
       this.service.getProgram();

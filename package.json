@@ -30,6 +30,9 @@
     "Programming Languages"
   ],
   "main": "./dist/extension.js",
+  "bin": {
+    "c80": "./dist/c80.cjs"
+  },
   "activationEvents": [
     "onStartupFinished"
   ],
@@ -700,9 +703,12 @@
   "scripts": {
     "vscode:prepublish": "npm run build",
     "build": "node esbuild.mjs",
+    "build:cli": "node esbuild.cli.mjs",
+    "bench:c80": "node scripts/c80-bench.mjs",
     "native:build": "node native/build.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
+    "typecheck:cli": "node scripts/check-cli-isolation.mjs && tsc -p tsconfig.cli.json --noEmit",
     "test": "npm run test:unit && npm run test:live",
     "test:unit": "SKIP_LIVE=1 node --test 'test/**/*.test.cjs' 'test/**/*.test.mjs'",
     "test:vscode": "npm run build && vscode-test --config test-vscode/.vscode-test.mjs",

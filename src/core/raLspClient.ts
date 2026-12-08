@@ -14,6 +14,8 @@
  */
 
 import { ChildProcessWithoutNullStreams, spawn } from "child_process";
+import * as fs from "fs";
+import { fileURLToPath, pathToFileURL } from "url";
 import { signalChild } from "./signalChild";
 import {
   CompleteMembersOptions,
@@ -118,6 +120,14 @@ interface PendingRequest {
 // two. This is a hang guard, not an SLA.
 const REQUEST_TIMEOUT_MS = 60_000;
 
+// Cache priming is configurable off (`cachePriming.enable: false`, and it is the
+// default for small workspaces). When it is disabled no `cachePriming` progress
+// token ever arrives, so waiting for one hangs the full timeout. After this much
+// silence we probe the server with a cheap request and resolve if it answers;
+// the window is far under the readiness timeout and any real progress resets it.
+const READY_QUIET_FALLBACK_MS = 2_000;
+const READY_PROBE_TIMEOUT_MS = 2_000;
+
 export class RaLspExtractor implements SurfaceExtractor {
   private nextId = 0;
   private readonly pending = new Map<number, PendingRequest>();
@@ -132,6 +142,8 @@ export class RaLspExtractor implements SurfaceExtractor {
   // cache has primed and no progress is outstanding (the queue has drained).
   private readonly activeProgress = new Set<string | number>();
   private sawCachePriming = false;
+  // Last time any progress notification arrived, for the quiet-window fallback.
+  private lastProgressAt = Date.now();
   // Set once the process dies or errors; every pending and future request then
   // rejects with it instead of hanging.
   private dead: Error | undefined;
@@ -215,7 +227,12 @@ export class RaLspExtractor implements SurfaceExtractor {
         },
       },
       initializationOptions:
-        opts.initializationOptions ?? { cargo: { buildScripts: { enable: true } }, procMacro: { enable: true } },
+        opts.initializationOptions ?? {
+          // targetDir: true stops rust-analyzer and a concurrent `cargo`
+          // invocation from contending on `target/.cargo-lock`.
+          cargo: { buildScripts: { enable: true }, targetDir: true },
+          procMacro: { enable: true },
+        },
     });
     client.notify("initialized", {});
     return client;
@@ -239,6 +256,50 @@ export class RaLspExtractor implements SurfaceExtractor {
     });
   }
 
+  /** Every URI currently open in this server session (what diskSync must stat). */
+  trackedUris(): string[] {
+    return [...this.versions.keys()];
+  }
+
+  /** Idempotent: open when absent, applyEdit when the text changed, no-op when
+   *  identical. Without `text`, the document is read from disk (silently
+   *  degrades when it is not there, the lazy-open contract the other stdio
+   *  transports already have). */
+  ensureOpen(uri: string, text?: string): void {
+    if (this.versions.has(uri)) {
+      if (text !== undefined && this.texts.get(uri) !== text) {
+        this.applyEdit(uri, text);
+      }
+      return;
+    }
+    let value = text;
+    if (value === undefined) {
+      try {
+        value = fs.readFileSync(fileURLToPath(uri), "utf8");
+      } catch {
+        return; // not on disk and not pushed: the request degrades honestly
+      }
+    }
+    this.openDocument(uri, value);
+  }
+
+  /** Send textDocument/didClose and drop the URI from every tracked map.
+   *  Idempotent: an untracked URI sends nothing. */
+  closeDocument(uri: string): void {
+    if (!this.versions.has(uri)) {
+      this.texts.delete(uri);
+      return;
+    }
+    this.versions.delete(uri);
+    this.texts.delete(uri);
+    this.notify("textDocument/didClose", { textDocument: { uri } });
+  }
+
+  /** workspace/didChangeWatchedFiles (types: 1=created, 2=changed, 3=deleted). */
+  notifyWatchedFiles(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): void {
+    this.notify("workspace/didChangeWatchedFiles", { changes });
+  }
+
   async whenReady(timeoutMs = 120_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     // Ready when cache priming has happened and the progress queue has drained.
@@ -254,11 +315,57 @@ export class RaLspExtractor implements SurfaceExtractor {
           return;
         }
       }
+      // No cache-priming token ever arrived (the server disabled priming): the
+      // fast path above can never fire, so after a quiet window ask the server
+      // something cheap. A reply proves it is alive and past setup; no reply
+      // means we keep waiting (bounded by the deadline below).
+      if (
+        !this.sawCachePriming &&
+        this.activeProgress.size === 0 &&
+        Date.now() - this.lastProgressAt >= READY_QUIET_FALLBACK_MS
+      ) {
+        if (await this.respondsToProbe()) {
+          return;
+        }
+        // Do not hammer an unresponsive server: restart the quiet window.
+        this.lastProgressAt = Date.now();
+      }
       if (Date.now() > deadline) {
         throw new Error("rust-analyzer did not become ready before the timeout");
       }
       await delay(100);
     }
+  }
+
+  /** True when rust-analyzer answers a cheap request. Any JSON-RPC reply —
+   *  including a `method not found` error — proves the server is responsive. */
+  private respondsToProbe(): Promise<boolean> {
+    if (this.dead) {
+      return Promise.resolve(false);
+    }
+    const id = ++this.nextId;
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout>;
+      let settled = false;
+      const finish = (answered: boolean) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.pending.delete(id);
+        clearTimeout(timer);
+        resolve(answered);
+      };
+      timer = setTimeout(() => finish(false), READY_PROBE_TIMEOUT_MS);
+      this.pending.set(id, {
+        resolve: () => finish(true),
+        // An error REPLY still means a live, responsive server; a rejection
+        // caused by process death means it is not.
+        reject: () => finish(this.dead === undefined),
+        timer,
+      });
+      this.send({ jsonrpc: "2.0", id, method: "rust-analyzer/analyzerStatus", params: null });
+    });
   }
 
   async completeMembers(cursor: SourceCursor, opts?: CompleteMembersOptions): Promise<CompletionMember[]> {
@@ -487,6 +594,46 @@ export class RaLspExtractor implements SurfaceExtractor {
     return this.request("textDocument/documentSymbol", { textDocument: { uri } });
   }
 
+  /** The cursor at an exact-name type's definition, from `workspace/symbol`.
+   *  CLI/daemon use only: the product path resolves through the editor's own
+   *  symbol provider, so this is an additive method and changes no existing
+   *  consumer. Picks an exact-name TYPE (class/interface/enum/struct/type
+   *  parameter kind), preferring a workspace location over a dependency in the
+   *  cargo registry or rustlib. */
+  async resolveTypeCursorByName(name: string): Promise<SourceCursor | undefined> {
+    let raw: unknown;
+    try {
+      raw = await this.request("workspace/symbol", { query: name });
+    } catch {
+      return undefined;
+    }
+    if (!Array.isArray(raw)) {
+      return undefined;
+    }
+    const TYPE_KINDS = new Set([5, 10, 11, 23, 26]);
+    const hits = (raw as Array<{
+      name?: unknown;
+      kind?: unknown;
+      location?: { uri?: unknown; range?: { start?: { line?: unknown; character?: unknown } } };
+    }>)
+      .filter((s) => s?.name === name && typeof s.kind === "number" && TYPE_KINDS.has(s.kind))
+      .map((s) => ({
+        uri: typeof s.location?.uri === "string" ? s.location.uri : undefined,
+        line: s.location?.range?.start?.line,
+        character: s.location?.range?.start?.character,
+      }))
+      .filter(
+        (h): h is { uri: string; line: number; character: number } =>
+          h.uri !== undefined && typeof h.line === "number" && typeof h.character === "number",
+      );
+    if (hits.length === 0) {
+      return undefined;
+    }
+    const workspace = hits.filter((h) => !h.uri.includes("/.cargo/registry/") && !h.uri.includes("/rustlib/"));
+    const pick = (workspace.length > 0 ? workspace : hits)[0];
+    return { uri: pick.uri, line: pick.line, character: pick.character };
+  }
+
   dispose(): void {
     signalChild(this.proc);
   }
@@ -627,6 +774,7 @@ export class RaLspExtractor implements SurfaceExtractor {
     if (!value?.kind) {
       return;
     }
+    this.lastProgressAt = Date.now();
     if (value.kind === "begin") {
       this.activeProgress.add(params.token);
       if (String(params.token).includes("cachePriming")) {
@@ -704,7 +852,7 @@ function hoverMarkdown(contents: unknown): string {
 }
 
 function pathToUri(fsPath: string): string {
-  return "file://" + fsPath.split("/").map(encodeURIComponent).join("/");
+  return pathToFileURL(fsPath).href;
 }
 
 function delay(ms: number): Promise<void> {

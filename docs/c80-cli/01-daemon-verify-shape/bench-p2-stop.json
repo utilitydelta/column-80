@@ -1,0 +1,65 @@
+{
+  "command": [
+    "c80",
+    "stop",
+    "--root",
+    "/tmp/c80benchroot.dk8mwZ",
+    "--json"
+  ],
+  "runs": 1,
+  "succeeded": true,
+  "notes": "daemon command: run 1 is cold against this runtime dir (may spawn c80d); later runs are hot",
+  "statuses": [
+    {
+      "run": 1,
+      "phase": "cold",
+      "status": 0
+    }
+  ],
+  "cold": {
+    "run": 1,
+    "phase": "cold",
+    "status": 0,
+    "wallMs": 30.777915999999998,
+    "coldStartMs": 15.240966796875,
+    "queryMs": 1
+  },
+  "hot": [],
+  "stats": {
+    "all": {
+      "wallMs": {
+        "min": 30.777915999999998,
+        "p50": 30.777915999999998,
+        "p95": 30.777915999999998,
+        "max": 30.777915999999998
+      },
+      "coldStartMs": {
+        "min": 15.240966796875,
+        "p50": 15.240966796875,
+        "p95": 15.240966796875,
+        "max": 15.240966796875
+      },
+      "queryMs": {
+        "min": 1,
+        "p50": 1,
+        "p95": 1,
+        "max": 1
+      }
+    },
+    "hot": {
+      "wallMs": null,
+      "coldStartMs": null,
+      "queryMs": null
+    }
+  },
+  "records": [
+    {
+      "run": 1,
+      "phase": "cold",
+      "status": 0,
+      "wallMs": 30.777915999999998,
+      "coldStartMs": 15.240966796875,
+      "queryMs": 1
+    }
+  ]
+}

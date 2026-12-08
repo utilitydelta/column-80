@@ -1,0 +1,145 @@
+{
+  "command": [
+    "c80",
+    "shape",
+    "SurfaceExtractor",
+    "--file",
+    "src/core/extraction.ts",
+    "--json"
+  ],
+  "runs": 4,
+  "succeeded": true,
+  "notes": "compile/LSP command: run 1 is cold in the OS/toolchain sense; later runs are hot",
+  "statuses": [
+    {
+      "run": 1,
+      "phase": "cold",
+      "status": 0
+    },
+    {
+      "run": 2,
+      "phase": "hot",
+      "status": 0
+    },
+    {
+      "run": 3,
+      "phase": "hot",
+      "status": 0
+    },
+    {
+      "run": 4,
+      "phase": "hot",
+      "status": 0
+    }
+  ],
+  "cold": {
+    "run": 1,
+    "phase": "cold",
+    "status": 0,
+    "wallMs": 740.9002919999999,
+    "coldStartMs": 16.8330078125,
+    "queryMs": 699
+  },
+  "hot": [
+    {
+      "run": 2,
+      "phase": "hot",
+      "status": 0,
+      "wallMs": 60.232208000000014,
+      "coldStartMs": 14.573974609375,
+      "queryMs": 28
+    },
+    {
+      "run": 3,
+      "phase": "hot",
+      "status": 0,
+      "wallMs": 57.42091599999992,
+      "coldStartMs": 15.467041015625,
+      "queryMs": 27
+    },
+    {
+      "run": 4,
+      "phase": "hot",
+      "status": 0,
+      "wallMs": 53.16095799999994,
+      "coldStartMs": 14.27294921875,
+      "queryMs": 25
+    }
+  ],
+  "stats": {
+    "all": {
+      "wallMs": {
+        "min": 53.16095799999994,
+        "p50": 57.42091599999992,
+        "p95": 740.9002919999999,
+        "max": 740.9002919999999
+      },
+      "coldStartMs": {
+        "min": 14.27294921875,
+        "p50": 14.573974609375,
+        "p95": 16.8330078125,
+        "max": 16.8330078125
+      },
+      "queryMs": {
+        "min": 25,
+        "p50": 27,
+        "p95": 699,
+        "max": 699
+      }
+    },
+    "hot": {
+      "wallMs": {
+        "min": 53.16095799999994,
+        "p50": 57.42091599999992,
+        "p95": 60.232208000000014,
+        "max": 60.232208000000014
+      },
+      "coldStartMs": {
+        "min": 14.27294921875,
+        "p50": 14.573974609375,
+        "p95": 15.467041015625,
+        "max": 15.467041015625
+      },
+      "queryMs": {
+        "min": 25,
+        "p50": 27,
+        "p95": 28,
+        "max": 28
+      }
+    }
+  },
+  "records": [
+    {
+      "run": 1,
+      "phase": "cold",
+      "status": 0,
+      "wallMs": 740.9002919999999,
+      "coldStartMs": 16.8330078125,
+      "queryMs": 699
+    },
+    {
+      "run": 2,
+      "phase": "hot",
+      "status": 0,
+      "wallMs": 60.232208000000014,
+      "coldStartMs": 14.573974609375,
+      "queryMs": 28
+    },
+    {
+      "run": 3,
+      "phase": "hot",
+      "status": 0,
+      "wallMs": 57.42091599999992,
+      "coldStartMs": 15.467041015625,
+      "queryMs": 27
+    },
+    {
+      "run": 4,
+      "phase": "hot",
+      "status": 0,
+      "wallMs": 53.16095799999994,
+      "coldStartMs": 14.27294921875,
+      "queryMs": 25
+    }
+  ]
+}

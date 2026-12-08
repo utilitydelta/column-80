@@ -42,6 +42,13 @@ export interface CsOracleDeps {
   /** Removes the consumed SARIF; swallows a missing/locked file (the parse is
    *  still honest without the delete). */
   unlinkSarif?: (p: string) => void;
+  /** An opt-in per-invocation id. Absent keeps the legacy deterministic
+   *  per-crateRoot path (three frozen blind tests pin it). Present puts the id
+   *  in the filename inside a `0700` per-user temp directory, so two
+   *  concurrent `c80 verify` processes never write or unlink each other's
+   *  SARIF. `buildCheckCommand` and `parseCheckOutput` stay in agreement
+   *  because both read this one field. */
+  sarifRunId?: string;
   log?: LogFn;
 }
 
@@ -173,6 +180,7 @@ export class CsOracle implements CompilerOracle {
   private readonly statMtimeMs: (p: string) => number | undefined;
   private readonly readSarif: (p: string) => string | undefined;
   private readonly unlinkSarif: (p: string) => void;
+  private readonly sarifRunId?: string;
   private readonly log?: LogFn;
 
   constructor(deps?: CsOracleDeps) {
@@ -235,6 +243,7 @@ export class CsOracle implements CompilerOracle {
         }
       });
     this.log = deps?.log;
+    this.sarifRunId = deps?.sarifRunId;
   }
 
   appliesTo(languageId: string): boolean {
@@ -295,13 +304,37 @@ export class CsOracle implements CompilerOracle {
     }
   }
 
-  // The deterministic out-of-band SARIF path: a pure function of crateRoot, so
-  // buildCheckCommand and parseCheckOutput compute the SAME path with no shared
-  // state. Hashed (not the raw path) so it is a single flat tmp filename, and
-  // per-root so two projects' checks never collide.
+  // The out-of-band SARIF path: a pure function of crateRoot (+ an optional
+  // per-run id), so buildCheckCommand and parseCheckOutput compute the SAME
+  // path with no shared state. Hashed (not the raw path) so it is a single flat
+  // tmp filename, and per-root so two projects' checks never collide.
+  //
+  // With a run id the file lands in a `0700` per-user directory named for the
+  // id: two concurrent CLI processes get distinct files, so neither can
+  // overwrite or unlink the other's diagnostics. Without one the legacy
+  // deterministic path is unchanged (frozen blind tests pin it).
   private sarifPath(crateRoot: string): string {
     const hash = crypto.createHash("sha1").update(crateRoot).digest("hex").slice(0, 16);
-    return path.join(os.tmpdir(), `column80-cs-${hash}.sarif`);
+    if (this.sarifRunId === undefined) {
+      return path.join(os.tmpdir(), `column80-cs-${hash}.sarif`);
+    }
+    const id = this.sarifRunId.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 48) || "run";
+    const dir = path.join(os.tmpdir(), `c80-cs-${typeof process.getuid === "function" ? process.getuid() : "user"}`);
+    return path.join(dir, `cs-${hash}-${id}.sarif`);
+  }
+
+  /** Ensure the per-run SARIF directory exists before dotnet writes into it.
+   *  A no-op on the legacy path, whose parent is the system temp dir. */
+  private prepareSarifDir(crateRoot: string): void {
+    if (this.sarifRunId === undefined) {
+      return;
+    }
+    try {
+      fs.mkdirSync(path.dirname(this.sarifPath(crateRoot)), { recursive: true, mode: 0o700 });
+    } catch {
+      // The dotnet spawn will report its own failure; a directory that could
+      // not be created is not a reason to throw before it runs.
+    }
   }
 
   /**
@@ -441,6 +474,8 @@ export class CsOracle implements CompilerOracle {
     // single argv token MSBuild splits a RAW comma into two properties (a bogus
     // `version=2` and SARIF v1.0.0). %2c keeps it part of the ErrorLog value
     // and yields v2.1.0. PROVEN via a real spawn.
+    // A per-run SARIF needs its `0700` directory before dotnet writes there.
+    this.prepareSarifDir(crateRoot);
     const errorLog = `/p:ErrorLog=${this.sarifPath(crateRoot)}%2cversion=2`;
     return {
       command: "dotnet",

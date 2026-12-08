@@ -12,7 +12,12 @@ docs/**
 prior-art/**
 session*/**
 esbuild.mjs
+esbuild.cli.mjs
 tsconfig.json
+tsconfig.cli.json
+dist/c80*.cjs
+dist/tsWorker.cjs
+scripts/**
 package-lock.json
 AGENTS.md
 ARCHITECTURE.md
