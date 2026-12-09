@@ -1,0 +1,541 @@
+/**
+ * `c80 body <target...>` — surgical single- or multi-symbol source extraction
+ * with 1-based line numbers, attached doc/attribute preservation, `--no-doc`,
+ * and `--max-lines`.
+ */
+import * as fs from "fs";
+import * as path from "path";
+import {
+  parseCallableTargetSpec,
+  type AmbiguousCandidate,
+  type CallableSpec,
+} from "../addressing";
+import {
+  DEFAULT_BODY_MAX_LINES,
+  type BodyOutcomeData,
+  type BodyResult,
+} from "../bodyCore";
+import { isInsideWorkspace } from "../callersCore";
+import { ensureDaemon, requestOnce } from "../daemonClient";
+import { languageForFile } from "../language";
+import { canonicalRoot, repoRootFor } from "../paths";
+import { projectRootForFile } from "../projectPool";
+import {
+  EXIT_OK,
+  EXIT_REFUSAL,
+  type BatchBodyItem,
+  type BatchBodyResult,
+  type CliEnvelope,
+  type CliErrorCode,
+} from "../protocol";
+
+export interface BodyOptions {
+  targets: string[];
+  noDoc: boolean;
+  maxLines: number;
+  root?: string;
+  waitReadyMs: number;
+  noWait: boolean;
+  processStartMs?: number;
+}
+
+export interface BodyOutcome {
+  exitCode: number;
+  envelope: CliEnvelope<BodyResult | BatchBodyResult>;
+  text: string;
+}
+
+export type DaemonBodyBatchItem =
+  | { target: string; status: "ok"; result: BodyResult }
+  | { target: string; status: "not-found"; message: string }
+  | { target: string; status: "ambiguous"; candidates?: AmbiguousCandidate[]; message: string }
+  | { target: string; status: "unsupported-language"; message: string }
+  | { target: string; status: "warming"; languageId?: string; projectRoot?: string; message: string }
+  | { target: string; status: "error"; message: string };
+
+const BODY_LANGUAGES = new Set([
+  "rust",
+  "typescript",
+  "typescriptreact",
+  "javascript",
+  "javascriptreact",
+  "go",
+  "python",
+]);
+
+function displayPath(absPath: string, workspaceRoot: string): string {
+  const realFile = canonicalRoot(absPath);
+  const realRoot = canonicalRoot(workspaceRoot);
+  if (isInsideWorkspace(realFile, realRoot)) {
+    const rel = path.relative(realRoot, realFile);
+    if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join("/");
+    }
+  }
+  return realFile;
+}
+
+function resolveTargetFilePath(rawFile: string, cwd: string, explicitRoot?: string): string {
+  if (path.isAbsolute(rawFile)) {
+    return canonicalRoot(rawFile);
+  }
+  const fromCwd = path.resolve(cwd, rawFile);
+  if (fs.existsSync(fromCwd) || explicitRoot === undefined) {
+    return canonicalRoot(fromCwd);
+  }
+  const fromRoot = path.resolve(explicitRoot, rawFile);
+  return canonicalRoot(fs.existsSync(fromRoot) ? fromRoot : fromCwd);
+}
+
+/** Format a single resolved `BodyResult` with 1-based line numbers for
+ *  zero-re-read editing. */
+export function formatBodyText(result: BodyResult, workspaceRoot: string): string {
+  const loc = `${displayPath(result.file, workspaceRoot)}:${result.startLine}-${result.endLine}`;
+  const out = [`${result.symbol} (${result.kind}, ${result.languageId}) in ${loc}`];
+  const width = String(result.endLine).length;
+  const bodyLines = result.body.split("\n");
+  for (let i = 0; i < bodyLines.length; i++) {
+    const ln = String(result.startLine + i).padStart(width, " ");
+    const line = bodyLines[i];
+    out.push(line.length === 0 ? `${ln} |` : `${ln} | ${line}`);
+  }
+  if (result.truncated) {
+    const shown = result.endLine - result.startLine + 1;
+    out.push(
+      `... (truncated: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
+    );
+  }
+  return out.join("\n");
+}
+
+function failure(
+  workspaceRoot: string,
+  started: number,
+  processStartMs: number | undefined,
+  code: CliErrorCode,
+  message: string,
+  details?: unknown,
+): BodyOutcome {
+  return {
+    exitCode: EXIT_REFUSAL,
+    text: `${code}: ${message}`,
+    envelope: {
+      ok: false,
+      command: "body",
+      error: { code, message, ...(details !== undefined ? { details } : {}) },
+      meta: {
+        workspaceRoot,
+        ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
+        queryMs: Date.now() - started,
+        warnings: [],
+      },
+    },
+  };
+}
+
+/** Assemble the batch CLI envelope, `\n---\n`-separated text output, and exit
+ *  code (`0` if at least one target resolved, `2` if all failed). */
+export function buildBatchBodyOutcome(params: {
+  items: readonly BatchBodyItem[];
+  workspaceRoot: string;
+  started: number;
+  processStartMs?: number;
+}): BodyOutcome {
+  const { items, workspaceRoot, started, processStartMs } = params;
+  const textSections = items.map((item) => {
+    if (item.ok && item.result !== undefined) {
+      return formatBodyText(item.result, workspaceRoot);
+    }
+    const err = item.error ?? { code: "internal" as CliErrorCode, message: "body failed" };
+    return `${item.target}: ${err.code}: ${err.message}`;
+  });
+
+  const anyOk = items.some((item) => item.ok);
+  const batchResult: BatchBodyResult = { batch: true, results: [...items] };
+  const meta = {
+    workspaceRoot,
+    ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
+    queryMs: Date.now() - started,
+    warnings: [],
+  };
+
+  if (anyOk) {
+    return {
+      exitCode: EXIT_OK,
+      text: textSections.join("\n---\n"),
+      envelope: {
+        ok: true,
+        command: "body",
+        result: batchResult,
+        meta,
+      },
+    };
+  }
+
+  const firstCode: CliErrorCode = items[0]?.error?.code ?? "not-found";
+  return {
+    exitCode: EXIT_REFUSAL,
+    text: textSections.join("\n---\n"),
+    envelope: {
+      ok: false,
+      command: "body",
+      result: batchResult,
+      error: {
+        code: firstCode,
+        message: `all ${items.length} body queries failed`,
+        details: batchResult,
+      },
+      meta,
+    },
+  };
+}
+
+function mapDaemonBodyItem(raw: DaemonBodyBatchItem, fallbackTarget: string): BatchBodyItem {
+  const target = raw.target || fallbackTarget;
+  if (raw.status === "ok") {
+    return { target, ok: true, result: raw.result };
+  }
+  if (raw.status === "ambiguous") {
+    const candidates = Array.isArray(raw.candidates) ? raw.candidates : [];
+    const summary = candidates.map((c) => `${c.file}:${c.line}`).join(", ");
+    const message = summary ? `${raw.message} (${summary})` : raw.message;
+    return {
+      target,
+      ok: false,
+      error: {
+        code: "ambiguous-symbol",
+        message,
+        details: { target, candidates },
+      },
+    };
+  }
+  if (raw.status === "not-found") {
+    return { target, ok: false, error: { code: "not-found", message: raw.message } };
+  }
+  if (raw.status === "unsupported-language") {
+    return { target, ok: false, error: { code: "unsupported-language", message: raw.message } };
+  }
+  if (raw.status === "warming") {
+    return {
+      target,
+      ok: false,
+      error: {
+        code: "warming",
+        message: raw.message,
+        ...(raw.languageId !== undefined
+          ? { details: { languageId: raw.languageId, projectRoot: raw.projectRoot } }
+          : {}),
+      },
+    };
+  }
+  const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(raw.message);
+  return {
+    target,
+    ok: false,
+    error: { code: missing ? "toolchain-missing" : "daemon-error", message: raw.message },
+  };
+}
+
+export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
+  const started = Date.now();
+  const cwdRoot = canonicalRoot(process.cwd());
+  const explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
+  const fallbackWorkspaceRoot = explicitRoot ?? repoRootFor(cwdRoot, cwdRoot);
+
+  if (!Array.isArray(opts.targets) || opts.targets.length === 0) {
+    return failure(
+      fallbackWorkspaceRoot,
+      started,
+      opts.processStartMs,
+      "usage",
+      "body needs at least one target (<file>::<symbol> or <file>:<line>)",
+    );
+  }
+  if (opts.targets.some((t) => typeof t !== "string" || t.trim().length === 0)) {
+    return failure(fallbackWorkspaceRoot, started, opts.processStartMs, "usage", "body target must not be empty");
+  }
+  if (!Number.isInteger(opts.maxLines) || opts.maxLines < 0) {
+    return failure(
+      fallbackWorkspaceRoot,
+      started,
+      opts.processStartMs,
+      "usage",
+      "--max-lines must be a non-negative integer",
+    );
+  }
+
+  // Single-target mode.
+  if (opts.targets.length === 1) {
+    const rawTarget = opts.targets[0];
+    const parsed = parseCallableTargetSpec(rawTarget);
+    if (parsed === undefined) {
+      return failure(
+        fallbackWorkspaceRoot,
+        started,
+        opts.processStartMs,
+        "usage",
+        `invalid target '${rawTarget}'; expected <file>::<symbol> or <file>:<line>`,
+      );
+    }
+
+    const targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
+    const workspaceRoot = explicitRoot ?? repoRootFor(targetFile, cwdRoot);
+
+    let stat: fs.Stats | undefined;
+    try {
+      stat = fs.statSync(targetFile);
+    } catch {
+      stat = undefined;
+    }
+    if (stat === undefined || !stat.isFile()) {
+      return failure(workspaceRoot, started, opts.processStartMs, "not-found", `file not found: ${parsed.filePath}`);
+    }
+
+    const languageId = languageForFile(targetFile);
+    if (languageId === undefined || !BODY_LANGUAGES.has(languageId)) {
+      return failure(
+        workspaceRoot,
+        started,
+        opts.processStartMs,
+        "unsupported-language",
+        `no body extractor handles ${path.extname(targetFile) || "this file type"}`,
+      );
+    }
+
+    const projectRoot = canonicalRoot(
+      projectRootForFile(targetFile, languageId) ??
+        (isInsideWorkspace(targetFile, workspaceRoot) ? workspaceRoot : path.dirname(targetFile)),
+    );
+    const spec: CallableSpec =
+      parsed.kind === "symbol"
+        ? { kind: "symbol", symbolSpec: parsed.symbolSpec }
+        : { kind: "line", line: parsed.line };
+
+    try {
+      await ensureDaemon(workspaceRoot);
+      const reply = (await requestOnce(
+        workspaceRoot,
+        "body",
+        {
+          projectRoot,
+          languageId,
+          file: targetFile,
+          target: spec,
+          noDoc: opts.noDoc,
+          maxLines: opts.maxLines ?? DEFAULT_BODY_MAX_LINES,
+          waitReadyMs: opts.waitReadyMs,
+          noWait: opts.noWait,
+        },
+        opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
+      )) as BodyOutcomeData | { warming: true };
+
+      if ("warming" in reply && reply.warming === true) {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "warming",
+          `the ${languageId} extractor is still warming; retry, or allow --wait-ready`,
+          { languageId, projectRoot },
+        );
+      }
+
+      const outcome = reply as BodyOutcomeData;
+      if (outcome.status === "not-found") {
+        return failure(workspaceRoot, started, opts.processStartMs, "not-found", outcome.message);
+      }
+      if (outcome.status === "ambiguous") {
+        const candidates = Array.isArray(outcome.candidates) ? outcome.candidates : [];
+        const summary = candidates.map((c) => `${c.file}:${c.line}`).join(", ");
+        const msg = summary ? `${outcome.message} (${summary})` : outcome.message;
+        return failure(workspaceRoot, started, opts.processStartMs, "ambiguous-symbol", msg, {
+          languageId,
+          projectRoot,
+          file: targetFile,
+          candidates,
+        });
+      }
+
+      const result = outcome.result;
+      return {
+        exitCode: EXIT_OK,
+        text: formatBodyText(result, workspaceRoot),
+        envelope: {
+          ok: true,
+          command: "body",
+          result,
+          meta: {
+            workspaceRoot,
+            projectRoot,
+            languageId,
+            ...(opts.processStartMs !== undefined ? { coldStartMs: Math.max(0, started - opts.processStartMs) } : {}),
+            queryMs: Date.now() - started,
+            warnings: [],
+          },
+        },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(message);
+      return failure(
+        workspaceRoot,
+        started,
+        opts.processStartMs,
+        missing ? "toolchain-missing" : "daemon-error",
+        message,
+      );
+    }
+  }
+
+  // Multi-target batch mode: isolate invalid/missing/unsupported/ambiguous
+  // items per target so remaining valid targets still resolve.
+  const slots = new Array<BatchBodyItem>(opts.targets.length);
+  const daemonPayloads: Array<{
+    index: number;
+    targetRaw: string;
+    file: string;
+    languageId: string;
+    projectRoot: string;
+    target: CallableSpec;
+  }> = [];
+
+  let firstExistingFile: string | undefined;
+  for (const rawTarget of opts.targets) {
+    const parsed = parseCallableTargetSpec(rawTarget);
+    if (parsed === undefined) {
+      continue;
+    }
+    const resolved = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
+    try {
+      if (fs.statSync(resolved).isFile()) {
+        firstExistingFile = resolved;
+        break;
+      }
+    } catch {
+      // continue looking
+    }
+  }
+  const workspaceRoot = explicitRoot ?? repoRootFor(firstExistingFile ?? cwdRoot, cwdRoot);
+
+  for (let i = 0; i < opts.targets.length; i++) {
+    const rawTarget = opts.targets[i];
+    const parsed = parseCallableTargetSpec(rawTarget);
+    if (parsed === undefined) {
+      slots[i] = {
+        target: rawTarget,
+        ok: false,
+        error: {
+          code: "usage",
+          message: `invalid target '${rawTarget}'; expected <file>::<symbol> or <file>:<line>`,
+        },
+      };
+      continue;
+    }
+    const targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
+    let isFile = false;
+    try {
+      isFile = fs.statSync(targetFile).isFile();
+    } catch {
+      isFile = false;
+    }
+    if (!isFile) {
+      slots[i] = {
+        target: rawTarget,
+        ok: false,
+        error: { code: "not-found", message: `file not found: ${parsed.filePath}` },
+      };
+      continue;
+    }
+    const languageId = languageForFile(targetFile);
+    if (languageId === undefined || !BODY_LANGUAGES.has(languageId)) {
+      slots[i] = {
+        target: rawTarget,
+        ok: false,
+        error: {
+          code: "unsupported-language",
+          message: `no body extractor handles ${path.extname(targetFile) || "this file type"}`,
+        },
+      };
+      continue;
+    }
+    const projectRoot = canonicalRoot(
+      projectRootForFile(targetFile, languageId) ??
+        (isInsideWorkspace(targetFile, workspaceRoot) ? workspaceRoot : path.dirname(targetFile)),
+    );
+    const spec: CallableSpec =
+      parsed.kind === "symbol"
+        ? { kind: "symbol", symbolSpec: parsed.symbolSpec }
+        : { kind: "line", line: parsed.line };
+    daemonPayloads.push({
+      index: i,
+      targetRaw: rawTarget,
+      file: targetFile,
+      languageId,
+      projectRoot,
+      target: spec,
+    });
+  }
+
+  if (daemonPayloads.length === 0) {
+    return buildBatchBodyOutcome({
+      items: slots,
+      workspaceRoot,
+      started,
+      processStartMs: opts.processStartMs,
+    });
+  }
+
+  try {
+    await ensureDaemon(workspaceRoot);
+    const reply = (await requestOnce(
+      workspaceRoot,
+      "bodyBatch",
+      {
+        items: daemonPayloads.map((p) => ({
+          targetRaw: p.targetRaw,
+          file: p.file,
+          languageId: p.languageId,
+          projectRoot: p.projectRoot,
+          target: p.target,
+        })),
+        noDoc: opts.noDoc,
+        maxLines: opts.maxLines ?? DEFAULT_BODY_MAX_LINES,
+        waitReadyMs: opts.waitReadyMs,
+        noWait: opts.noWait,
+      },
+      opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
+    )) as { items: DaemonBodyBatchItem[] };
+
+    const rawReplies = Array.isArray(reply?.items) ? reply.items : [];
+    for (let j = 0; j < daemonPayloads.length; j++) {
+      const payload = daemonPayloads[j];
+      const itemReply = rawReplies[j];
+      if (itemReply === undefined) {
+        slots[payload.index] = {
+          target: payload.targetRaw,
+          ok: false,
+          error: { code: "daemon-error", message: "missing body batch item response" },
+        };
+      } else {
+        slots[payload.index] = mapDaemonBodyItem(itemReply, payload.targetRaw);
+      }
+    }
+
+    return buildBatchBodyOutcome({
+      items: slots,
+      workspaceRoot,
+      started,
+      processStartMs: opts.processStartMs,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(message);
+    return failure(
+      workspaceRoot,
+      started,
+      opts.processStartMs,
+      missing ? "toolchain-missing" : "daemon-error",
+      message,
+    );
+  }
+}

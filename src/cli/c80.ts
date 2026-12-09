@@ -1,8 +1,8 @@
 /**
- * `c80` — the thin CLI client. Dispatches `verify`, `shape`, `warm`, `status`,
- * and `stop`, spawning `c80d` on demand for LSP-backed commands. Keep this file
- * a dispatcher: parsing and printing live here, real work lives in
- * `src/cli/commands/*`.
+ * `c80` — the thin CLI client. Dispatches `verify`, `shape`, `callers`,
+ * `outline`, `body`, `pack`, `skill`, `warm`, `status`, and `stop`, spawning
+ * `c80d` on demand for LSP-backed commands. Keep this file a dispatcher:
+ * parsing and printing live here, real work lives in `src/cli/commands/*`.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -10,8 +10,20 @@ import { runVerify } from "./commands/verify";
 import { runStatus, runStop, runWarm } from "./commands/daemon";
 import { runShape } from "./commands/shape";
 import { runCallers } from "./commands/callers";
+import { runOutline } from "./commands/outline";
+import { runBody } from "./commands/body";
+import { runPack } from "./commands/pack";
 import { runSkill, type SkillInstallTarget } from "./commands/skill";
 import { DEFAULT_MAX_CALLERS } from "./callersCore";
+import { DEFAULT_SHAPE_BUDGET } from "./shapeCore";
+import { DEFAULT_OUTLINE_BUDGET, DEFAULT_OUTLINE_DEPTH } from "./outlineCore";
+import { DEFAULT_BODY_MAX_LINES } from "./bodyCore";
+import {
+  DEFAULT_PACK_BUDGET,
+  DEFAULT_PACK_MAX_CALLERS,
+  DEFAULT_PACK_MAX_LINES,
+  DEFAULT_PACK_MAX_TYPES,
+} from "./packCore";
 import { C80_VERSION } from "./version";
 import { CliCommand, CliEnvelope, EXIT_OK, EXIT_REFUSAL } from "./protocol";
 
@@ -34,6 +46,9 @@ Commands:
   verify <file> [--remediate] [--json] [--wait-ready <ms>] [--no-wait]
   shape <TypeName...> [--file <path>|--lang <id>] [--budget <tokens>] [--wait-ready <ms>] [--no-wait] [--json]
   callers <target> [--usages] [--reach] [--max-callers <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  outline <file...> [--exported] [--depth <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  body <target...> [--no-doc] [--max-lines <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  pack <target> [--budget <tokens>] [--max-types <n>] [--max-lines <n>] [--max-callers <n>] [--no-shapes] [--no-reach] [--no-callers] [--usages] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   skill [--pointer] [--install [--target claude|agents|all] [--dir <path>]] [--json]
   warm [--root <dir>] [--lang <id>] [--json]
   status [--root <dir>] [--json]
@@ -100,7 +115,18 @@ function parsePositiveInt(raw: string): number | undefined {
   return n !== undefined && n > 0 ? n : undefined;
 }
 
-const KNOWN_COMMANDS: readonly CliCommand[] = ["verify", "shape", "callers", "skill", "warm", "status", "stop"];
+const KNOWN_COMMANDS: readonly CliCommand[] = [
+  "verify",
+  "shape",
+  "callers",
+  "outline",
+  "body",
+  "pack",
+  "skill",
+  "warm",
+  "status",
+  "stop",
+];
 
 function asCommand(name: string | undefined): CliCommand | undefined {
   return KNOWN_COMMANDS.includes(name as CliCommand) ? (name as CliCommand) : undefined;
@@ -258,7 +284,7 @@ async function main(): Promise<void> {
     const typeNames: string[] = [];
     let file: string | undefined;
     let lang: string | undefined;
-    let budget = 600;
+    let budget = DEFAULT_SHAPE_BUDGET;
     let waitReadyMs = 45_000;
     let noWait = false;
     for (let i = 0; i < rest.length; i++) {
@@ -414,6 +440,327 @@ async function main(): Promise<void> {
       usages,
       reach,
       maxCallers,
+      ...(root !== undefined ? { root } : {}),
+      waitReadyMs,
+      noWait,
+      processStartMs: PROCESS_START_MS,
+    });
+    if (json) {
+      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
+    } else {
+      process.stdout.write(`${outcome.text}\n`);
+    }
+    process.exitCode = outcome.exitCode;
+    return;
+  }
+
+  if (command === "outline") {
+    const files: string[] = [];
+    let exportedOnly = false;
+    let depth = DEFAULT_OUTLINE_DEPTH;
+    let budget = DEFAULT_OUTLINE_BUDGET;
+    let root: string | undefined;
+    let waitReadyMs = 45_000;
+    let noWait = false;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
+      if (arg === "--json") {
+        continue;
+      }
+      if (arg === "--exported") {
+        exportedOnly = true;
+        continue;
+      }
+      if (arg === "--no-wait") {
+        noWait = true;
+        continue;
+      }
+      const opt = parseValueOption(rest, i, ["--depth", "--budget", "--root", "--wait-ready"]);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          emitUsageError("outline", opt.error, json);
+          return;
+        }
+        if (opt.flag === "--depth") {
+          const parsed = parsePositiveInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("outline", "--depth must be a positive integer", json);
+            return;
+          }
+          depth = parsed;
+        } else if (opt.flag === "--budget") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("outline", "--budget must be a non-negative integer", json);
+            return;
+          }
+          budget = parsed;
+        } else if (opt.flag === "--wait-ready") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("outline", "--wait-ready must be a non-negative integer", json);
+            return;
+          }
+          waitReadyMs = parsed;
+        } else {
+          root = opt.value;
+        }
+        i = opt.nextIndex;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        emitUsageError("outline", `unknown option ${arg}`, json);
+        return;
+      }
+      if (arg.trim().length === 0) {
+        emitUsageError("outline", "outline file path must not be empty", json);
+        return;
+      }
+      files.push(arg);
+    }
+
+    if (files.length === 0) {
+      emitUsageError("outline", "outline needs at least one file argument", json);
+      return;
+    }
+
+    const outcome = await runOutline({
+      files,
+      exportedOnly,
+      depth,
+      budget,
+      ...(root !== undefined ? { root } : {}),
+      waitReadyMs,
+      noWait,
+      processStartMs: PROCESS_START_MS,
+    });
+    if (json) {
+      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
+    } else {
+      process.stdout.write(`${outcome.text}\n`);
+    }
+    process.exitCode = outcome.exitCode;
+    return;
+  }
+
+  if (command === "body") {
+    const targets: string[] = [];
+    let noDoc = false;
+    let maxLines = DEFAULT_BODY_MAX_LINES;
+    let root: string | undefined;
+    let waitReadyMs = 45_000;
+    let noWait = false;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
+      if (arg === "--json") {
+        continue;
+      }
+      if (arg === "--no-doc") {
+        noDoc = true;
+        continue;
+      }
+      if (arg === "--no-wait") {
+        noWait = true;
+        continue;
+      }
+      const opt = parseValueOption(rest, i, ["--max-lines", "--root", "--wait-ready"]);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          emitUsageError("body", opt.error, json);
+          return;
+        }
+        if (opt.flag === "--max-lines") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("body", "--max-lines must be a non-negative integer", json);
+            return;
+          }
+          maxLines = parsed;
+        } else if (opt.flag === "--wait-ready") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("body", "--wait-ready must be a non-negative integer", json);
+            return;
+          }
+          waitReadyMs = parsed;
+        } else {
+          root = opt.value;
+        }
+        i = opt.nextIndex;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        emitUsageError("body", `unknown option ${arg}`, json);
+        return;
+      }
+      if (arg.trim().length === 0) {
+        emitUsageError("body", "body target must not be empty", json);
+        return;
+      }
+      targets.push(arg);
+    }
+
+    if (targets.length === 0) {
+      emitUsageError("body", "body needs at least one target (<file>::<symbol> or <file>:<line>)", json);
+      return;
+    }
+
+    const outcome = await runBody({
+      targets,
+      noDoc,
+      maxLines,
+      ...(root !== undefined ? { root } : {}),
+      waitReadyMs,
+      noWait,
+      processStartMs: PROCESS_START_MS,
+    });
+    if (json) {
+      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
+    } else {
+      process.stdout.write(`${outcome.text}\n`);
+    }
+    process.exitCode = outcome.exitCode;
+    return;
+  }
+
+  if (command === "pack") {
+    let target: string | undefined;
+    let budget = DEFAULT_PACK_BUDGET;
+    let maxTypes = DEFAULT_PACK_MAX_TYPES;
+    let maxLines = DEFAULT_PACK_MAX_LINES;
+    let maxCallers = DEFAULT_PACK_MAX_CALLERS;
+    let noShapes = false;
+    let noReach = false;
+    let noCallers = false;
+    let usages = false;
+    let root: string | undefined;
+    let waitReadyMs = 45_000;
+    let noWait = false;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
+      if (arg === "--json") {
+        continue;
+      }
+      if (arg === "--no-shapes") {
+        noShapes = true;
+        continue;
+      }
+      if (arg === "--no-reach") {
+        noReach = true;
+        continue;
+      }
+      if (arg === "--no-callers") {
+        noCallers = true;
+        continue;
+      }
+      if (arg === "--usages") {
+        usages = true;
+        continue;
+      }
+      if (arg === "--no-wait") {
+        noWait = true;
+        continue;
+      }
+      const opt = parseValueOption(rest, i, [
+        "--budget",
+        "--max-types",
+        "--max-lines",
+        "--max-callers",
+        "--root",
+        "--wait-ready",
+      ]);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          emitUsageError("pack", opt.error, json);
+          return;
+        }
+        if (opt.flag === "--budget") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("pack", "--budget must be a non-negative integer", json);
+            return;
+          }
+          budget = parsed;
+        } else if (opt.flag === "--max-types") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("pack", "--max-types must be a non-negative integer", json);
+            return;
+          }
+          maxTypes = parsed;
+        } else if (opt.flag === "--max-lines") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("pack", "--max-lines must be a non-negative integer", json);
+            return;
+          }
+          maxLines = parsed;
+        } else if (opt.flag === "--max-callers") {
+          const parsed = parsePositiveInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("pack", "--max-callers must be a positive integer", json);
+            return;
+          }
+          maxCallers = parsed;
+        } else if (opt.flag === "--wait-ready") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("pack", "--wait-ready must be a non-negative integer", json);
+            return;
+          }
+          waitReadyMs = parsed;
+        } else {
+          root = opt.value;
+        }
+        i = opt.nextIndex;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        emitUsageError("pack", `unknown option ${arg}`, json);
+        return;
+      }
+      if (target === undefined) {
+        target = arg;
+        continue;
+      }
+      emitUsageError("pack", `unexpected argument ${arg}`, json);
+      return;
+    }
+
+    if (usages && noCallers) {
+      emitUsageError("pack", "--usages cannot be combined with --no-callers", json);
+      return;
+    }
+    if (target === undefined || target.trim().length === 0) {
+      emitUsageError("pack", "pack needs a target (<file>::<symbol> or <file>:<line>)", json);
+      return;
+    }
+
+    const outcome = await runPack({
+      target,
+      budget,
+      maxTypes,
+      maxLines,
+      maxCallers,
+      noShapes,
+      noReach,
+      noCallers,
+      usages,
       ...(root !== undefined ? { root } : {}),
       waitReadyMs,
       noWait,

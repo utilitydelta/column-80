@@ -9,8 +9,47 @@
 
 import type { ShapeResult } from "./shapeCore";
 import type { CallerEntry, CallersResult, ReachEntry, UsageWindowEntry } from "./callersCore";
+import type { OutlineResult, OutlineSymbol, OutlineSymbolKind } from "./outlineCore";
+import type { BodyResult } from "./bodyCore";
+import type { PackCallersSummary, PackDroppedItem, PackResult } from "./packCore";
 
-export type { CallerEntry, CallersResult, ReachEntry, UsageWindowEntry };
+export type {
+  BodyResult,
+  CallerEntry,
+  CallersResult,
+  OutlineResult,
+  OutlineSymbol,
+  OutlineSymbolKind,
+  PackCallersSummary,
+  PackDroppedItem,
+  PackResult,
+  ReachEntry,
+  UsageWindowEntry,
+};
+
+export interface BatchOutlineItem {
+  file: string;
+  ok: boolean;
+  result?: OutlineResult;
+  error?: CliError;
+}
+
+export interface BatchOutlineResult {
+  batch: true;
+  results: BatchOutlineItem[];
+}
+
+export interface BatchBodyItem {
+  target: string;
+  ok: boolean;
+  result?: BodyResult;
+  error?: CliError;
+}
+
+export interface BatchBodyResult {
+  batch: true;
+  results: BatchBodyItem[];
+}
 
 export interface BatchShapeItem {
   typeName: string;
@@ -24,7 +63,17 @@ export interface BatchShapeResult {
   results: BatchShapeItem[];
 }
 
-export type CliCommand = "verify" | "shape" | "callers" | "skill" | "warm" | "status" | "stop";
+export type CliCommand =
+  | "verify"
+  | "shape"
+  | "callers"
+  | "outline"
+  | "body"
+  | "pack"
+  | "skill"
+  | "warm"
+  | "status"
+  | "stop";
 
 export type CliErrorCode =
   | "usage"

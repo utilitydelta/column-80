@@ -132,7 +132,7 @@ function main() {
     name: pkgName,
     version,
     description:
-      "Offline local LSP CLI for coding agents (Rust, Go, TypeScript, Python): bounded type shapes, epistemic call-hierarchy callers, and compiler-directed verify.",
+      "Offline local LSP CLI for coding agents (Rust, Go, TypeScript, Python): file outline, symbol body, budgeted working-set pack, cross-file type shapes, call-hierarchy callers, and compiler-directed verify.",
     license: "Apache-2.0",
     homepage: "https://column80.dev",
     repository: {

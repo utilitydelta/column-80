@@ -16,7 +16,7 @@ import type { CallHierarchyIncomingCall, CallHierarchyItem } from "../core/callH
 import type { QualifyEdit, ReferenceLocation, ReferenceQuery, SourceCursor } from "../core/extraction";
 import { callersWithExtractor } from "./callersCore";
 import type { CallersExtractor, CallersOutcomeData, CallersParams } from "./callersCore";
-import { shapeWithExtractor } from "./shapeCore";
+import { DEFAULT_SHAPE_BUDGET, shapeWithExtractor } from "./shapeCore";
 import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
 import { disambiguateCandidatesByFile, preferWorkspaceTsCandidates } from "./addressing";
 import { remediateWithExtractor } from "./remediateCore";
@@ -186,9 +186,11 @@ class TsHost {
       }
     };
 
-    for (let i = 0; i < entries.length; i++) {
-      if (!entries[i].supportsCallHierarchy()) {
-        recordFailure(`${labels[i] ?? `project#${i}`}: call hierarchy unsupported`);
+    if (params.skipCallers !== true) {
+      for (let i = 0; i < entries.length; i++) {
+        if (!entries[i].supportsCallHierarchy()) {
+          recordFailure(`${labels[i] ?? `project#${i}`}: call hierarchy unsupported`);
+        }
       }
     }
 
@@ -338,20 +340,22 @@ class TsHost {
     };
 
     const outcome = await callersWithExtractor(composite, params);
-    const allFailures: string[] = [];
-    if (this.startFailures.length > 0) {
-      allFailures.push(`failed to start referenced TypeScript project(s): ${this.startFailures.join("; ")}`);
-    }
-    for (const f of partialFailures) {
-      allFailures.push(f);
-    }
-    if (outcome.status === "ok" && allFailures.length > 0) {
-      const detail = allFailures.join("; ");
-      outcome.result.provenZero = false;
-      outcome.result.unverifiedReason =
-        outcome.result.unverifiedReason !== undefined && outcome.result.unverifiedReason.length > 0
-          ? `${outcome.result.unverifiedReason}; ${detail}`
-          : detail;
+    if (params.skipCallers !== true) {
+      const allFailures: string[] = [];
+      if (this.startFailures.length > 0) {
+        allFailures.push(`failed to start referenced TypeScript project(s): ${this.startFailures.join("; ")}`);
+      }
+      for (const f of partialFailures) {
+        allFailures.push(f);
+      }
+      if (outcome.status === "ok" && allFailures.length > 0) {
+        const detail = allFailures.join("; ");
+        outcome.result.provenZero = false;
+        outcome.result.unverifiedReason =
+          outcome.result.unverifiedReason !== undefined && outcome.result.unverifiedReason.length > 0
+            ? `${outcome.result.unverifiedReason}; ${detail}`
+            : detail;
+      }
     }
     return outcome;
   }
@@ -428,7 +432,7 @@ parentPort?.on("message", (message: WorkerRequest) => {
           if (!started) throw new Error("ts worker is not started");
           const result = await host.shape({
             typeName: String(params.typeName ?? ""),
-            budget: typeof params.budget === "number" ? params.budget : 600,
+            budget: typeof params.budget === "number" ? params.budget : DEFAULT_SHAPE_BUDGET,
             ...(typeof params.languageId === "string" ? { languageId: params.languageId } : {}),
             ...(typeof params.targetFile === "string" ? { targetFile: params.targetFile } : {}),
             ...(typeof params.projectRoot === "string" ? { projectRoot: params.projectRoot } : {}),

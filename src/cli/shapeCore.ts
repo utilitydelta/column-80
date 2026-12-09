@@ -18,7 +18,7 @@ import {
 } from "../core/crossFileShape";
 import { walkDataShape } from "../core/dataShape";
 import { importLineFor } from "../core/tightenRatify";
-import { walkTokMaxFor } from "../core/budgetProfile";
+import { contextBoundsFor, walkTokMaxFor } from "../core/budgetProfile";
 import { isPrimitiveAliasHover } from "../core/tsExtraction";
 import { isGoExportedName, parseGoPackageClause } from "../core/goExtraction";
 import { MEMBER_CAP, type CompletionMember, type SourceCursor, type SurfaceExtractor } from "../core/extraction";
@@ -29,6 +29,9 @@ import {
   type AmbiguousCandidate,
   type TypeResolveResult,
 } from "./addressing";
+
+const FRONTIER_SHAPE_BOUNDS = contextBoundsFor("frontier");
+export const DEFAULT_SHAPE_BUDGET = FRONTIER_SHAPE_BOUNDS.surfaceBudgetTok;
 
 export interface ShapeResult {
   typeName: string;
@@ -1210,6 +1213,36 @@ function narrowRustDeclLine(
   return startLine;
 }
 
+/** True when `cursor` already sits directly on a non-alias Go type declaration
+ *  (`type Config struct`, grouped `type (\n\tConfig struct`), so `definition()`
+ *  would only perform a redundant self-lookup back to the exact same token. */
+function isDirectGoTypeDeclAt(
+  cursor: SourceCursor,
+  typeName: string,
+  cache: Map<string, string[] | undefined>,
+): boolean {
+  let fsPath: string;
+  try {
+    fsPath = canonicalRoot(fileURLToPath(cursor.uri));
+  } catch {
+    return false;
+  }
+  const lines = readLinesCached(fsPath, cache);
+  if (lines === undefined || cursor.line < 0 || cursor.line >= lines.length) {
+    return false;
+  }
+  const line = lines[cursor.line];
+  if (line.slice(cursor.character, cursor.character + typeName.length) !== typeName) {
+    return false;
+  }
+  const after = line.slice(cursor.character + typeName.length).trimStart();
+  if (after.startsWith("=")) {
+    return false;
+  }
+  const before = line.slice(0, cursor.character).trim();
+  return before === "type" || before === "";
+}
+
 export async function shapeWithExtractor(
   extractor: SurfaceExtractor & Openable,
   languageId: string,
@@ -1251,6 +1284,23 @@ export async function shapeWithExtractor(
     },
     example: (c, prefer) => extractor.example(c, prefer),
     definition: async (c) => {
+      if (
+        languageId === "go" &&
+        c.uri === cursor.uri &&
+        c.line === cursor.line &&
+        c.character === cursor.character &&
+        isDirectGoTypeDeclAt(cursor, walkRootName, fileLineCache)
+      ) {
+        return {
+          uri: cursor.uri,
+          range: {
+            startLine: cursor.line,
+            startCharacter: cursor.character,
+            endLine: cursor.line,
+            endCharacter: cursor.character + walkRootName.length,
+          },
+        };
+      }
       const def = await extractor.definition(c);
       if (def !== undefined && languageId === "rust") {
         const refIdent = identifierAtCursor(c, fileLineCache);
@@ -1296,19 +1346,20 @@ export async function shapeWithExtractor(
       return members;
     },
   };
+  // Strictly read-only disk lookup: `shapeWithExtractor` runs inside
+  // `pool.withRead`, so it must never mutate server overlays via `ensureOpen`.
   const openFile = async (uri: string): Promise<string | undefined> => {
-    const text = readText(fileURLToPath(uri));
-    if (text !== undefined && extractor.ensureOpen !== undefined) {
-      try {
-        await extractor.ensureOpen(uri, text);
-      } catch {
-        // A server refusing the open degrades that edge, not the whole walk.
-      }
+    try {
+      return readText(fileURLToPath(uri));
+    } catch {
+      return undefined;
     }
-    return text;
   };
 
-  const bound: CrossFileBound = { D_MAX: 2, N_MAX: 12 };
+  const bound: CrossFileBound = {
+    D_MAX: FRONTIER_SHAPE_BOUNDS.depth,
+    N_MAX: FRONTIER_SHAPE_BOUNDS.breadth,
+  };
   const shape = await resolveCrossFileShape(
     instrumentedExtractor,
     cursor,
@@ -1319,7 +1370,6 @@ export async function shapeWithExtractor(
   );
   const walkTokMax = walkTokMaxFor(params.budget);
   const walkCharBudget = walkTokMax * 4;
-  const WALK_N_MAX = 6;
   const baseResolveStruct = toResolveStruct(shape, hooks);
   const resolveStruct = (typeName: string) => {
     const res = baseResolveStruct(typeName);
@@ -1349,9 +1399,9 @@ export async function shapeWithExtractor(
   };
 
   const walk = walkDataShape(walkRootName, resolveStruct, {
-    D_MAX: 2,
-    B_MAX: 4,
-    N_MAX: WALK_N_MAX,
+    D_MAX: FRONTIER_SHAPE_BOUNDS.depth,
+    B_MAX: FRONTIER_SHAPE_BOUNDS.breadth,
+    N_MAX: FRONTIER_SHAPE_BOUNDS.breadth,
     TOK_MAX: walkTokMax,
   });
 
@@ -1394,16 +1444,24 @@ export async function shapeWithExtractor(
     }
   }
 
-  const definedIn = canonicalRoot(fileURLToPath(cursor.uri));
+  let definedInFile: string | undefined;
+  try {
+    definedInFile = canonicalRoot(fileURLToPath(cursor.uri));
+  } catch {
+    definedInFile = undefined;
+  }
+  const definedIn = definedInFile ?? cursor.uri;
   const definedLine = cursor.line + 1;
   const explicitTarget = params.targetFile !== undefined ? canonicalRoot(params.targetFile) : undefined;
 
   let imported: { importLine: string; qualifier?: string } | undefined;
-  if (explicitTarget !== undefined) {
-    if (definedIn !== explicitTarget) {
+  if (definedInFile === undefined) {
+    // Non-file URI: skip filesystem-relative import synthesis.
+  } else if (explicitTarget !== undefined) {
+    if (definedInFile !== explicitTarget) {
       imported = importLineFor(
         languageId,
-        { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedIn },
+        { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedInFile },
         explicitTarget,
         {
           fileExists: (p) => fs.existsSync(p),
@@ -1413,11 +1471,11 @@ export async function shapeWithExtractor(
       );
     }
   } else if (languageId === "rust" && params.projectRoot !== undefined) {
-    const consumer = rustConsumerFile(params.projectRoot, definedIn);
-    if (consumer !== definedIn) {
+    const consumer = rustConsumerFile(params.projectRoot, definedInFile);
+    if (consumer !== definedInFile) {
       imported = importLineFor(
         languageId,
-        { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedIn },
+        { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedInFile },
         consumer,
         {
           fileExists: (p) => fs.existsSync(p),
@@ -1431,10 +1489,10 @@ export async function shapeWithExtractor(
     // broken self-relative `./model` import).
     const root = canonicalRoot(params.projectRoot);
     const virtualConsumer = path.join(root, "__c80_root__.ts");
-    if (path.dirname(definedIn) !== root) {
+    if (path.dirname(definedInFile) !== root) {
       imported = importLineFor(
         languageId,
-        { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedIn },
+        { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedInFile },
         virtualConsumer,
         {
           fileExists: (p) => fs.existsSync(p),
@@ -1447,7 +1505,7 @@ export async function shapeWithExtractor(
     const root = canonicalRoot(params.projectRoot);
     imported = importLineFor(
       languageId,
-      { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedIn },
+      { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedInFile },
       path.join(root, "__c80_root__.py"),
       {
         fileExists: (p) => fs.existsSync(p),
@@ -1459,7 +1517,7 @@ export async function shapeWithExtractor(
     const root = canonicalRoot(params.projectRoot);
     imported = importLineFor(
       languageId,
-      { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedIn },
+      { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedInFile },
       "",
       {
         fileExists: (p) => fs.existsSync(p),

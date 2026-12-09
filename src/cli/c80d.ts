@@ -16,6 +16,23 @@ import { DiskSync } from "./diskSync";
 import { languageForFile } from "./language";
 import type { CallableSpec } from "./addressing";
 import { DEFAULT_MAX_CALLERS } from "./callersCore";
+import { DEFAULT_SHAPE_BUDGET } from "./shapeCore";
+import {
+  DEFAULT_OUTLINE_BUDGET,
+  DEFAULT_OUTLINE_DEPTH,
+  outlineWithExtractor,
+} from "./outlineCore";
+import {
+  DEFAULT_BODY_MAX_LINES,
+  bodyWithExtractor,
+} from "./bodyCore";
+import {
+  DEFAULT_PACK_BUDGET,
+  DEFAULT_PACK_MAX_CALLERS,
+  DEFAULT_PACK_MAX_LINES,
+  DEFAULT_PACK_MAX_TYPES,
+  packWithExtractor,
+} from "./packCore";
 import type { RemediateParams } from "./remediateCore";
 import type {
   DaemonRequest,
@@ -417,6 +434,51 @@ async function ensureReady(
   return await pool.waitReady(projectRoot, languageId, noWait ? 0 : waitMs);
 }
 
+const SYMBOL_LANGUAGES = new Set([
+  "rust",
+  "typescript",
+  "typescriptreact",
+  "javascript",
+  "javascriptreact",
+  "go",
+  "python",
+]);
+
+function isValidCallableSpec(raw: unknown): raw is CallableSpec {
+  if (raw === null || typeof raw !== "object") {
+    return false;
+  }
+  const t = raw as Partial<CallableSpec>;
+  return (
+    (t.kind === "symbol" && typeof t.symbolSpec === "string" && t.symbolSpec.length > 0) ||
+    (t.kind === "line" && typeof t.line === "number" && Number.isInteger(t.line) && t.line >= 1)
+  );
+}
+
+/** Open any untracked readable files under the exclusive write lock and drain
+ *  disk edits BEFORE any reader enters `pool.withRead`. */
+async function ensureOpenAndSync(projectRoot: string, languageId: string, uris: readonly string[]): Promise<void> {
+  const uniqueUris = [...new Set(uris)];
+  const toOpen: Array<{ uri: string; text: string }> = [];
+  for (const uri of uniqueUris) {
+    const text = readableText(uri);
+    if (text !== undefined) {
+      toOpen.push({ uri, text });
+    }
+  }
+  if (toOpen.length > 0) {
+    await pool.withWrite(projectRoot, languageId, async (handle) => {
+      const tracked = new Set(await handle.trackedUris());
+      for (const entry of toOpen) {
+        if (!tracked.has(entry.uri)) {
+          await handle.ensureOpen(entry.uri, entry.text);
+        }
+      }
+    });
+  }
+  await disk.sync(projectRoot, languageId, uniqueUris);
+}
+
 async function dispatch(request: DaemonRequest): Promise<unknown> {
   const params = (request.params ?? {}) as Record<string, unknown>;
   switch (request.method) {
@@ -499,7 +561,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         return await handle.shape({
           typeName: String(params.typeName ?? ""),
           languageId,
-          budget: typeof params.budget === "number" ? params.budget : 600,
+          budget: typeof params.budget === "number" ? params.budget : DEFAULT_SHAPE_BUDGET,
           ...(targetFile !== undefined ? { targetFile } : {}),
           projectRoot,
         });
@@ -533,7 +595,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           ? canonicalRoot(path.isAbsolute(params.targetFile) ? params.targetFile : path.resolve(repoRoot, params.targetFile))
           : undefined;
       const targetUri = targetFile !== undefined ? pathToFileURL(targetFile).href : undefined;
-      const budget = typeof params.budget === "number" ? params.budget : 600;
+      const budget = typeof params.budget === "number" ? params.budget : DEFAULT_SHAPE_BUDGET;
       await disk.sync(projectRoot, languageId, targetUri !== undefined ? [targetUri] : []);
       const items = await pool.withRead(projectRoot, languageId, async (handle) => {
         if (handle.shape === undefined) {
@@ -623,6 +685,457 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
               : DEFAULT_MAX_CALLERS,
         });
       });
+    }
+    case "outline": {
+      const rawFile = typeof params.file === "string" ? params.file : "";
+      const file =
+        rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
+      const languageId =
+        typeof params.languageId === "string" && params.languageId.length > 0
+          ? params.languageId
+          : file !== ""
+            ? (languageForFile(file) ?? "")
+            : "";
+      const projectRoot =
+        resolveProjectRootParam(params.projectRoot) ??
+        (file !== "" && languageId !== "" ? canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot) : "");
+      if (projectRoot === "" || languageId === "" || file === "") {
+        throw new Error("outline needs projectRoot, languageId, and file");
+      }
+      if (!(await ensureReady(params, projectRoot, languageId))) {
+        return { warming: true, languageId, projectRoot };
+      }
+      const uri = pathToFileURL(file).href;
+      await ensureOpenAndSync(projectRoot, languageId, [uri]);
+      const exportedOnly = params.exportedOnly === true;
+      const depth =
+        typeof params.depth === "number" && Number.isInteger(params.depth) && params.depth >= 1
+          ? params.depth
+          : DEFAULT_OUTLINE_DEPTH;
+      const budget =
+        typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+          ? params.budget
+          : DEFAULT_OUTLINE_BUDGET;
+      return await pool.withRead(projectRoot, languageId, async (handle) =>
+        outlineWithExtractor(handle, {
+          file,
+          languageId,
+          exportedOnly,
+          depth,
+          budget,
+        }),
+      );
+    }
+    case "outlineBatch": {
+      const rawItems = Array.isArray(params.items) ? params.items : [];
+      if (rawItems.length === 0) {
+        throw new Error("outlineBatch needs non-empty items");
+      }
+      const exportedOnly = params.exportedOnly === true;
+      const depth =
+        typeof params.depth === "number" && Number.isInteger(params.depth) && params.depth >= 1
+          ? params.depth
+          : DEFAULT_OUTLINE_DEPTH;
+      const budget =
+        typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+          ? params.budget
+          : DEFAULT_OUTLINE_BUDGET;
+
+      type OutlineBatchReplyItem =
+        | { file: string; status: "ok"; result: unknown }
+        | { file: string; status: "not-found"; message: string }
+        | { file: string; status: "unsupported-language"; message: string }
+        | { file: string; status: "warming"; languageId: string; projectRoot: string; message: string }
+        | { file: string; status: "error"; message: string };
+
+      const results = new Array<OutlineBatchReplyItem>(rawItems.length);
+      interface GroupedOutlineItem {
+        index: number;
+        rawFile: string;
+        file: string;
+        uri: string;
+        languageId: string;
+        projectRoot: string;
+      }
+      const groups = new Map<string, GroupedOutlineItem[]>();
+
+      for (let i = 0; i < rawItems.length; i++) {
+        const entry = (rawItems[i] ?? {}) as Record<string, unknown>;
+        const rawFile = typeof entry.rawFile === "string" ? entry.rawFile : typeof entry.file === "string" ? entry.file : "";
+        const rawPath = typeof entry.file === "string" ? entry.file : rawFile;
+        if (rawPath === "") {
+          results[i] = { file: rawFile, status: "not-found", message: "missing file path" };
+          continue;
+        }
+        const file = canonicalRoot(path.isAbsolute(rawPath) ? rawPath : path.resolve(repoRoot, rawPath));
+        let isFile = false;
+        try {
+          isFile = fs.statSync(file).isFile();
+        } catch {
+          isFile = false;
+        }
+        if (!isFile) {
+          results[i] = { file: rawFile, status: "not-found", message: `file not found: ${rawFile}` };
+          continue;
+        }
+        const languageId =
+          typeof entry.languageId === "string" && entry.languageId.length > 0
+            ? entry.languageId
+            : (languageForFile(file) ?? "");
+        if (languageId === "" || !SYMBOL_LANGUAGES.has(languageId)) {
+          results[i] = {
+            file: rawFile,
+            status: "unsupported-language",
+            message: `no outline extractor handles ${path.extname(file) || "this file type"}`,
+          };
+          continue;
+        }
+        const projectRoot =
+          resolveProjectRootParam(entry.projectRoot) ??
+          canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot);
+        const key = `${languageId}\u0000${projectRoot}`;
+        let group = groups.get(key);
+        if (group === undefined) {
+          group = [];
+          groups.set(key, group);
+        }
+        group.push({
+          index: i,
+          rawFile,
+          file,
+          uri: pathToFileURL(file).href,
+          languageId,
+          projectRoot,
+        });
+      }
+
+      for (const group of groups.values()) {
+        const { projectRoot, languageId } = group[0];
+        let ready: boolean;
+        try {
+          ready = await ensureReady(params, projectRoot, languageId);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          for (const item of group) {
+            results[item.index] = { file: item.rawFile, status: "error", message };
+          }
+          continue;
+        }
+        if (!ready) {
+          for (const item of group) {
+            results[item.index] = {
+              file: item.rawFile,
+              status: "warming",
+              languageId,
+              projectRoot,
+              message: `the ${languageId} extractor is still warming; retry, or allow --wait-ready`,
+            };
+          }
+          continue;
+        }
+        try {
+          await ensureOpenAndSync(
+            projectRoot,
+            languageId,
+            group.map((item) => item.uri),
+          );
+          await pool.withRead(projectRoot, languageId, async (handle) => {
+            for (const item of group) {
+              try {
+                const outcome = await outlineWithExtractor(handle, {
+                  file: item.file,
+                  languageId: item.languageId,
+                  exportedOnly,
+                  depth,
+                  budget,
+                });
+                if (outcome.status === "ok") {
+                  results[item.index] = { file: item.rawFile, status: "ok", result: outcome.result };
+                } else {
+                  results[item.index] = { file: item.rawFile, status: "not-found", message: outcome.message };
+                }
+              } catch (err) {
+                results[item.index] = {
+                  file: item.rawFile,
+                  status: "error",
+                  message: err instanceof Error ? err.message : String(err),
+                };
+              }
+            }
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          for (const item of group) {
+            if (results[item.index] === undefined) {
+              results[item.index] = { file: item.rawFile, status: "error", message };
+            }
+          }
+        }
+      }
+
+      return { items: results };
+    }
+    case "body": {
+      const rawFile = typeof params.file === "string" ? params.file : "";
+      const file =
+        rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
+      const languageId =
+        typeof params.languageId === "string" && params.languageId.length > 0
+          ? params.languageId
+          : file !== ""
+            ? (languageForFile(file) ?? "")
+            : "";
+      const projectRoot =
+        resolveProjectRootParam(params.projectRoot) ??
+        (file !== "" && languageId !== "" ? canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot) : "");
+      if (projectRoot === "" || languageId === "" || file === "" || !isValidCallableSpec(params.target)) {
+        throw new Error("body needs projectRoot, languageId, file, and a valid target");
+      }
+      if (!(await ensureReady(params, projectRoot, languageId))) {
+        return { warming: true, languageId, projectRoot };
+      }
+      const uri = pathToFileURL(file).href;
+      await ensureOpenAndSync(projectRoot, languageId, [uri]);
+      const noDoc = params.noDoc === true;
+      const maxLines =
+        typeof params.maxLines === "number" && Number.isInteger(params.maxLines) && params.maxLines >= 0
+          ? params.maxLines
+          : DEFAULT_BODY_MAX_LINES;
+      return await pool.withRead(projectRoot, languageId, async (handle) =>
+        bodyWithExtractor(handle, {
+          file,
+          languageId,
+          target: params.target as CallableSpec,
+          noDoc,
+          maxLines,
+        }),
+      );
+    }
+    case "bodyBatch": {
+      const rawItems = Array.isArray(params.items) ? params.items : [];
+      if (rawItems.length === 0) {
+        throw new Error("bodyBatch needs non-empty items");
+      }
+      const noDoc = params.noDoc === true;
+      const maxLines =
+        typeof params.maxLines === "number" && Number.isInteger(params.maxLines) && params.maxLines >= 0
+          ? params.maxLines
+          : DEFAULT_BODY_MAX_LINES;
+
+      type BodyBatchReplyItem =
+        | { target: string; status: "ok"; result: unknown }
+        | { target: string; status: "not-found"; message: string }
+        | { target: string; status: "ambiguous"; candidates: unknown[]; message: string }
+        | { target: string; status: "unsupported-language"; message: string }
+        | { target: string; status: "warming"; languageId: string; projectRoot: string; message: string }
+        | { target: string; status: "error"; message: string };
+
+      const results = new Array<BodyBatchReplyItem>(rawItems.length);
+      interface GroupedBodyItem {
+        index: number;
+        targetRaw: string;
+        file: string;
+        uri: string;
+        languageId: string;
+        projectRoot: string;
+        spec: CallableSpec;
+      }
+      const groups = new Map<string, GroupedBodyItem[]>();
+
+      for (let i = 0; i < rawItems.length; i++) {
+        const entry = (rawItems[i] ?? {}) as Record<string, unknown>;
+        const targetRaw = typeof entry.targetRaw === "string" ? entry.targetRaw : "";
+        const rawPath = typeof entry.file === "string" ? entry.file : "";
+        if (rawPath === "" || !isValidCallableSpec(entry.target)) {
+          results[i] = {
+            target: targetRaw,
+            status: "error",
+            message: `invalid body batch item for '${targetRaw}'`,
+          };
+          continue;
+        }
+        const file = canonicalRoot(path.isAbsolute(rawPath) ? rawPath : path.resolve(repoRoot, rawPath));
+        let isFile = false;
+        try {
+          isFile = fs.statSync(file).isFile();
+        } catch {
+          isFile = false;
+        }
+        if (!isFile) {
+          results[i] = { target: targetRaw, status: "not-found", message: `file not found: ${rawPath}` };
+          continue;
+        }
+        const languageId =
+          typeof entry.languageId === "string" && entry.languageId.length > 0
+            ? entry.languageId
+            : (languageForFile(file) ?? "");
+        if (languageId === "" || !SYMBOL_LANGUAGES.has(languageId)) {
+          results[i] = {
+            target: targetRaw,
+            status: "unsupported-language",
+            message: `no body extractor handles ${path.extname(file) || "this file type"}`,
+          };
+          continue;
+        }
+        const projectRoot =
+          resolveProjectRootParam(entry.projectRoot) ??
+          canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot);
+        const key = `${languageId}\u0000${projectRoot}`;
+        let group = groups.get(key);
+        if (group === undefined) {
+          group = [];
+          groups.set(key, group);
+        }
+        group.push({
+          index: i,
+          targetRaw,
+          file,
+          uri: pathToFileURL(file).href,
+          languageId,
+          projectRoot,
+          spec: entry.target,
+        });
+      }
+
+      for (const group of groups.values()) {
+        const { projectRoot, languageId } = group[0];
+        let ready: boolean;
+        try {
+          ready = await ensureReady(params, projectRoot, languageId);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          for (const item of group) {
+            results[item.index] = { target: item.targetRaw, status: "error", message };
+          }
+          continue;
+        }
+        if (!ready) {
+          for (const item of group) {
+            results[item.index] = {
+              target: item.targetRaw,
+              status: "warming",
+              languageId,
+              projectRoot,
+              message: `the ${languageId} extractor is still warming; retry, or allow --wait-ready`,
+            };
+          }
+          continue;
+        }
+        try {
+          await ensureOpenAndSync(
+            projectRoot,
+            languageId,
+            group.map((item) => item.uri),
+          );
+          await pool.withRead(projectRoot, languageId, async (handle) => {
+            for (const item of group) {
+              try {
+                const outcome = await bodyWithExtractor(handle, {
+                  file: item.file,
+                  languageId: item.languageId,
+                  target: item.spec,
+                  noDoc,
+                  maxLines,
+                });
+                if (outcome.status === "ok") {
+                  results[item.index] = { target: item.targetRaw, status: "ok", result: outcome.result };
+                } else if (outcome.status === "ambiguous") {
+                  results[item.index] = {
+                    target: item.targetRaw,
+                    status: "ambiguous",
+                    candidates: outcome.candidates,
+                    message: outcome.message,
+                  };
+                } else {
+                  results[item.index] = {
+                    target: item.targetRaw,
+                    status: "not-found",
+                    message: outcome.message,
+                  };
+                }
+              } catch (err) {
+                results[item.index] = {
+                  target: item.targetRaw,
+                  status: "error",
+                  message: err instanceof Error ? err.message : String(err),
+                };
+              }
+            }
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          for (const item of group) {
+            if (results[item.index] === undefined) {
+              results[item.index] = { target: item.targetRaw, status: "error", message };
+            }
+          }
+        }
+      }
+
+      return { items: results };
+    }
+    case "pack": {
+      const rawFile = typeof params.file === "string" ? params.file : "";
+      const file =
+        rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const languageId =
+        typeof params.languageId === "string" && params.languageId.length > 0
+          ? params.languageId
+          : file !== ""
+            ? (languageForFile(file) ?? "")
+            : "";
+      const projectRoot =
+        resolveProjectRootParam(params.projectRoot) ??
+        (file !== "" && languageId !== "" ? canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot) : "");
+      if (projectRoot === "" || languageId === "" || file === "" || !isValidCallableSpec(params.target)) {
+        throw new Error("pack needs projectRoot, languageId, file, and a valid target");
+      }
+      if (!(await ensureReady(params, projectRoot, languageId))) {
+        return { warming: true, languageId, projectRoot };
+      }
+      const uri = pathToFileURL(file).href;
+      // Open + sync overlays under the exclusive write lock BEFORE entering
+      // `pool.withRead`, then hold `withRead` across the entire pack query so
+      // `diskSync` cannot mutate overlays mid-walk.
+      await ensureOpenAndSync(projectRoot, languageId, [uri]);
+      const budget =
+        typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+          ? params.budget
+          : DEFAULT_PACK_BUDGET;
+      const maxTypes =
+        typeof params.maxTypes === "number" && Number.isInteger(params.maxTypes) && params.maxTypes >= 0
+          ? params.maxTypes
+          : DEFAULT_PACK_MAX_TYPES;
+      const maxLines =
+        typeof params.maxLines === "number" && Number.isInteger(params.maxLines) && params.maxLines >= 0
+          ? params.maxLines
+          : DEFAULT_PACK_MAX_LINES;
+      const maxCallers =
+        typeof params.maxCallers === "number" && Number.isInteger(params.maxCallers) && params.maxCallers >= 1
+          ? params.maxCallers
+          : DEFAULT_PACK_MAX_CALLERS;
+      const noShapes = params.noShapes === true;
+      const noReach = params.noReach === true;
+      const noCallers = params.noCallers === true;
+      const usages = params.usages === true && !noCallers;
+      return await pool.withRead(projectRoot, languageId, async (handle) =>
+        packWithExtractor(handle, {
+          file,
+          languageId,
+          projectRoot,
+          workspaceRoot,
+          target: params.target as CallableSpec,
+          budget,
+          maxTypes,
+          maxLines,
+          maxCallers,
+          noShapes,
+          noReach,
+          noCallers,
+          usages,
+        }),
+      );
     }
     case "remediate": {
       const projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";

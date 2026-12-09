@@ -83,6 +83,10 @@ export interface CallersParams {
   usages: boolean;
   reach: boolean;
   maxCallers: number;
+  /** When true, skip `supportsCallHierarchy`, `prepareCallHierarchy`, and
+   *  `incomingCalls` completely (zero call-hierarchy LSP traffic), while still
+   *  resolving the target callable and optional `reach`. */
+  skipCallers?: boolean;
 }
 
 export type CallersOutcomeData =
@@ -105,12 +109,50 @@ const USAGE_WINDOW_BOUNDS = {
 
 const MAX_USAGE_REFERENCES = 100;
 
+/** Directory segments inside a workspace that belong to installed dependencies,
+ *  virtual environments, or VCS metadata rather than project-owned source code.
+ *  Generic build/source folder names (`dist`, `build`, `target`, `bin`, `obj`)
+ *  are intentionally excluded so real `src/bin/` or project-reference `dist/`
+ *  fixtures remain workspace-owned. */
+const WORKSPACE_DEPENDENCY_DIRS = new Set([
+  "node_modules",
+  ".venv",
+  "venv",
+  "site-packages",
+  "dist-packages",
+  "__pycache__",
+  ".tox",
+  ".nox",
+  "vendor",
+  ".git",
+]);
+
 /** Strict canonical path-boundary check. Trailing `path.sep` prevents sibling
  *  prefix collisions such as `/tmp/ws` matching `/tmp/ws-external/file.ts`. */
 export function isInsideWorkspace(candidatePath: string, canonicalWorkspaceRoot: string): boolean {
   const realCandidate = canonicalRoot(candidatePath);
   const realRoot = canonicalRoot(canonicalWorkspaceRoot);
   return realCandidate === realRoot || realCandidate.startsWith(`${realRoot}${path.sep}`);
+}
+
+/** True when `candidatePath` lies inside `canonicalWorkspaceRoot` AND none of
+ *  its workspace-relative path segments belong to an installed dependency,
+ *  virtualenv, or VCS metadata directory. Ancestor segments above
+ *  `canonicalWorkspaceRoot` are never inspected. */
+export function isWorkspaceOwnedFile(candidatePath: string, canonicalWorkspaceRoot: string): boolean {
+  if (!isInsideWorkspace(candidatePath, canonicalWorkspaceRoot)) {
+    return false;
+  }
+  const rel = path.relative(canonicalRoot(canonicalWorkspaceRoot), canonicalRoot(candidatePath));
+  if (rel.length === 0) {
+    return true;
+  }
+  for (const segment of rel.split(path.sep)) {
+    if (WORKSPACE_DEPENDENCY_DIRS.has(segment)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function canonicalFileForUri(uri: string): string | undefined {
@@ -165,7 +207,7 @@ function flattenIncomingCalls(
       unmappedCount += Math.max(1, call.fromRanges.length);
       continue;
     }
-    const inWorkspace = isInsideWorkspace(callerFile, workspaceRoot);
+    const inWorkspace = isWorkspaceOwnedFile(callerFile, workspaceRoot);
     const callerDefLine = from.selectionRange.start.line + 1;
     const diskLines = readDiskLines(callerFile, lineCache);
 
@@ -245,7 +287,7 @@ async function collectWorkspaceUsages(
   const importSites: UsageSite[] = [];
   for (const ref of refs) {
     const refPath = canonicalFileForUri(ref.uri);
-    if (refPath === undefined || !isInsideWorkspace(refPath, workspaceRoot)) {
+    if (refPath === undefined || !isWorkspaceOwnedFile(refPath, workspaceRoot)) {
       continue;
     }
     const site: UsageSite = { uri: pathToFileURL(refPath).href, line: ref.line };
@@ -260,10 +302,10 @@ async function collectWorkspaceUsages(
   // covered line ranges, while keeping import sites as fallback if nothing else exists.
   const orderedSites = [...callSites, ...importSites].slice(0, MAX_USAGE_REFERENCES);
 
-  // Defense-in-depth: enforce the canonical workspace boundary inside readLines as well.
+  // Defense-in-depth: enforce workspace ownership inside readLines as well.
   const readWorkspaceLines = (uri: string): readonly string[] | undefined => {
     const filePath = canonicalFileForUri(uri);
-    if (filePath === undefined || !isInsideWorkspace(filePath, workspaceRoot)) {
+    if (filePath === undefined || !isWorkspaceOwnedFile(filePath, workspaceRoot)) {
       return undefined;
     }
     return readDiskLines(filePath, lineCache);
@@ -277,7 +319,7 @@ async function collectWorkspaceUsages(
   const out: UsageWindowEntry[] = [];
   for (const w of windows) {
     const filePath = canonicalFileForUri(w.uri);
-    if (filePath === undefined || !isInsideWorkspace(filePath, workspaceRoot)) {
+    if (filePath === undefined || !isWorkspaceOwnedFile(filePath, workspaceRoot)) {
       continue;
     }
     out.push({
@@ -333,7 +375,9 @@ async function collectWorkspaceReach(
     {
       definition: (cursor) => extractor.definition!(cursor),
       readLines: (filePath) => readDiskLines(filePath, lineCache),
-      isInWorkspace: (filePath) => isInsideWorkspace(filePath, workspaceRoot),
+      isInWorkspace: (filePath) =>
+        isWorkspaceOwnedFile(filePath, workspaceRoot) ||
+        (filePath === targetFile && isInsideWorkspace(filePath, workspaceRoot)),
       uriToPath: canonicalFileForUri,
     },
   );
@@ -364,7 +408,10 @@ export async function callersWithExtractor(
   let unverifiedReason: string | undefined;
   let truncated = false;
 
-  if (!extractor.supportsCallHierarchy()) {
+  if (params.skipCallers === true) {
+    // Callers explicitly disabled (e.g. `c80 pack --no-callers`): send zero
+    // call-hierarchy requests while keeping target resolution and `--reach`.
+  } else if (!extractor.supportsCallHierarchy()) {
     unverifiedReason = "language server does not advertise callHierarchyProvider";
   } else {
     let items: CallHierarchyItem[] | undefined;

@@ -1,6 +1,6 @@
 # `c80`
 
-Offline local LSP CLI for coding agents (Claude Code, AGY, Codex). Gives your agent bounded cross-file type shapes, real call-hierarchy callers, and compiler-directed verification across **Rust, Go, TypeScript/JavaScript, and Python** (plus zero-LSP `verify` for C#), with zero VS Code dependency.
+Offline local LSP CLI for coding agents (Claude Code, AGY, Codex). Replaces full-file reads with file outlines (`outline`), surgical symbol bodies (`body`), one-shot function packs (`pack`), bounded cross-file type shapes (`shape`), real call-hierarchy callers (`callers`), and compiler-directed verification (`verify`) across **Rust, Go, TypeScript/JavaScript, and Python** (plus zero-LSP `verify` for C#), with zero VS Code dependency.
 
 ## Install
 
@@ -18,15 +18,10 @@ c80 --version
 
 ## 10-Second Agent Setup
 
-Install the `SKILL.md` into your repo so Claude Code or AGY knows the CLI, then paste the 2-line pointer into `CLAUDE.md` or `AGENTS.md`:
+Install `SKILL.md` into your repo (`.claude/skills/c80/SKILL.md` and `.agents/skills/c80/SKILL.md`), or print the skill and pointer without writing files:
 
 ```bash
 c80 skill --install
-```
-
-Print the full skill or just the 2-line pointer without writing files:
-
-```bash
 c80 skill
 c80 skill --pointer
 ```
@@ -34,13 +29,43 @@ c80 skill --pointer
 Why the 2-line pointer matters: in controlled benchmarks, `SKILL.md` alone triggered in **28%** (`5/18`) of runs. Adding these two lines to `CLAUDE.md` or `AGENTS.md` lifted adoption to **100%** (`6/6`):
 
 ```markdown
-- Before reading external source files for types, fields, derives, methods, or imports, run `c80 shape <TypeName...> --lang <lang>` (use `--file <path>` or Go `pkg.Type` on collisions).
+- Before full-file reads, orient with `c80 outline <file...>`, extract symbols with `c80 body <file>::<sym>`, gather full function context with `c80 pack <file>::<fn>`, and inspect types with `c80 shape <TypeName...> --lang <lang>` (use `--file <path>` or Go `pkg.Type` on collisions).
 - Before refactoring signatures or tracing callers across files, run `c80 callers <file>::<symbol> [--usages] [--reach]` and treat zero callers as proven only when `provenZero` is true.
 ```
 
 ## Commands
 
-### `c80 shape`: Bounded cross-file type slices (~300 tokens, ~100ms warm)
+### `c80 outline`: File structural skeleton
+
+```bash
+c80 outline src/cli/shapeCore.ts --exported
+c80 outline src/attributes.rs --depth 1
+c80 outline table/table.go model.py --json
+```
+
+Returns 1-based `L<start>-L<end>` spans, body-stripped signatures, and first-line doc comments (including Python docstrings) while filtering local variables, imports, and anonymous callbacks. Defaults to `--depth 2` and `--budget 0` (unlimited), supports `--exported` filtering and multi-file batching, and prints addressing-ready `qualifiedName` values that round-trip straight into `c80 body` and `c80 callers`.
+
+### `c80 body`: Surgical symbol extraction
+
+```bash
+c80 body src/core/dataShape.ts::walkDataShape
+c80 body src/attributes.rs::Attributes::insert --no-doc
+c80 body table/table.go::Table.Size model.py::Order.total
+```
+
+Extracts only the exact 1-based line-numbered source span for callables and non-callables (`struct`, `enum`, `trait`, `interface`, `class`, type aliases, modules, top-level constants) via `<file>::<symbol>` or `<file>:<line>`. Defaults to `--max-lines 0` (unlimited) with attached doc comments and attributes/decorators preserved (`--no-doc` omits leading docs), supports multi-file/multi-language batching, and refuses colliding bare names with `ambiguous-symbol`.
+
+### `c80 pack`: One-shot budgeted working set
+
+```bash
+c80 pack src/cli/callersCore.ts::callersWithExtractor
+c80 pack src/attributes.rs::Attributes::insert --json
+c80 pack table/table.go::OpenTable --usages --budget 8000
+```
+
+Returns a function's `body`, mined parameter/return/body `shapes` (deduplicated across transitive defs), direct workspace `reach` callees, and `callers` summary in one warm daemon call. Frontier defaults are `--budget 12000` (`0` = unlimited), `--max-types 16`, `--max-lines 0` (unlimited), and `--max-callers 50`. Use `--no-shapes`, `--no-reach`, or `--no-callers` to skip sections completely; `--usages` adds workspace-only call-site windows (refused with `--no-callers`). Priority trimming (`body` -> `shapes` -> `reach` -> `callers` -> `usages`) drops whole items and records every drop in `budget.dropped[]`.
+
+### `c80 shape`: Bounded cross-file type slices
 
 ```bash
 c80 shape PutOptions --lang rust
@@ -49,7 +74,7 @@ c80 shape DropCause CallersResult --lang typescript --json
 c80 shape Error --file src/lib.rs
 ```
 
-Returns `file:line`, struct fields, transitive nested field types under `--budget` (default `600` tokens), Rust `#[derive(...)]`, Go exported-first methods + `const` enum variants, TypeScript literal unions, and the exact `import` line. Multi-symbol batch queries share one warm daemon sync and never abort the rest of the batch on a single miss.
+Returns `file:line`, struct fields, transitive nested field types under `--budget` (default `4000` tokens), Rust `#[derive(...)]`, Go exported-first methods + `const` enum variants, TypeScript literal unions, and the exact `import` line. Multi-symbol batch queries share one warm daemon sync and never abort the rest of the batch on a single miss.
 
 ### `c80 callers`: Call-hierarchy blast radius, workspace usages, and callee reach
 
