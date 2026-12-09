@@ -11,7 +11,8 @@ import { canonicalRoot, repoRootFor } from "../paths";
 import { ensureDaemon, requestOnce } from "../daemonClient";
 import { languagesAtRoot, projectRootForFile, projectRootForLanguage } from "../projectPool";
 import { languageForFile } from "../language";
-import type { AmbiguousCandidate } from "../addressing";
+import { formatCandidateSummary, type AmbiguousCandidate } from "../addressing";
+import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import type { ShapeResult } from "../shapeCore";
 import type { BatchShapeItem, BatchShapeResult, CliEnvelope, CliErrorCode } from "../protocol";
 import { EXIT_OK, EXIT_REFUSAL } from "../protocol";
@@ -38,7 +39,7 @@ export type DaemonBatchItem =
   | { typeName: string; status: "ok"; shape: ShapeResult }
   | { typeName: string; status: "ambiguous"; candidates?: AmbiguousCandidate[] }
   | { typeName: string; status: "not-found" }
-  | { typeName: string; status: "error"; message: string };
+  | { typeName: string; status: "error"; message: string; errorCode?: string };
 
 /** Format a single resolved `ShapeResult` in text mode with 1-based `:definedLine`. */
 export function formatShapeText(shape: ShapeResult): string {
@@ -66,8 +67,9 @@ export function buildBatchShapeOutcome(params: {
   workspaceRoot: string;
   started: number;
   processStartMs?: number;
+  warnings?: string[];
 }): ShapeOutcome {
-  const { rawItems, languageId, projectRoot, workspaceRoot, started, processStartMs } = params;
+  const { rawItems, languageId, projectRoot, workspaceRoot, started, processStartMs, warnings } = params;
   const items: BatchShapeItem[] = [];
   const textSections: string[] = [];
 
@@ -77,7 +79,7 @@ export function buildBatchShapeOutcome(params: {
       textSections.push(formatShapeText(raw.shape));
     } else if (raw.status === "ambiguous") {
       const candidates = Array.isArray(raw.candidates) ? raw.candidates : [];
-      const summary = candidates.map((c) => `${c.file}:${c.line}`).join(", ");
+      const summary = formatCandidateSummary(candidates);
       const message = `multiple ${languageId} declarations named ${raw.typeName} found${summary ? ` (${summary})` : ""}`;
       items.push({
         typeName: raw.typeName,
@@ -90,7 +92,7 @@ export function buildBatchShapeOutcome(params: {
       });
       textSections.push(`${raw.typeName}: ambiguous-symbol: ${message}`);
     } else if (raw.status === "error") {
-      const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(raw.message);
+      const missing = isToolchainMissingError(undefined, raw.message, raw.errorCode);
       const code: CliErrorCode = missing ? "toolchain-missing" : "daemon-error";
       items.push({
         typeName: raw.typeName,
@@ -117,7 +119,7 @@ export function buildBatchShapeOutcome(params: {
     languageId,
     ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
     queryMs: Date.now() - started,
-    warnings: [],
+    warnings: warnings ?? [],
   };
 
   if (anyOk) {
@@ -174,6 +176,7 @@ function failure(
     | "toolchain-missing",
   message: string,
   details?: unknown,
+  warnings?: string[],
 ): ShapeOutcome {
   return {
     exitCode: EXIT_REFUSAL,
@@ -186,7 +189,7 @@ function failure(
         workspaceRoot,
         ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
         queryMs: Date.now() - started,
-        warnings: [],
+        warnings: warnings ?? [],
       },
     },
   };
@@ -200,6 +203,7 @@ const SHAPE_LANGUAGES = new Set([
   "javascriptreact",
   "go",
   "python",
+  "csharp",
 ]);
 
 function projectKind(languageId: string): string {
@@ -402,6 +406,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
         workspaceRoot,
         started,
         processStartMs: opts.processStartMs,
+        warnings: csharpWarningsFor(languageId, root, targetFile),
       });
     }
 
@@ -432,7 +437,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
     }
     if (result !== null && "ambiguous" in result && result.ambiguous === true) {
       const candidates = Array.isArray(result.candidates) ? result.candidates : [];
-      const summary = candidates.map((c) => `${c.file}:${c.line}`).join(", ");
+      const summary = formatCandidateSummary(candidates);
       return failure(
         workspaceRoot,
         started,
@@ -440,6 +445,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
         "ambiguous-symbol",
         `multiple ${languageId} declarations named ${singleTypeName} found${summary ? ` (${summary})` : ""}`,
         { languageId, projectRoot: root, typeName: singleTypeName, candidates },
+        csharpWarningsFor(languageId, root, targetFile),
       );
     }
     if (result === null) {
@@ -449,6 +455,8 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
         opts.processStartMs,
         "not-found",
         `no ${languageId} type named ${singleTypeName} resolved from ${root}`,
+        undefined,
+        csharpWarningsFor(languageId, root, targetFile),
       );
     }
     const shape = result as ShapeResult;
@@ -466,13 +474,13 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
           languageId,
           ...(opts.processStartMs !== undefined ? { coldStartMs: Math.max(0, started - opts.processStartMs) } : {}),
           queryMs: Date.now() - started,
-          warnings: [],
+          warnings: csharpWarningsFor(languageId, root, targetFile),
         },
       },
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(message);
+    const missing = isToolchainMissingError(err, message);
     return failure(
       workspaceRoot,
       started,

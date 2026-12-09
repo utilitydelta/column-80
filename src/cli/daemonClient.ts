@@ -57,7 +57,11 @@ export function requestOnce(
         if (response.ok) {
           finish(undefined, response.result);
         } else {
-          finish(new Error(response.error.message));
+          const rpcErr = new Error(response.error.message) as Error & { code?: string };
+          if (typeof response.error.code === "string" && response.error.code.length > 0) {
+            rpcErr.code = response.error.code;
+          }
+          finish(rpcErr);
         }
       } catch (err) {
         finish(err instanceof Error ? err : new Error(String(err)));

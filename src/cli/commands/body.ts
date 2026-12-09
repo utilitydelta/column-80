@@ -6,6 +6,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import {
+  formatCandidateSummary,
   parseCallableTargetSpec,
   type AmbiguousCandidate,
   type CallableSpec,
@@ -20,6 +21,7 @@ import { ensureDaemon, requestOnce } from "../daemonClient";
 import { languageForFile } from "../language";
 import { canonicalRoot, repoRootFor } from "../paths";
 import { projectRootForFile } from "../projectPool";
+import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import {
   EXIT_OK,
   EXIT_REFUSAL,
@@ -51,7 +53,7 @@ export type DaemonBodyBatchItem =
   | { target: string; status: "ambiguous"; candidates?: AmbiguousCandidate[]; message: string }
   | { target: string; status: "unsupported-language"; message: string }
   | { target: string; status: "warming"; languageId?: string; projectRoot?: string; message: string }
-  | { target: string; status: "error"; message: string };
+  | { target: string; status: "error"; message: string; errorCode?: string };
 
 const BODY_LANGUAGES = new Set([
   "rust",
@@ -61,6 +63,7 @@ const BODY_LANGUAGES = new Set([
   "javascriptreact",
   "go",
   "python",
+  "csharp",
 ]);
 
 function displayPath(absPath: string, workspaceRoot: string): string {
@@ -115,6 +118,7 @@ function failure(
   code: CliErrorCode,
   message: string,
   details?: unknown,
+  warnings?: string[],
 ): BodyOutcome {
   return {
     exitCode: EXIT_REFUSAL,
@@ -127,7 +131,7 @@ function failure(
         workspaceRoot,
         ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
         queryMs: Date.now() - started,
-        warnings: [],
+        warnings: warnings ?? [],
       },
     },
   };
@@ -140,8 +144,9 @@ export function buildBatchBodyOutcome(params: {
   workspaceRoot: string;
   started: number;
   processStartMs?: number;
+  warnings?: string[];
 }): BodyOutcome {
-  const { items, workspaceRoot, started, processStartMs } = params;
+  const { items, workspaceRoot, started, processStartMs, warnings } = params;
   const textSections = items.map((item) => {
     if (item.ok && item.result !== undefined) {
       return formatBodyText(item.result, workspaceRoot);
@@ -156,7 +161,7 @@ export function buildBatchBodyOutcome(params: {
     workspaceRoot,
     ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
     queryMs: Date.now() - started,
-    warnings: [],
+    warnings: warnings ?? [],
   };
 
   if (anyOk) {
@@ -197,7 +202,7 @@ function mapDaemonBodyItem(raw: DaemonBodyBatchItem, fallbackTarget: string): Ba
   }
   if (raw.status === "ambiguous") {
     const candidates = Array.isArray(raw.candidates) ? raw.candidates : [];
-    const summary = candidates.map((c) => `${c.file}:${c.line}`).join(", ");
+    const summary = formatCandidateSummary(candidates);
     const message = summary ? `${raw.message} (${summary})` : raw.message;
     return {
       target,
@@ -228,7 +233,7 @@ function mapDaemonBodyItem(raw: DaemonBodyBatchItem, fallbackTarget: string): Ba
       },
     };
   }
-  const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(raw.message);
+  const missing = isToolchainMissingError(undefined, raw.message, raw.errorCode);
   return {
     target,
     ok: false,
@@ -342,18 +347,34 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
 
       const outcome = reply as BodyOutcomeData;
       if (outcome.status === "not-found") {
-        return failure(workspaceRoot, started, opts.processStartMs, "not-found", outcome.message);
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "not-found",
+          outcome.message,
+          undefined,
+          csharpWarningsFor(languageId, projectRoot, targetFile),
+        );
       }
       if (outcome.status === "ambiguous") {
         const candidates = Array.isArray(outcome.candidates) ? outcome.candidates : [];
-        const summary = candidates.map((c) => `${c.file}:${c.line}`).join(", ");
+        const summary = formatCandidateSummary(candidates);
         const msg = summary ? `${outcome.message} (${summary})` : outcome.message;
-        return failure(workspaceRoot, started, opts.processStartMs, "ambiguous-symbol", msg, {
-          languageId,
-          projectRoot,
-          file: targetFile,
-          candidates,
-        });
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "ambiguous-symbol",
+          msg,
+          {
+            languageId,
+            projectRoot,
+            file: targetFile,
+            candidates,
+          },
+          csharpWarningsFor(languageId, projectRoot, targetFile),
+        );
       }
 
       const result = outcome.result;
@@ -370,13 +391,13 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
             languageId,
             ...(opts.processStartMs !== undefined ? { coldStartMs: Math.max(0, started - opts.processStartMs) } : {}),
             queryMs: Date.now() - started,
-            warnings: [],
+            warnings: csharpWarningsFor(languageId, projectRoot, targetFile),
           },
         },
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(message);
+      const missing = isToolchainMissingError(err, message);
       return failure(
         workspaceRoot,
         started,
@@ -521,15 +542,23 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       }
     }
 
+    const warningSet = new Set<string>();
+    for (const payload of daemonPayloads) {
+      for (const w of csharpWarningsFor(payload.languageId, payload.projectRoot, payload.file)) {
+        warningSet.add(w);
+      }
+    }
+
     return buildBatchBodyOutcome({
       items: slots,
       workspaceRoot,
       started,
       processStartMs: opts.processStartMs,
+      warnings: [...warningSet],
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(message);
+    const missing = isToolchainMissingError(err, message);
     return failure(
       workspaceRoot,
       started,

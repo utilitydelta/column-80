@@ -21,8 +21,9 @@ import { PyOracle } from "../../core/pyOracle";
 import type { CompilerOracle } from "../../core/compilerOracle";
 import { ensureDaemon, requestOnce } from "../daemonClient";
 import { languageForFile } from "../language";
-import { canonicalRoot, repoRootFor } from "../paths";
+import { canonicalRoot, repoKey, repoRootFor, runtimeDir } from "../paths";
 import { projectRootForFile } from "../projectPool";
+import { csharpWarningsFor } from "../roslynDiscovery";
 import {
   classifyDiagnosticForLanguage,
   hallucinationLabel,
@@ -127,6 +128,7 @@ const DAEMON_LANGUAGES = new Set([
   "javascriptreact",
   "go",
   "python",
+  "csharp",
 ]);
 
 function isValidQualifyEdit(value: unknown): value is { range: unknown; newText: string } {
@@ -236,6 +238,105 @@ function textFor(result: VerifyResult): string {
   return `${base}\n\n--- remediation ---\n${blocks.join("\n\n")}`;
 }
 
+const STALE_CORRUPT_LOCK_MS = 5_000;
+
+/** Serialize concurrent `c80 verify` builds targeting the same C# project root
+ *  without touching `c80d` (preserving `verify`'s zero-LSP invariant): MSBuild
+ *  writes shared intermediates (`obj/*.assets.cache`, `bin/*.deps.json`) that
+ *  fail with `MSB4018` / I/O errors when two `dotnet build` processes compile
+ *  the same `.csproj` simultaneously. */
+async function withCSharpVerifyLock<T>(projectRoot: string, fn: () => Promise<T>): Promise<T> {
+  let lockPath: string;
+  try {
+    lockPath = path.join(runtimeDir(), `verify-${repoKey(projectRoot)}.lock`);
+  } catch {
+    return await fn();
+  }
+  const owner = `${process.pid}:${Date.now()}:${randomUUID()}`;
+  const deadline = Date.now() + 60_000;
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      let wrote = false;
+      try {
+        fs.writeFileSync(fd, owner, "utf8");
+        wrote = true;
+      } finally {
+        fs.closeSync(fd);
+        if (!wrote) {
+          try {
+            fs.unlinkSync(lockPath);
+          } catch {
+            // best effort
+          }
+        }
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        return await fn();
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        const raw = fs.readFileSync(lockPath, "utf8").trim();
+        const pid = Number(raw.split(":")[0]);
+        if (Number.isInteger(pid) && pid > 1) {
+          let alive = true;
+          try {
+            process.kill(pid, 0);
+          } catch (killErr) {
+            alive = (killErr as NodeJS.ErrnoException)?.code === "EPERM";
+          }
+          if (!alive && fs.readFileSync(lockPath, "utf8").trim() === raw) {
+            try {
+              fs.unlinkSync(lockPath);
+            } catch {
+              // raced with another waiter
+            }
+            continue;
+          }
+        } else if (Date.now() - stat.mtimeMs > STALE_CORRUPT_LOCK_MS) {
+          // A 0-byte or corrupt lockfile older than the grace window came from
+          // a killed or broken creator rather than an in-flight write.
+          const recheckRaw = fs.readFileSync(lockPath, "utf8").trim();
+          const recheckStat = fs.statSync(lockPath);
+          if (
+            recheckRaw === raw &&
+            recheckStat.mtimeMs === stat.mtimeMs &&
+            recheckStat.size === stat.size &&
+            recheckStat.ino === stat.ino
+          ) {
+            try {
+              fs.unlinkSync(lockPath);
+            } catch {
+              // raced with another waiter
+            }
+            continue;
+          }
+        }
+      } catch {
+        // lock vanished or unreadable mid-write; retry
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      try {
+        if (fs.readFileSync(lockPath, "utf8").trim() === owner) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        // already removed
+      }
+    }
+  }
+}
+
 export async function runVerify(opts: VerifyOptions): Promise<CommandOutcome> {
   const started = Date.now();
   const target = realPath(opts.file);
@@ -295,10 +396,20 @@ export async function runVerify(opts: VerifyOptions): Promise<CommandOutcome> {
   }
 
   const projectRoot = oracle.detectCrateRoot(target);
+  const csharpDaemonRoot =
+    languageId === "csharp" && projectRoot !== undefined
+      ? canonicalRoot(projectRootForFile(target, languageId) ?? projectRoot)
+      : undefined;
   const meta = {
     ...baseMeta,
     languageId,
     ...(projectRoot !== undefined ? { projectRoot } : {}),
+    // Synchronous filesystem-only check so `verify` preserves its zero-LSP
+    // invariant when `--remediate` is off while surfacing unrestored NuGet
+    // warnings across `clean`, `errors`, `inapplicable`, `crashed`, and
+    // `--remediate`.
+    warnings:
+      csharpDaemonRoot !== undefined ? csharpWarningsFor("csharp", csharpDaemonRoot, target) : ([] as string[]),
   };
 
   if (projectRoot === undefined) {
@@ -331,10 +442,12 @@ export async function runVerify(opts: VerifyOptions): Promise<CommandOutcome> {
   const reasons: string[] = [];
   let checked;
   try {
-    checked = await runOracleCheck(oracle, target, {
-      log: process.env.C80_DEBUG === "1" ? (line) => process.stderr.write(`${line}\n`) : undefined,
-      envReason: (reason) => reasons.push(reason),
-    });
+    const runCheck = () =>
+      runOracleCheck(oracle, target, {
+        log: process.env.C80_DEBUG === "1" ? (line) => process.stderr.write(`${line}\n`) : undefined,
+        envReason: (reason) => reasons.push(reason),
+      });
+    checked = languageId === "csharp" ? await withCSharpVerifyLock(projectRoot, runCheck) : await runCheck();
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const missingToolchain = /ENOENT|could not start|not found/i.test(message);
@@ -417,7 +530,7 @@ export async function runVerify(opts: VerifyOptions): Promise<CommandOutcome> {
     if (perFile.length > 0) {
       const noWait = opts.noWait === true;
       const waitReadyMs = opts.waitReadyMs ?? 45_000;
-      const daemonProjectRoot = canonicalRoot(projectRootForFile(target, languageId) ?? projectRoot);
+      const daemonProjectRoot = csharpDaemonRoot ?? canonicalRoot(projectRootForFile(target, languageId) ?? projectRoot);
       const requestTimeoutMs = noWait ? 15_000 : Math.max(60_000, waitReadyMs + 15_000);
 
       let rustLocalDefs: Set<string> | undefined;

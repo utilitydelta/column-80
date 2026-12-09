@@ -14,8 +14,15 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { spawnSync } from "child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
-const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const require = createRequire(import.meta.url);
+const ts = require("typescript");
+
+const __filename = fileURLToPath(import.meta.url);
+const REPO_ROOT = path.resolve(path.dirname(__filename), "..");
+const VSCODE_TYPES_PATH_RE = /(?:^|[\\/])@types[\\/]vscode(?:[\\/]|$)/i;
 
 function parseArgs(argv) {
   let outDir = path.join(REPO_ROOT, "dist", "c80-pkg");
@@ -59,19 +66,182 @@ function readPyrightDepRange() {
   return pyright;
 }
 
-function assertZeroVscodeCodeRefs(bundlePath) {
-  const text = fs.readFileSync(bundlePath, "utf8");
-  const lines = text.split(/\r?\n/);
-  const hits = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (!/vscode/i.test(line)) continue;
-    const trimmed = line.trim();
-    if (trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
+function unwrapExpr(node) {
+  let cur = node;
+  while (cur) {
+    if (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isTypeAssertionExpression(cur) ||
+      ts.isNonNullExpression(cur)
+    ) {
+      cur = cur.expression;
       continue;
     }
-    hits.push(`${path.basename(bundlePath)}:${i + 1}: ${trimmed.slice(0, 120)}`);
+    if (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      cur = cur.right;
+      continue;
+    }
+    break;
   }
+  return cur;
+}
+
+function stringLiteralText(node) {
+  const inner = unwrapExpr(node);
+  if (!inner) {
+    return undefined;
+  }
+  if (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) {
+    return inner.text;
+  }
+  return undefined;
+}
+
+function isForbiddenVscodeSpecifier(node) {
+  const text = stringLiteralText(node);
+  if (text === undefined) {
+    return false;
+  }
+  return text === "vscode" || text === "@types/vscode" || VSCODE_TYPES_PATH_RE.test(text);
+}
+
+function isCreateRequireCallee(node) {
+  const inner = unwrapExpr(node);
+  if (!inner) {
+    return false;
+  }
+  if (ts.isIdentifier(inner) && inner.text === "createRequire") {
+    return true;
+  }
+  if (ts.isPropertyAccessExpression(inner) && inner.name.text === "createRequire") {
+    return true;
+  }
+  if (ts.isElementAccessExpression(inner) && stringLiteralText(inner.argumentExpression) === "createRequire") {
+    return true;
+  }
+  return false;
+}
+
+function isRequireTarget(node) {
+  const inner = unwrapExpr(node);
+  if (!inner) {
+    return false;
+  }
+  if (ts.isIdentifier(inner) && (inner.text === "require" || inner.text === "__require")) {
+    return true;
+  }
+  if (
+    ts.isPropertyAccessExpression(inner) &&
+    (inner.name.text === "require" || inner.name.text === "__require")
+  ) {
+    return true;
+  }
+  if (ts.isElementAccessExpression(inner)) {
+    const key = stringLiteralText(inner.argumentExpression);
+    if (key === "require" || key === "__require") {
+      return true;
+    }
+  }
+  if (ts.isCallExpression(inner) && isCreateRequireCallee(inner.expression)) {
+    return true;
+  }
+  return false;
+}
+
+function isVscodeLoaderCallee(expr) {
+  const inner = unwrapExpr(expr);
+  if (!inner) {
+    return false;
+  }
+  if (inner.kind === ts.SyntaxKind.ImportKeyword) {
+    return true;
+  }
+  if (isRequireTarget(inner)) {
+    return true;
+  }
+  if (ts.isPropertyAccessExpression(inner) && inner.name.text === "resolve" && isRequireTarget(inner.expression)) {
+    return true;
+  }
+  if (
+    ts.isElementAccessExpression(inner) &&
+    stringLiteralText(inner.argumentExpression) === "resolve" &&
+    isRequireTarget(inner.expression)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Parse a built CLI bundle with the TypeScript AST so real `vscode` /
+ *  `@types/vscode` module loads and triple-slash directives fail loudly while
+ *  benign string paths (such as `.vscode/extensions`) pass. */
+export function assertZeroVscodeCodeRefs(bundlePath) {
+  const text = fs.readFileSync(bundlePath, "utf8");
+  if (!/vscode/i.test(text)) {
+    return;
+  }
+  const scriptKind = /\.tsx?$/i.test(bundlePath) ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  const sf = ts.createSourceFile(bundlePath, text, ts.ScriptTarget.Latest, false, scriptKind);
+  const hits = [];
+  const recordHit = (pos, detail) => {
+    const { line } = sf.getLineAndCharacterOfPosition(pos);
+    hits.push(`${path.basename(bundlePath)}:${line + 1}: ${detail}`);
+  };
+
+  for (const ref of sf.typeReferenceDirectives ?? []) {
+    if (
+      typeof ref.fileName === "string" &&
+      (ref.fileName === "vscode" || ref.fileName === "@types/vscode" || VSCODE_TYPES_PATH_RE.test(ref.fileName))
+    ) {
+      recordHit(ref.pos ?? 0, `/// <reference types="${ref.fileName}" />`);
+    }
+  }
+  for (const ref of sf.referencedFiles ?? []) {
+    if (typeof ref.fileName === "string" && VSCODE_TYPES_PATH_RE.test(ref.fileName)) {
+      recordHit(ref.pos ?? 0, `/// <reference path="${ref.fileName}" />`);
+    }
+  }
+
+  const visit = (node) => {
+    if (ts.isImportDeclaration(node) && isForbiddenVscodeSpecifier(node.moduleSpecifier)) {
+      recordHit(node.getStart(sf), text.slice(node.getStart(sf), node.getEnd()).trim().slice(0, 120));
+      return;
+    }
+    if (ts.isExportDeclaration(node) && isForbiddenVscodeSpecifier(node.moduleSpecifier)) {
+      recordHit(node.getStart(sf), text.slice(node.getStart(sf), node.getEnd()).trim().slice(0, 120));
+      return;
+    }
+    if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      isForbiddenVscodeSpecifier(node.moduleReference.expression)
+    ) {
+      recordHit(node.getStart(sf), text.slice(node.getStart(sf), node.getEnd()).trim().slice(0, 120));
+      return;
+    }
+    if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument) &&
+      isForbiddenVscodeSpecifier(node.argument.literal)
+    ) {
+      recordHit(node.getStart(sf), text.slice(node.getStart(sf), node.getEnd()).trim().slice(0, 120));
+      return;
+    }
+    if (
+      ts.isCallExpression(node) &&
+      node.arguments.length >= 1 &&
+      isForbiddenVscodeSpecifier(node.arguments[0]) &&
+      isVscodeLoaderCallee(node.expression)
+    ) {
+      recordHit(node.getStart(sf), text.slice(node.getStart(sf), node.getEnd()).trim().slice(0, 120));
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
   if (hits.length > 0) {
     throw new Error(`vscode code reference detected in CLI bundle:\n${hits.join("\n")}`);
   }
@@ -231,4 +401,17 @@ function main() {
   console.log(`packed ${tarballPath} (${sizeKb} KB, ${actualEntries.length} files)`);
 }
 
-main();
+function isMainEntry() {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  }
+}
+
+if (isMainEntry()) {
+  main();
+}

@@ -24,8 +24,13 @@ import { isGoExportedName, parseGoPackageClause } from "../core/goExtraction";
 import { MEMBER_CAP, type CompletionMember, type SourceCursor, type SurfaceExtractor } from "../core/extraction";
 import { canonicalRoot } from "./paths";
 import {
+  inspectCSharpTypeAtLine,
   narrowRustIdentifierCursor,
+  parseCSharpDocSymbolName,
+  parseCSharpTypeName,
   parseGoQualifiedTypeName,
+  skipCSharpStringOrChar,
+  stripCSharpLineComment,
   type AmbiguousCandidate,
   type TypeResolveResult,
 } from "./addressing";
@@ -57,6 +62,7 @@ export type ShapeOutcomeData =
 interface Openable {
   ensureOpen?(uri: string, text?: string): void | Promise<void>;
   openDocument?(uri: string, text: string): void;
+  documentSymbols?(uri: string): Promise<unknown>;
   fieldModifiersOfType?(defCursor: SourceCursor): Map<string, FieldModifier>;
   isPrimitiveAliasType?(defCursor: SourceCursor): boolean;
   primitivePrototypeMemberNames?(defCursor: SourceCursor): Set<string>;
@@ -79,6 +85,312 @@ function readText(p: string): string | undefined {
 }
 
 const TS_LANGUAGES = new Set(["typescript", "typescriptreact", "javascript", "javascriptreact"]);
+
+const CS_CLI_EXTRA_STD_TYPE_NAMES = [
+  "Random",
+  "ImmutableArray",
+  "ReadOnlyMemory",
+  "IReadOnlySet",
+  "Encoding",
+  "Stopwatch",
+  "TimeProvider",
+  "BinaryPrimitives",
+  "Regex",
+  "JsonSerializer",
+  "ConcurrentDictionary",
+  "FileStream",
+  "HttpClient",
+  "CultureInfo",
+  "StringComparison",
+  "IDisposable",
+  "IAsyncDisposable",
+  "IEquatable",
+  "IComparable",
+];
+
+/** C# BCL/framework types skipped by CLI shape walks and pack mining so
+ *  decompiled metadata never bloats defs or pollutes `dropped`. */
+export const CS_CLI_STD_TYPE_NAMES = new Set<string>([
+  ...(shapeHooksFor("csharp")?.stdTypeNames ?? []),
+  ...CS_CLI_EXTRA_STD_TYPE_NAMES,
+]);
+
+const CS_TYPE_SYMBOL_KINDS = new Set<number>([5, 10, 11, 23]);
+
+/** True when a Roslyn URI points to source-generated, decompiled
+ *  MetadataAsSource, non-file, or out-of-workspace code that shape walks
+ *  should skip rather than expand or report as dropped. */
+export function isNonWorkspaceCSharpUri(uri: string, projectRoot?: string): boolean {
+  if (uri.startsWith("roslyn-source-generated://")) {
+    return true;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(uri);
+  } catch {
+    decoded = uri;
+  }
+  if (/[/\\]MetadataAsSource[/\\]/i.test(decoded)) {
+    return true;
+  }
+  if (!uri.startsWith("file:")) {
+    return true;
+  }
+  if (projectRoot !== undefined) {
+    try {
+      const fsPath = canonicalRoot(fileURLToPath(uri));
+      const root = canonicalRoot(projectRoot);
+      const rel = path.relative(root, fsPath);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Extract a positional C# `record Name(params)` primary constructor clause
+ *  from disk source lines starting at `declLine0`, or undefined when none. */
+function extractCSharpRecordPrimaryParams(
+  lines: readonly string[],
+  declLine0: number,
+  typeName: string,
+): string | undefined {
+  if (declLine0 < 0 || declLine0 >= lines.length) {
+    return undefined;
+  }
+  const chunk = lines
+    .slice(declLine0, Math.min(lines.length, declLine0 + 6))
+    .map((l) => stripCSharpLineComment(l.replace(/^\uFEFF/, "")).trim())
+    .join(" ");
+  const escaped = typeName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const headMatch = new RegExp(`\\brecord(?:\\s+(?:class|struct))?\\s+${escaped}(?:\\s*<[^>]*>)?\\s*\\(`).exec(chunk);
+  if (headMatch === null) {
+    return undefined;
+  }
+  const openIdx = headMatch.index + headMatch[0].length - 1;
+  let depth = 0;
+  for (let i = openIdx; i < chunk.length; i++) {
+    const strEnd = skipCSharpStringOrChar(chunk, i);
+    if (strEnd >= 0) {
+      i = strEnd - 1;
+      continue;
+    }
+    const ch = chunk[i];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        const inner = chunk.slice(openIdx + 1, i).replace(/\s+/g, " ").trim();
+        return `(${inner})`;
+      }
+    }
+  }
+  return undefined;
+}
+
+interface RawDocSymbol {
+  name?: string;
+  kind?: number;
+  range?: { start?: { line?: number; character?: number }; end?: { line?: number; character?: number } };
+  selectionRange?: { start?: { line?: number; character?: number } };
+  children?: RawDocSymbol[];
+}
+
+function findCSharpTypeDocSymbol(
+  nodes: readonly RawDocSymbol[],
+  targetBareName: string,
+  targetLine0: number | undefined,
+): RawDocSymbol | undefined {
+  let fallback: RawDocSymbol | undefined;
+  const walk = (list: readonly RawDocSymbol[]): RawDocSymbol | undefined => {
+    for (const node of list) {
+      if (node.kind === 3) {
+        const found = walk(node.children ?? []);
+        if (found !== undefined) {
+          return found;
+        }
+        continue;
+      }
+      if (typeof node.name === "string" && typeof node.kind === "number" && CS_TYPE_SYMBOL_KINDS.has(node.kind)) {
+        const parsed = parseCSharpDocSymbolName(node.name);
+        if (parsed.bareName === targetBareName) {
+          const selLine = node.selectionRange?.start?.line ?? node.range?.start?.line;
+          if (targetLine0 === undefined || selLine === targetLine0) {
+            return node;
+          }
+          if (fallback === undefined) {
+            fallback = node;
+          }
+        }
+      }
+      if (Array.isArray(node.children) && node.children.length > 0) {
+        const nested = walk(node.children);
+        if (nested !== undefined) {
+          return nested;
+        }
+      }
+    }
+    return undefined;
+  };
+  return walk(nodes) ?? fallback;
+}
+
+function compactCSharpDeclHeader(
+  lines: readonly string[],
+  startLine0: number,
+  endLine0: number,
+  startChar0 = 0,
+): string | undefined {
+  if (startLine0 < 0 || startLine0 >= lines.length) {
+    return undefined;
+  }
+  const limit = Math.min(lines.length - 1, Math.max(startLine0, Math.min(endLine0, startLine0 + 4)));
+  const windowLines: string[] = [];
+  for (let l = startLine0; l <= limit; l++) {
+    // Slice raw line before stripping UTF-8 BOM so Roslyn's line-0 UTF-16
+    // offsets (which count `\uFEFF` as col 0) align without shifting left.
+    const sliced = l === startLine0 && startChar0 > 0 ? lines[l].slice(startChar0) : lines[l];
+    windowLines.push(l === 0 ? sliced.replace(/^\uFEFF/, "") : sliced);
+  }
+  const text = windowLines.join("\n");
+  let out = "";
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let i = 0; i < text.length; i++) {
+    const strEnd = skipCSharpStringOrChar(text, i);
+    if (strEnd >= 0) {
+      out += text.slice(i, strEnd);
+      i = strEnd - 1;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      out += " ";
+      if (nl < 0) {
+        break;
+      }
+      i = nl;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      out += " ";
+      if (end < 0) {
+        break;
+      }
+      i = end + 1;
+      continue;
+    }
+    if (ch === "=" && text[i + 1] === ">") {
+      out += "=>";
+      i += 1;
+      continue;
+    }
+    if (angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
+      if (ch === ";") {
+        out += ";";
+        break;
+      }
+      if (ch === "{") {
+        break;
+      }
+    }
+    if (ch === "<") angle += 1;
+    else if (ch === ">" && angle > 0) angle -= 1;
+    else if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (ch === "{") brace += 1;
+    else if (ch === "}" && brace > 0) brace -= 1;
+    out += ch;
+  }
+  const joined = out.replace(/\s+/g, " ").trim();
+  return joined.length > 0 ? joined : undefined;
+}
+
+function collectCSharpNestedSubtypeLines(
+  rawSymbols: unknown,
+  targetBareName: string,
+  targetLine0: number | undefined,
+  fileLines: readonly string[],
+): string[] {
+  if (!Array.isArray(rawSymbols)) {
+    return [];
+  }
+  const container = findCSharpTypeDocSymbol(rawSymbols as RawDocSymbol[], targetBareName, targetLine0);
+  if (container === undefined || !Array.isArray(container.children)) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const child of container.children) {
+    if (typeof child.kind !== "number" || !CS_TYPE_SYMBOL_KINDS.has(child.kind)) {
+      continue;
+    }
+    const startLine = child.selectionRange?.start?.line ?? child.range?.start?.line;
+    const endLine = child.range?.end?.line ?? startLine;
+    if (typeof startLine !== "number") {
+      continue;
+    }
+    const startChar0 =
+      child.range?.start?.line === startLine && typeof child.range.start.character === "number"
+        ? child.range.start.character
+        : 0;
+    const header = compactCSharpDeclHeader(
+      fileLines,
+      startLine,
+      typeof endLine === "number" ? endLine : startLine,
+      startChar0,
+    );
+    if (header !== undefined) {
+      out.push(header);
+    }
+  }
+  return out;
+}
+
+/** Splice compact nested C# subtype signatures into an enclosing type's def
+ *  strictly within `maxTotalChars` so `--budget` is honored. */
+export function appendCSharpNestedSubtypes(
+  def: string,
+  subtypeLines: readonly string[],
+  maxTotalChars: number,
+): string {
+  if (subtypeLines.length === 0) {
+    return def;
+  }
+  const trimmed = def.trimEnd();
+  const hasClosingBrace = trimmed.includes("{\n") && trimmed.endsWith("\n}");
+  const prefix = hasClosingBrace ? `${trimmed.slice(0, -2)}\n` : `${trimmed} {\n`;
+  const suffix = "\n}";
+
+  const kept: string[] = [];
+  let used = prefix.length;
+  for (let i = 0; i < subtypeLines.length; i++) {
+    const line = `    ${subtypeLines[i]}`;
+    const remaining = subtypeLines.length - (i + 1);
+    const marker = remaining > 0 ? `\n    // ... ${remaining} more` : "";
+    const add = (kept.length > 0 ? 1 : 0) + line.length;
+    if (used + add + marker.length + suffix.length > maxTotalChars) {
+      break;
+    }
+    kept.push(line);
+    used += add;
+  }
+  if (kept.length === 0) {
+    return def;
+  }
+  const omitted = subtypeLines.length - kept.length;
+  const tail = omitted > 0 ? `\n    // ... ${omitted} more` : "";
+  return `${prefix}${kept.join("\n")}${tail}${suffix}`;
+}
 
 interface FieldModifier {
   isReadonly: boolean;
@@ -259,9 +571,74 @@ function leadingMemberIdent(line: string): string | undefined {
 function shapeHooksForCli(
   languageId: string,
   consumePendingModifiers: () => Map<string, FieldModifier> | undefined,
+  defPosByType?: Map<string, { uri: string; line: number }>,
+  fileLineCache?: Map<string, string[] | undefined>,
 ): CrossFileShapeHooks | undefined {
   const base = shapeHooksFor(languageId);
-  if (base === undefined || !TS_LANGUAGES.has(languageId)) {
+  if (base === undefined) {
+    return undefined;
+  }
+  if (languageId === "csharp") {
+    return {
+      ...base,
+      stdTypeNames: CS_CLI_STD_TYPE_NAMES,
+      skipCandidate: (name) => /^[A-Z]$/.test(name),
+      enumMemberLine: (member, typeName, typeSignature) =>
+        /^(?:(?:public|internal|private|protected|file)\s+)*enum\b/.test((typeSignature ?? "").trim()) &&
+        member.kind === "field" &&
+        (member.signature === undefined || !member.signature.includes(" : "))
+          ? `${typeName}.${member.name}`
+          : undefined,
+      renderDef: (derived) => {
+        let head = derived.signature.length > 0 ? derived.signature.trim() : `class ${derived.name}`;
+        if (/^(?:(?:public|internal|private|protected|file)\s+)*enum\b/.test(head)) {
+          const variants = derived.methods
+            .filter((line) => !isCallableMethodLine(line))
+            .map((line) => {
+              const trimmed = line.trim();
+              const prefix = `${derived.name}.`;
+              if (trimmed.startsWith(prefix)) {
+                return trimmed.slice(prefix.length).trim();
+              }
+              const dot = trimmed.lastIndexOf(".");
+              return dot >= 0 ? trimmed.slice(dot + 1).trim() : trimmed;
+            })
+            .filter((v) => v.length > 0);
+          if (variants.length > 0) {
+            const singleLine = `${head} { ${variants.join(", ")} }`;
+            if (singleLine.length <= 120) {
+              return singleLine;
+            }
+            return `${head} {\n${variants.map((v) => `    ${v},`).join("\n")}\n}`;
+          }
+          return head;
+        }
+        if (!head.includes("(") && fileLineCache !== undefined) {
+          const pos = defPosByType?.get(derived.name);
+          const defUri = pos?.uri ?? derived.defUri;
+          if (defUri !== undefined && pos !== undefined) {
+            try {
+              const fsPath = canonicalRoot(fileURLToPath(defUri));
+              const lines = readLinesCached(fsPath, fileLineCache);
+              const primaryParams =
+                lines !== undefined ? extractCSharpRecordPrimaryParams(lines, pos.line, derived.name) : undefined;
+              if (primaryParams !== undefined) {
+                head = `${head}${primaryParams}`;
+              }
+            } catch {
+              // non-file URI: keep hover head as-is
+            }
+          }
+        }
+        if (derived.fields.length === 0) {
+          return head;
+        }
+        const body = derived.fields.map((f) => `    ${f.name} : ${f.typeName}`).join("\n");
+        return `${head} {\n${body}\n}`;
+      },
+    };
+  }
+  if (!TS_LANGUAGES.has(languageId)) {
     return base;
   }
   // Scoped to a single shapeWithExtractor run: stores checker-backed `readonly`
@@ -1263,19 +1640,35 @@ export async function shapeWithExtractor(
     return resolved;
   }
   const cursor = resolved.cursor;
-  const walkRootName = languageId === "go" ? parseGoQualifiedTypeName(params.typeName).bareName : params.typeName;
+  const walkRootName =
+    languageId === "go"
+      ? parseGoQualifiedTypeName(params.typeName).bareName
+      : languageId === "csharp"
+        ? parseCSharpTypeName(params.typeName).leafName
+        : params.typeName;
   const fileLineCache = new Map<string, string[] | undefined>();
   const defPosByType = new Map<string, { uri: string; line: number }>();
   defPosByType.set(walkRootName, { uri: cursor.uri, line: cursor.line });
+  const cursorKeyOf = (c: SourceCursor) => `${c.uri}\u0000${c.line}\u0000${c.character}`;
+  const knownCsDeclCursors = new Map<string, string>();
+  if (languageId === "csharp") {
+    knownCsDeclCursors.set(cursorKeyOf(cursor), walkRootName);
+  }
+  const skippedExternalTypes = new Set<string>();
 
   let pendingModifiers: Map<string, FieldModifier> | undefined;
   let rootDefCursorKey: string | undefined;
   let rootMembers: CompletionMember[] | undefined;
-  const hooks = shapeHooksForCli(languageId, () => {
-    const out = pendingModifiers;
-    pendingModifiers = undefined;
-    return out;
-  });
+  const hooks = shapeHooksForCli(
+    languageId,
+    () => {
+      const out = pendingModifiers;
+      pendingModifiers = undefined;
+      return out;
+    },
+    defPosByType,
+    fileLineCache,
+  );
   const instrumentedExtractor: SurfaceExtractor = {
     completeMembers: (c, o) => extractor.completeMembers(c, o),
     hoverSurface: (c) => {
@@ -1301,7 +1694,33 @@ export async function shapeWithExtractor(
           },
         };
       }
+      if (languageId === "csharp") {
+        const knownName = knownCsDeclCursors.get(cursorKeyOf(c));
+        if (knownName !== undefined) {
+          return {
+            uri: c.uri,
+            range: {
+              startLine: c.line,
+              startCharacter: c.character,
+              endLine: c.line,
+              endCharacter: c.character + knownName.length,
+            },
+          };
+        }
+      }
       const def = await extractor.definition(c);
+      if (def !== undefined && languageId === "csharp") {
+        const refIdent = identifierAtCursor(c, fileLineCache);
+        if (isNonWorkspaceCSharpUri(def.uri, params.projectRoot)) {
+          if (refIdent !== undefined) {
+            skippedExternalTypes.add(refIdent);
+          }
+          return undefined;
+        }
+        if (refIdent !== undefined) {
+          defPosByType.set(refIdent, { uri: def.uri, line: def.range.startLine });
+        }
+      }
       if (def !== undefined && languageId === "rust") {
         const refIdent = identifierAtCursor(c, fileLineCache);
         const declLine = narrowRustDeclLine(
@@ -1324,15 +1743,26 @@ export async function shapeWithExtractor(
       : {}),
     ...(typeof extractor.resolveTypeCursorByName === "function"
       ? {
-          resolveTypeCursorByName: (
+          resolveTypeCursorByName: async (
             name: string,
             hint?: Parameters<NonNullable<SurfaceExtractor["resolveTypeCursorByName"]>>[1],
-          ) => extractor.resolveTypeCursorByName!(name, hint),
+          ) => {
+            const resolvedCur = await extractor.resolveTypeCursorByName!(name, hint);
+            if (resolvedCur !== undefined && languageId === "csharp") {
+              if (isNonWorkspaceCSharpUri(resolvedCur.uri, params.projectRoot)) {
+                skippedExternalTypes.add(name);
+                return undefined;
+              }
+              knownCsDeclCursors.set(cursorKeyOf(resolvedCur), name);
+              defPosByType.set(name, { uri: resolvedCur.uri, line: resolvedCur.line });
+            }
+            return resolvedCur;
+          },
         }
       : {}),
     membersOfType: async (defCursor, budgetMs, opts) => {
       const members = await extractor.membersOfType(defCursor, budgetMs, opts);
-      const cursorKey = `${defCursor.uri}\u0000${defCursor.line}\u0000${defCursor.character}`;
+      const cursorKey = cursorKeyOf(defCursor);
       if (rootDefCursorKey === undefined) {
         rootDefCursorKey = cursorKey;
       }
@@ -1350,7 +1780,8 @@ export async function shapeWithExtractor(
   // `pool.withRead`, so it must never mutate server overlays via `ensureOpen`.
   const openFile = async (uri: string): Promise<string | undefined> => {
     try {
-      return readText(fileURLToPath(uri));
+      const raw = readText(fileURLToPath(uri));
+      return raw !== undefined ? raw.replace(/^\uFEFF/, "") : undefined;
     } catch {
       return undefined;
     }
@@ -1444,6 +1875,52 @@ export async function shapeWithExtractor(
     }
   }
 
+  if (languageId === "csharp" && finalDefs.length > 0 && typeof extractor.documentSymbols === "function") {
+    const expandedDefs = finalDefs.map((d) => ({ ...d }));
+    const docSymbolsCache = new Map<string, unknown>();
+    let currentBlockLen = finalWalkBlock.length;
+    let changed = false;
+    for (const entry of expandedDefs) {
+      const pos = defPosByType.get(entry.name);
+      const defUri =
+        pos?.uri ?? shape.types.get(entry.name)?.defUri ?? (entry.name === walkRootName ? cursor.uri : undefined);
+      if (defUri === undefined) {
+        continue;
+      }
+      try {
+        const defFile = canonicalRoot(fileURLToPath(defUri));
+        const fileLines = readLinesCached(defFile, fileLineCache);
+        if (fileLines === undefined) {
+          continue;
+        }
+        let rawSymbols: unknown;
+        if (docSymbolsCache.has(defUri)) {
+          rawSymbols = docSymbolsCache.get(defUri);
+        } else {
+          rawSymbols = await extractor.documentSymbols(defUri);
+          docSymbolsCache.set(defUri, rawSymbols);
+        }
+        const nestedLines = collectCSharpNestedSubtypeLines(rawSymbols, entry.name, pos?.line, fileLines);
+        if (nestedLines.length === 0) {
+          continue;
+        }
+        const remaining = Math.max(0, walkCharBudget - currentBlockLen);
+        const expanded = appendCSharpNestedSubtypes(entry.def, nestedLines, entry.def.length + remaining);
+        if (expanded !== entry.def) {
+          currentBlockLen += expanded.length - entry.def.length;
+          entry.def = expanded;
+          changed = true;
+        }
+      } catch {
+        // keep base def when URI is unreadable
+      }
+    }
+    if (changed) {
+      finalDefs = expandedDefs;
+      finalWalkBlock = finalDefs.map((d) => d.def).join("\n\n");
+    }
+  }
+
   let definedInFile: string | undefined;
   try {
     definedInFile = canonicalRoot(fileURLToPath(cursor.uri));
@@ -1453,22 +1930,67 @@ export async function shapeWithExtractor(
   const definedIn = definedInFile ?? cursor.uri;
   const definedLine = cursor.line + 1;
   const explicitTarget = params.targetFile !== undefined ? canonicalRoot(params.targetFile) : undefined;
+  const readForImport =
+    languageId === "csharp" ? (p: string) => readText(p)?.replace(/^\uFEFF/, "") : readText;
+
+  const resolveCSharpImportLine = (targetPath: string): { importLine: string; qualifier?: string } | undefined => {
+    if (definedInFile === undefined) {
+      return undefined;
+    }
+    const wsRootOpt = params.projectRoot !== undefined ? { workspaceRoot: canonicalRoot(params.projectRoot) } : {};
+    const fileText = readForImport(definedInFile);
+    if (fileText !== undefined) {
+      // Trust cursor-line namespace inspection when disk text is readable so
+      // multi-namespace files and `record struct` / global-namespace types never
+      // fall back to `importLineFor`'s file-wide `firstSeen` namespace.
+      const ns = inspectCSharpTypeAtLine(fileText, cursor.line, walkRootName).namespace;
+      if (ns.length === 0) {
+        return undefined;
+      }
+      const synthetic = `namespace ${ns};\nclass ${walkRootName} {}\n`;
+      return (
+        importLineFor(
+          "csharp",
+          { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedInFile },
+          targetPath,
+          {
+            fileExists: (p) => fs.existsSync(p),
+            readFile: () => synthetic,
+            ...wsRootOpt,
+          },
+        ) ?? { importLine: `using ${ns};` }
+      );
+    }
+    return importLineFor(
+      "csharp",
+      { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedInFile },
+      targetPath,
+      {
+        fileExists: (p) => fs.existsSync(p),
+        readFile: readForImport,
+        ...wsRootOpt,
+      },
+    );
+  };
 
   let imported: { importLine: string; qualifier?: string } | undefined;
   if (definedInFile === undefined) {
     // Non-file URI: skip filesystem-relative import synthesis.
   } else if (explicitTarget !== undefined) {
     if (definedInFile !== explicitTarget) {
-      imported = importLineFor(
-        languageId,
-        { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedInFile },
-        explicitTarget,
-        {
-          fileExists: (p) => fs.existsSync(p),
-          readFile: readText,
-          ...(params.projectRoot !== undefined ? { workspaceRoot: params.projectRoot } : {}),
-        },
-      );
+      imported =
+        languageId === "csharp"
+          ? resolveCSharpImportLine(explicitTarget)
+          : importLineFor(
+              languageId,
+              { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedInFile },
+              explicitTarget,
+              {
+                fileExists: (p) => fs.existsSync(p),
+                readFile: readForImport,
+                ...(params.projectRoot !== undefined ? { workspaceRoot: params.projectRoot } : {}),
+              },
+            );
     }
   } else if (languageId === "rust" && params.projectRoot !== undefined) {
     const consumer = rustConsumerFile(params.projectRoot, definedInFile);
@@ -1525,6 +2047,8 @@ export async function shapeWithExtractor(
         workspaceRoot: root,
       },
     );
+  } else if (languageId === "csharp") {
+    imported = resolveCSharpImportLine("");
   }
 
   // Only genuine callable methods belong under `Methods of ...`, never
@@ -1574,6 +2098,17 @@ export async function shapeWithExtractor(
   const methodBlock = renderBudgetedMethods(walkRootName, rootMethods, remainingForMethods);
   const block = [methodBlock, finalWalkBlock].filter((part) => part.length > 0).join("\n\n");
 
+  const filteredDropped =
+    languageId === "csharp"
+      ? walk.dropped.filter((name) => !skippedExternalTypes.has(name) && !CS_CLI_STD_TYPE_NAMES.has(name))
+      : walk.dropped;
+  const filteredDroppedBy =
+    languageId === "csharp"
+      ? walk.droppedBy.filter(
+          (entry) => !skippedExternalTypes.has(entry.name) && !CS_CLI_STD_TYPE_NAMES.has(entry.name),
+        )
+      : walk.droppedBy;
+
   return {
     status: "ok",
     shape: {
@@ -1584,8 +2119,8 @@ export async function shapeWithExtractor(
       ...(imported !== undefined ? { importLine: imported.importLine } : {}),
       defs: finalDefs,
       block,
-      dropped: walk.dropped,
-      droppedBy: walk.droppedBy,
+      dropped: filteredDropped,
+      droppedBy: filteredDroppedBy,
       ...(shape.macroGenerated !== undefined ? { macroGenerated: shape.macroGenerated.map((m) => m.type) } : {}),
     },
   };

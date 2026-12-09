@@ -12,28 +12,42 @@
  */
 import * as fs from "fs";
 import * as path from "path";
+import { fileURLToPath, pathToFileURL } from "url";
 import { RaLspExtractor } from "../core/raLspClient";
 import { GoLspExtractor } from "../core/goLspExtractor";
 import { PyLspExtractor } from "../core/pyLspExtractor";
+import { CsLspExtractor } from "../core/csLspExtractor";
 import { invalidateCoverageCache } from "../core/compilerOracle";
-import type { CallHierarchyCapable } from "../core/callHierarchyLsp";
+import type {
+  CallHierarchyCapable,
+  CallHierarchyIncomingCall,
+  CallHierarchyItem,
+} from "../core/callHierarchyLsp";
 import type { SourceCursor, SurfaceExtractor, QualifyEdit } from "../core/extraction";
 import type { ExtractorState, ExtractorStatus } from "./protocol";
 import { TsWorkerClient } from "./tsWorkerClient";
 import { tsconfigReferencesLeaf } from "./tsConfigRefs";
-import { canonicalRoot } from "./paths";
+import {
+  discoverCSharpWorkspace,
+  discoverCSharpWorkspaceUpward,
+  hasCSharpManifestInDir,
+  hasCSharpPackageReferences,
+  resolveRoslynServer,
+} from "./roslynDiscovery";
+import { canonicalRoot, runtimeDir } from "./paths";
 import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
 import { shapeWithExtractor } from "./shapeCore";
 import { callersWithExtractor, type CallersOutcomeData, type CallersParams } from "./callersCore";
 import {
   disambiguateCandidatesByFile,
+  resolveCSharpTypeByName,
   resolveGoTypeByName,
   resolveRustTypeByName,
   type WorkspaceSymbolCapable,
 } from "./addressing";
 import { remediateWithExtractor, type RemediateParams, type RemediateReply } from "./remediateCore";
 
-export type LanguageId = "rust" | "typescript" | "javascript" | "go" | "python";
+export type LanguageId = "rust" | "typescript" | "javascript" | "go" | "python" | "csharp";
 
 /** The common surface every warm extractor exposes to the daemon. */
 export interface WarmExtractor {
@@ -54,9 +68,12 @@ export interface WarmExtractor {
   invalidateDiskVersions?(): Promise<void>;
   documentSymbols(uri: string): Promise<unknown>;
   resolveType(name: string): Promise<SourceCursor | undefined>;
+  supportsCallHierarchy?(): boolean;
+  prepareCallHierarchy?(cursor: SourceCursor): Promise<CallHierarchyItem[]>;
+  incomingCalls?(item: CallHierarchyItem): Promise<CallHierarchyIncomingCall[]>;
   /** Bounded shape by type name, call hierarchy callers, compiler-directed
    *  remediation surface, and deterministic import fix at a diagnostic cursor. */
-  shape?(params: ShapeParams): Promise<ShapeOutcomeData>;
+  shape?(params: ShapeParams, onUnopenedWorkspaceUri?: (uri: string) => void): Promise<ShapeOutcomeData>;
   callers?(params: CallersParams): Promise<CallersOutcomeData>;
   remediate?(params: RemediateParams): Promise<RemediateReply>;
   qualifyImport?(cursor: SourceCursor): Promise<QualifyEdit | undefined>;
@@ -154,6 +171,45 @@ class Mutex {
   }
 }
 
+function canonicalizeFileUri(uri: string): string {
+  if (!uri.startsWith("file:")) {
+    return uri;
+  }
+  try {
+    return pathToFileURL(canonicalRoot(fileURLToPath(uri))).href;
+  } catch {
+    return uri;
+  }
+}
+
+function workspaceCSharpUri(uri: string, projectRoot: string): string | undefined {
+  if (!uri.startsWith("file:")) {
+    return undefined;
+  }
+  let fsPath: string;
+  try {
+    fsPath = canonicalRoot(fileURLToPath(uri));
+  } catch {
+    return undefined;
+  }
+  if (!fsPath.toLowerCase().endsWith(".cs")) {
+    return undefined;
+  }
+  const root = canonicalRoot(projectRoot);
+  const rel = path.relative(root, fsPath);
+  if (rel !== "" && (rel.startsWith("..") || path.isAbsolute(rel))) {
+    return undefined;
+  }
+  try {
+    if (!fs.statSync(fsPath).isFile()) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return pathToFileURL(fsPath).href;
+}
+
 /** Adapter for the stdio transports whose document methods are synchronous. */
 class StdioHandle implements WarmExtractor {
   readonly languageId: LanguageId;
@@ -224,12 +280,21 @@ class StdioHandle implements WarmExtractor {
       const resolved = await resolveGoTypeByName(this.ex as WorkspaceSymbolCapable, name, undefined, this.projectRoot);
       return resolved.status === "ok" ? resolved.cursor : undefined;
     }
+    if (this.languageId === "csharp" && typeof this.ex.workspaceSymbols === "function") {
+      const resolved = await resolveCSharpTypeByName(
+        this.ex as WorkspaceSymbolCapable,
+        name,
+        undefined,
+        this.projectRoot,
+      );
+      return resolved.status === "ok" ? resolved.cursor : undefined;
+    }
     if (this.ex.resolveTypeCursorByName === undefined) {
       return undefined;
     }
     return await this.ex.resolveTypeCursorByName(name);
   }
-  async shape(params: ShapeParams): Promise<ShapeOutcomeData> {
+  async shape(params: ShapeParams, onUnopenedWorkspaceUri?: (uri: string) => void): Promise<ShapeOutcomeData> {
     const effectiveProjectRoot = params.projectRoot ?? this.projectRoot;
     let customResolve: ((name: string) => Promise<ReturnType<typeof disambiguateCandidatesByFile>>) | undefined;
     if (this.languageId === "rust" && typeof this.ex.workspaceSymbols === "function") {
@@ -237,12 +302,73 @@ class StdioHandle implements WarmExtractor {
     } else if (this.languageId === "go" && typeof this.ex.workspaceSymbols === "function") {
       customResolve = (name: string) =>
         resolveGoTypeByName(this.ex as WorkspaceSymbolCapable, name, params.targetFile, effectiveProjectRoot);
+    } else if (this.languageId === "csharp" && typeof this.ex.workspaceSymbols === "function") {
+      customResolve = (name: string) =>
+        resolveCSharpTypeByName(this.ex as WorkspaceSymbolCapable, name, params.targetFile, effectiveProjectRoot);
     } else if (this.languageId === "python" && typeof this.ex.resolveTypeCandidatesByName === "function") {
       customResolve = async (name: string) =>
         disambiguateCandidatesByFile(await this.ex.resolveTypeCandidatesByName!(name), params.targetFile);
     }
+    let extractorForShape: SurfaceExtractor & { documentSymbols?(uri: string): Promise<unknown> } = this.ex;
+    if (this.languageId === "csharp" && onUnopenedWorkspaceUri !== undefined) {
+      // Collect unopened workspace `.cs` collaborator URIs that returned empty
+      // results during the first read pass so `c80d` can exit `pool.withRead`,
+      // open them under `pool.withWrite` + `disk.sync`, and run one bounded retry.
+      const tracked = new Set(this.ex.trackedUris().map(canonicalizeFileUri));
+      const recordUnopened = (uri: string): void => {
+        const wsUri = workspaceCSharpUri(uri, effectiveProjectRoot);
+        if (wsUri !== undefined && !tracked.has(wsUri)) {
+          onUnopenedWorkspaceUri(wsUri);
+        }
+      };
+      extractorForShape = {
+        completeMembers: async (c, o) => {
+          const members = await this.ex.completeMembers(c, o);
+          if (members.length === 0) {
+            recordUnopened(c.uri);
+          }
+          return members;
+        },
+        hoverSurface: async (c) => {
+          const hover = await this.ex.hoverSurface(c);
+          if (hover === undefined) {
+            recordUnopened(c.uri);
+          }
+          return hover;
+        },
+        example: (c, prefer) => this.ex.example(c, prefer),
+        definition: async (c) => {
+          const def = await this.ex.definition(c);
+          if (def === undefined) {
+            recordUnopened(c.uri);
+          }
+          return def;
+        },
+        qualifyImport: (c) => this.ex.qualifyImport(c),
+        documentSymbols: async (uri) => {
+          const syms = await this.ex.documentSymbols(uri);
+          if (!Array.isArray(syms) || syms.length === 0) {
+            recordUnopened(uri);
+          }
+          return syms;
+        },
+        membersOfType: async (defCursor, budgetMs, opts) => {
+          const members = await this.ex.membersOfType(defCursor, budgetMs, opts);
+          if (members.length === 0) {
+            recordUnopened(defCursor.uri);
+          }
+          return members;
+        },
+        ...(typeof this.ex.references === "function"
+          ? { references: (c, q) => this.ex.references!(c, q) }
+          : {}),
+        ...(typeof this.ex.resolveTypeCursorByName === "function"
+          ? { resolveTypeCursorByName: (name, hint) => this.ex.resolveTypeCursorByName!(name, hint) }
+          : {}),
+      };
+    }
     return await shapeWithExtractor(
-      this.ex,
+      extractorForShape,
       this.languageId,
       {
         ...params,
@@ -251,7 +377,39 @@ class StdioHandle implements WarmExtractor {
       customResolve,
     );
   }
+  supportsCallHierarchy(): boolean {
+    return this.ex.supportsCallHierarchy();
+  }
+  async prepareCallHierarchy(cursor: SourceCursor): Promise<CallHierarchyItem[]> {
+    return await this.ex.prepareCallHierarchy(cursor);
+  }
+  async incomingCalls(item: CallHierarchyItem): Promise<CallHierarchyIncomingCall[]> {
+    return await this.ex.incomingCalls(item);
+  }
   async remediate(params: RemediateParams): Promise<RemediateReply> {
+    if (this.languageId === "csharp") {
+      // `c80d` already opened and synced target files under `pool.withWrite`
+      // before entering `pool.withRead`. Omit `ensureOpen` so remediation
+      // never mutates Roslyn overlays while holding only a shared read lock.
+      const readOnlyExtractor: SurfaceExtractor & Partial<WorkspaceSymbolCapable> = {
+        completeMembers: (c, o) => this.ex.completeMembers(c, o),
+        hoverSurface: (c) => this.ex.hoverSurface(c),
+        example: (c, prefer) => this.ex.example(c, prefer),
+        definition: (c) => this.ex.definition(c),
+        qualifyImport: (c) => this.ex.qualifyImport(c),
+        membersOfType: (c, b, o) => this.ex.membersOfType(c, b, o),
+        ...(typeof this.ex.references === "function"
+          ? { references: (c, q) => this.ex.references!(c, q) }
+          : {}),
+        ...(typeof this.ex.resolveTypeCursorByName === "function"
+          ? { resolveTypeCursorByName: (name) => this.ex.resolveTypeCursorByName!(name) }
+          : {}),
+        ...(typeof this.ex.workspaceSymbols === "function"
+          ? { workspaceSymbols: (query) => this.ex.workspaceSymbols!(query) }
+          : {}),
+      };
+      return await remediateWithExtractor(readOnlyExtractor, this.languageId, params);
+    }
     return await remediateWithExtractor(this.ex, this.languageId, params);
   }
   async qualifyImport(cursor: SourceCursor): Promise<QualifyEdit | undefined> {
@@ -317,17 +475,34 @@ class TsHandle implements WarmExtractor {
   }
 }
 
-type ReadyOutcome = { ok: true } | { ok: false; error: string };
+type ReadyOutcome = { ok: true } | { ok: false; error: string; errorCode?: string };
 
 interface Entry {
   handle?: WarmExtractor;
   state: ExtractorState;
   invalidations: number;
   error?: string;
+  errorCode?: string;
   starting?: Promise<WarmExtractor>;
   /** Resolves `{ ok: true }` when indexing finishes, or `{ ok: false, error }`
    *  on failure so a dead/broken server is never reported as perpetually warming. */
   readyPromise?: Promise<ReadyOutcome>;
+}
+
+function errorCodeOf(err: unknown): string | undefined {
+  if (err !== null && typeof err === "object" && typeof (err as { code?: unknown }).code === "string") {
+    const code = (err as { code: string }).code;
+    return code.length > 0 ? code : undefined;
+  }
+  return undefined;
+}
+
+function errorWithCode(message: string, code?: string): Error {
+  const err = new Error(message) as Error & { code?: string };
+  if (code !== undefined) {
+    err.code = code;
+  }
+  return err;
 }
 
 function readIfExists(p: string): string | undefined {
@@ -418,6 +593,8 @@ export function projectRootForFile(filePath: string, languageId: string): string
       return nearestNamed(dir, ["go.mod"]);
     case "python":
       return nearestNamed(dir, ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"]);
+    case "csharp":
+      return discoverCSharpWorkspace(filePath)?.projectRoot;
     default:
       return undefined;
   }
@@ -437,6 +614,8 @@ export function projectRootForLanguage(startDir: string, languageId: string): st
       return nearestNamed(startDir, ["go.mod"]);
     case "python":
       return nearestNamed(startDir, ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"]);
+    case "csharp":
+      return discoverCSharpWorkspace(startDir)?.projectRoot;
     default:
       return undefined;
   }
@@ -479,6 +658,10 @@ export function languagesAtRoot(repoRoot: string): Array<{ projectRoot: string; 
   if (py !== undefined) {
     add(py, "python");
   }
+  const cs = discoverCSharpWorkspaceUpward(repoRoot);
+  if (cs !== undefined) {
+    add(cs.projectRoot, "csharp");
+  }
 
   const walkDown = (dir: string, depth: number): void => {
     if (depth > 2 || out.length >= 12) {
@@ -510,6 +693,9 @@ export function languagesAtRoot(repoRoot: string): Array<{ projectRoot: string; 
       if (["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"].some((n) => fs.existsSync(path.join(child, n)))) {
         add(child, "python");
       }
+      if (hasCSharpManifestInDir(child)) {
+        add(discoverCSharpWorkspace(child, repoRoot)?.projectRoot ?? child, "csharp");
+      }
       walkDown(child, depth + 1);
     }
   };
@@ -530,6 +716,8 @@ function languageKind(languageId: string): LanguageId | undefined {
       return "go";
     case "python":
       return "python";
+    case "csharp":
+      return "csharp";
     default:
       return undefined;
   }
@@ -590,6 +778,7 @@ export class ProjectPool {
       entry.handle = undefined;
       entry.state = "warming";
       entry.error = undefined;
+      entry.errorCode = undefined;
       entry.readyPromise = undefined;
       try {
         await stale.dispose();
@@ -626,12 +815,14 @@ export class ProjectPool {
         entry!.handle = handle;
         entry!.state = "warming";
         entry!.error = undefined;
+        entry!.errorCode = undefined;
         this.markReadyWhenSettled(entry!, handle);
         return handle;
       } catch (err) {
         if (!this.disposed && this.entries.get(key) === entry) {
           entry!.state = "error";
           entry!.error = err instanceof Error ? err.message : String(err);
+          entry!.errorCode = errorCodeOf(err);
         }
         throw err;
       } finally {
@@ -667,6 +858,44 @@ export class ProjectPool {
         await client.start(projectRoot);
         return new TsHandle(projectRoot, client);
       }
+      case "csharp": {
+        const resolved = resolveRoslynServer();
+        if (!resolved.ok) {
+          throw errorWithCode(resolved.message, resolved.code);
+        }
+        const ws = discoverCSharpWorkspace(projectRoot, projectRoot);
+        if (ws === undefined || (ws.solution === undefined && ws.projects.length === 0)) {
+          throw new Error(`no C# solution (.slnx/.sln) or project (.csproj) found under ${projectRoot}`);
+        }
+        let logRoot: string | undefined;
+        if (typeof process.env.C80_RUNTIME_DIR === "string" && process.env.C80_RUNTIME_DIR.length > 0) {
+          try {
+            logRoot = runtimeDir();
+          } catch {
+            logRoot = undefined;
+          }
+        }
+        const ex = await CsLspExtractor.start({
+          projectRoot,
+          ...(resolved.kind === "bin"
+            ? { serverBin: resolved.serverBin }
+            : { serverDll: resolved.serverDll, dotnetBin: resolved.dotnetBin }),
+          ...(ws.mode === "solution" && ws.solution !== undefined
+            ? { solution: ws.solution }
+            : { csproj: ws.projects }),
+          lazyOpen: false,
+          // Keep all Roslyn launches strictly offline: `offlineNugetRestore`
+          // blocks outbound HTTP NuGet feeds unconditionally (even for non-local
+          // TFMs or custom `NuGet.Config` feeds) while letting local-TFM zero-NuGet
+          // projects resolve installed SDK targeting packs; `disableAutomaticRestore`
+          // additionally stops Roslyn from running restore or writing failed
+          // `obj/project.assets.json` on NuGet-referencing workspaces.
+          disableAutomaticRestore: hasCSharpPackageReferences(ws.projects),
+          offlineNugetRestore: true,
+          ...(logRoot !== undefined ? { logRoot } : {}),
+        });
+        return new StdioHandle("csharp", projectRoot, ex);
+      }
       default:
         throw new Error(`no extractor for ${String(kind)}`);
     }
@@ -688,12 +917,14 @@ export class ProjectPool {
       },
       (err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
+        const code = errorCodeOf(err);
         if (entry.handle === handle) {
           entry.state = "error";
           entry.error = message;
+          entry.errorCode = code;
         }
         this.log(`extractor ${handle.languageId}@${handle.projectRoot} failed readiness: ${message}`);
-        return { ok: false, error: message } as ReadyOutcome;
+        return { ok: false, error: message, ...(code !== undefined ? { errorCode: code } : {}) } as ReadyOutcome;
       },
     );
   }
@@ -723,12 +954,13 @@ export class ProjectPool {
       // starting).
       if (existing !== undefined && existing.state === "error" && existing.starting === undefined) {
         const message = existing.error ?? `extractor ${kind}@${canonicalRoot(projectRoot)} failed`;
+        const code = existing.errorCode;
         const stale = existing.handle;
         this.entries.delete(key);
         if (stale !== undefined) {
           void stale.dispose().catch(() => {});
         }
-        throw new Error(message);
+        throw errorWithCode(message, code);
       }
       // `--no-wait` must not block on a cold start. Kick the start off and
       // report warming; the caller refuses rather than querying a partial
@@ -770,7 +1002,7 @@ export class ProjectPool {
           // already dead
         }
       }
-      throw new Error(outcome.error);
+      throw errorWithCode(outcome.error, outcome.errorCode);
     }
     return true;
   }
@@ -863,6 +1095,7 @@ export class ProjectPool {
     entry.handle = undefined;
     entry.state = "warming";
     entry.error = undefined;
+    entry.errorCode = undefined;
     entry.readyPromise = undefined;
     try {
       await stale.dispose();

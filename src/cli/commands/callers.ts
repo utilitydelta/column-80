@@ -4,7 +4,7 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { parseCallableTargetSpec, type AmbiguousCandidate } from "../addressing";
+import { formatCandidateSummary, parseCallableTargetSpec, type AmbiguousCandidate } from "../addressing";
 import {
   DEFAULT_MAX_CALLERS,
   isInsideWorkspace,
@@ -15,6 +15,7 @@ import { ensureDaemon, requestOnce } from "../daemonClient";
 import { languageForFile } from "../language";
 import { canonicalRoot, repoRootFor } from "../paths";
 import { projectRootForFile } from "../projectPool";
+import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import { EXIT_OK, EXIT_REFUSAL, type CliEnvelope, type CliErrorCode } from "../protocol";
 
 export interface CallersOptions {
@@ -42,6 +43,7 @@ const CALLERS_LANGUAGES = new Set([
   "javascriptreact",
   "go",
   "python",
+  "csharp",
 ]);
 
 function displayPath(absPath: string, workspaceRoot: string): string {
@@ -117,6 +119,7 @@ function failure(
   code: CliErrorCode,
   message: string,
   details?: unknown,
+  warnings?: string[],
 ): CallersOutcome {
   return {
     exitCode: EXIT_REFUSAL,
@@ -129,7 +132,7 @@ function failure(
         workspaceRoot,
         ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
         queryMs: Date.now() - started,
-        warnings: [],
+        warnings: warnings ?? [],
       },
     },
   };
@@ -241,18 +244,34 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
 
     const outcome = reply as CallersOutcomeData;
     if (outcome.status === "not-found") {
-      return failure(workspaceRoot, started, opts.processStartMs, "not-found", outcome.message);
+      return failure(
+        workspaceRoot,
+        started,
+        opts.processStartMs,
+        "not-found",
+        outcome.message,
+        undefined,
+        csharpWarningsFor(languageId, projectRoot, targetFile),
+      );
     }
     if (outcome.status === "ambiguous") {
       const candidates: AmbiguousCandidate[] = Array.isArray(outcome.candidates) ? outcome.candidates : [];
-      const summary = candidates.map((c) => `${c.file}:${c.line}`).join(", ");
+      const summary = formatCandidateSummary(candidates);
       const msg = summary ? `${outcome.message} (${summary})` : outcome.message;
-      return failure(workspaceRoot, started, opts.processStartMs, "ambiguous-symbol", msg, {
-        languageId,
-        projectRoot,
-        file: targetFile,
-        candidates,
-      });
+      return failure(
+        workspaceRoot,
+        started,
+        opts.processStartMs,
+        "ambiguous-symbol",
+        msg,
+        {
+          languageId,
+          projectRoot,
+          file: targetFile,
+          candidates,
+        },
+        csharpWarningsFor(languageId, projectRoot, targetFile),
+      );
     }
 
     const result = outcome.result;
@@ -269,13 +288,13 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
           languageId,
           ...(opts.processStartMs !== undefined ? { coldStartMs: Math.max(0, started - opts.processStartMs) } : {}),
           queryMs: Date.now() - started,
-          warnings: [],
+          warnings: csharpWarningsFor(languageId, projectRoot, targetFile),
         },
       },
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(message);
+    const missing = isToolchainMissingError(err, message);
     return failure(
       workspaceRoot,
       started,

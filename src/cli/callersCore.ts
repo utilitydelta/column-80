@@ -25,9 +25,12 @@ import {
   type AmbiguousCandidate,
   type CallableSpec,
   type DocumentSymbolCapable,
+  isCSharpUsingDirectiveLine,
   resolveCallableTarget,
 } from "./addressing";
+import { findCSharpTopLevelArrow } from "./outlineCore";
 import { canonicalRoot } from "./paths";
+import { csharpRestoreHealthFor, type CSharpRestoreHealth } from "./roslynDiscovery";
 
 export type { ReachEntry };
 
@@ -87,6 +90,9 @@ export interface CallersParams {
    *  `incomingCalls` completely (zero call-hierarchy LSP traffic), while still
    *  resolving the target callable and optional `reach`. */
   skipCallers?: boolean;
+  /** Optional pre-computed C# NuGet restore health (reused from workspace
+   *  discovery when available). */
+  restoreHealth?: CSharpRestoreHealth;
 }
 
 export type CallersOutcomeData =
@@ -171,7 +177,7 @@ function readDiskLines(filePath: string, cache: Map<string, readonly string[] | 
     return cache.get(filePath);
   }
   try {
-    const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+    const lines = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
     cache.set(filePath, lines);
     return lines;
   } catch {
@@ -256,8 +262,11 @@ function flattenIncomingCalls(
   return { entries, unmappedCount };
 }
 
-function isImportLine(line: string | undefined): boolean {
+export function isImportLine(line: string | undefined, languageId?: string): boolean {
   const trimmed = (line ?? "").trim();
+  if (languageId === "csharp") {
+    return isCSharpUsingDirectiveLine(trimmed);
+  }
   return /^(?:import|from|use)\b/.test(trimmed);
 }
 
@@ -267,6 +276,7 @@ async function collectWorkspaceUsages(
   cursor: { uri: string; line: number; character: number },
   targetFile: string,
   workspaceRoot: string,
+  languageId: string,
   lineCache: Map<string, readonly string[] | undefined>,
 ): Promise<UsageWindowEntry[]> {
   if (typeof extractor.references !== "function") {
@@ -292,15 +302,19 @@ async function collectWorkspaceUsages(
     }
     const site: UsageSite = { uri: pathToFileURL(refPath).href, line: ref.line };
     const lines = readDiskLines(refPath, lineCache);
-    if (isImportLine(lines?.[ref.line])) {
+    if (isImportLine(lines?.[ref.line], languageId)) {
       importSites.push(site);
     } else {
       callSites.push(site);
     }
   }
   // Prefer actual call sites over bare import lines when claiming windows and
-  // covered line ranges, while keeping import sites as fallback if nothing else exists.
-  const orderedSites = [...callSites, ...importSites].slice(0, MAX_USAGE_REFERENCES);
+  // covered line ranges. For C#, skip `using` / `global using` lines outright
+  // so directive-only files never appear in `--usages`.
+  const orderedSites =
+    languageId === "csharp"
+      ? callSites.slice(0, MAX_USAGE_REFERENCES)
+      : [...callSites, ...importSites].slice(0, MAX_USAGE_REFERENCES);
 
   // Defense-in-depth: enforce workspace ownership inside readLines as well.
   const readWorkspaceLines = (uri: string): readonly string[] | undefined => {
@@ -364,7 +378,7 @@ async function collectWorkspaceReach(
   if (queries.length === 0) {
     return [];
   }
-  return await resolveWorkspaceReach(
+  const entries = await resolveWorkspaceReach(
     {
       fileUri: targetUri,
       filePath: targetFile,
@@ -381,6 +395,16 @@ async function collectWorkspaceReach(
       uriToPath: canonicalFileForUri,
     },
   );
+  if (languageId === "csharp") {
+    return entries.map((entry) => {
+      const arrowIdx = findCSharpTopLevelArrow(entry.signature);
+      if (arrowIdx >= 0) {
+        return { ...entry, signature: entry.signature.slice(0, arrowIdx).trim() };
+      }
+      return entry;
+    });
+  }
+  return entries;
 }
 
 /** Execute the full `c80 callers` pipeline against a ready extractor. Callers
@@ -412,7 +436,10 @@ export async function callersWithExtractor(
     // Callers explicitly disabled (e.g. `c80 pack --no-callers`): send zero
     // call-hierarchy requests while keeping target resolution and `--reach`.
   } else if (!extractor.supportsCallHierarchy()) {
-    unverifiedReason = "language server does not advertise callHierarchyProvider";
+    unverifiedReason =
+      params.languageId === "csharp"
+        ? "call-hierarchy-unsupported: Roslyn server does not advertise callHierarchyProvider"
+        : "language server does not advertise callHierarchyProvider";
   } else {
     let items: CallHierarchyItem[] | undefined;
     let prepareError: string | undefined;
@@ -502,7 +529,20 @@ export async function callersWithExtractor(
         provenZero = false;
         unverifiedReason = unmappedNote;
       } else if (allEntries.length === 0 && collectedCalls.length === 0) {
-        provenZero = true;
+        if (params.languageId === "csharp") {
+          provenZero = false;
+          const health = params.restoreHealth ?? csharpRestoreHealthFor(params.projectRoot, file);
+          if (!health.restored) {
+            const names = health.unrestoredProjects.map((p) => path.basename(p)).join(", ");
+            unverifiedReason =
+              health.warning ?? `roslyn-unrestored-project: ${names} missing obj/project.assets.json`;
+          } else {
+            unverifiedReason =
+              "roslyn-unverified-warm: Roslyn call hierarchy does not prove zero callers across interface/implementation dispatch or incomplete solution loads";
+          }
+        } else {
+          provenZero = true;
+        }
       } else {
         provenZero = false;
       }
@@ -510,7 +550,7 @@ export async function callersWithExtractor(
   }
 
   const usages = params.usages
-    ? await collectWorkspaceUsages(extractor, target.cursor, file, workspaceRoot, lineCache)
+    ? await collectWorkspaceUsages(extractor, target.cursor, file, workspaceRoot, params.languageId, lineCache)
     : undefined;
 
   const reach = params.reach

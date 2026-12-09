@@ -16,6 +16,7 @@ import {
 } from "../outlineCore";
 import { canonicalRoot, repoRootFor } from "../paths";
 import { projectRootForFile } from "../projectPool";
+import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import {
   EXIT_OK,
   EXIT_REFUSAL,
@@ -47,7 +48,7 @@ export type DaemonOutlineBatchItem =
   | { file: string; status: "not-found"; message: string }
   | { file: string; status: "unsupported-language"; message: string }
   | { file: string; status: "warming"; languageId?: string; projectRoot?: string; message: string }
-  | { file: string; status: "error"; message: string };
+  | { file: string; status: "error"; message: string; errorCode?: string };
 
 const OUTLINE_LANGUAGES = new Set([
   "rust",
@@ -57,6 +58,7 @@ const OUTLINE_LANGUAGES = new Set([
   "javascriptreact",
   "go",
   "python",
+  "csharp",
 ]);
 
 function displayPath(absPath: string, workspaceRoot: string): string {
@@ -103,6 +105,7 @@ function failure(
   code: CliErrorCode,
   message: string,
   details?: unknown,
+  warnings?: string[],
 ): OutlineOutcome {
   return {
     exitCode: EXIT_REFUSAL,
@@ -115,7 +118,7 @@ function failure(
         workspaceRoot,
         ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
         queryMs: Date.now() - started,
-        warnings: [],
+        warnings: warnings ?? [],
       },
     },
   };
@@ -128,8 +131,9 @@ export function buildBatchOutlineOutcome(params: {
   workspaceRoot: string;
   started: number;
   processStartMs?: number;
+  warnings?: string[];
 }): OutlineOutcome {
-  const { items, workspaceRoot, started, processStartMs } = params;
+  const { items, workspaceRoot, started, processStartMs, warnings } = params;
   const textSections = items.map((item) => {
     if (item.ok && item.result !== undefined) {
       return formatOutlineText(item.result, workspaceRoot);
@@ -144,7 +148,7 @@ export function buildBatchOutlineOutcome(params: {
     workspaceRoot,
     ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
     queryMs: Date.now() - started,
-    warnings: [],
+    warnings: warnings ?? [],
   };
 
   if (anyOk) {
@@ -202,7 +206,7 @@ function mapDaemonOutlineItem(raw: DaemonOutlineBatchItem, fallbackFile: string)
       },
     };
   }
-  const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(raw.message);
+  const missing = isToolchainMissingError(undefined, raw.message, raw.errorCode);
   return {
     file,
     ok: false,
@@ -292,7 +296,15 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
 
       const outcome = reply as OutlineOutcomeData;
       if (outcome.status === "not-found") {
-        return failure(workspaceRoot, started, opts.processStartMs, "not-found", outcome.message);
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "not-found",
+          outcome.message,
+          undefined,
+          csharpWarningsFor(languageId, projectRoot, targetFile),
+        );
       }
 
       const result = outcome.result;
@@ -309,13 +321,13 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
             languageId,
             ...(opts.processStartMs !== undefined ? { coldStartMs: Math.max(0, started - opts.processStartMs) } : {}),
             queryMs: Date.now() - started,
-            warnings: [],
+            warnings: csharpWarningsFor(languageId, projectRoot, targetFile),
           },
         },
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(message);
+      const missing = isToolchainMissingError(err, message);
       return failure(
         workspaceRoot,
         started,
@@ -438,15 +450,23 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
       }
     }
 
+    const warningSet = new Set<string>();
+    for (const payload of daemonPayloads) {
+      for (const w of csharpWarningsFor(payload.languageId, payload.projectRoot, payload.file)) {
+        warningSet.add(w);
+      }
+    }
+
     return buildBatchOutlineOutcome({
       items: slots,
       workspaceRoot,
       started,
       processStartMs: opts.processStartMs,
+      warnings: [...warningSet],
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(message);
+    const missing = isToolchainMissingError(err, message);
     return failure(
       workspaceRoot,
       started,

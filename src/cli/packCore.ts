@@ -24,8 +24,12 @@ import {
 } from "../core/goExtraction";
 import { goTypesFromQualifiedUsage, spanTypesInPlay } from "../core/repairTypes";
 import {
+  matchCSharpOperatorTokenEnd,
+  parseCSharpDocSymbolName,
   parseGoQualifiedTypeName,
   resolveCallableTarget,
+  skipCSharpStringOrChar,
+  splitQualifiedCallableSpec,
   type AmbiguousCandidate,
   type CallableSpec,
   type DocumentSymbolCapable,
@@ -40,7 +44,14 @@ import {
   type UsageWindowEntry,
 } from "./callersCore";
 import { canonicalRoot } from "./paths";
-import { DEFAULT_SHAPE_BUDGET, type ShapeOutcomeData, type ShapeParams, type ShapeResult } from "./shapeCore";
+import type { CSharpRestoreHealth } from "./roslynDiscovery";
+import {
+  CS_CLI_STD_TYPE_NAMES,
+  DEFAULT_SHAPE_BUDGET,
+  type ShapeOutcomeData,
+  type ShapeParams,
+  type ShapeResult,
+} from "./shapeCore";
 
 export const DEFAULT_PACK_BUDGET = 12_000;
 export const DEFAULT_PACK_MAX_TYPES = contextBoundsFor("frontier").rootCap;
@@ -97,6 +108,7 @@ export interface PackParams {
   noReach: boolean;
   noCallers: boolean;
   usages: boolean;
+  restoreHealth?: CSharpRestoreHealth;
 }
 
 export type PackOutcomeData =
@@ -248,6 +260,10 @@ function bareCallableName(symbol: string, languageId: string): string {
       return recv.member;
     }
   }
+  if (languageId === "csharp") {
+    const { name } = splitQualifiedCallableSpec(symbol);
+    return parseCSharpDocSymbolName(name).bareName;
+  }
   const parts = symbol.split(/::|\./).filter((p) => p.length > 0);
   return parts.length > 0 ? parts[parts.length - 1] : symbol;
 }
@@ -366,10 +382,11 @@ function tsHasTopLevelAssign(text: string): boolean {
 }
 
 /** Trim trailing body code from a declaration span so single-line bodies
- *  (`fn f(x: A) -> B { C::new() }`) stay in `code` rather than polluting the
- *  signature-tier type scan, while preserving inline Go `struct{}`/`interface{}`
- *  and TS `{ ... }` object return types. */
-function trimSignatureTail(text: string, languageId: string): string {
+ *  (`fn f(x: A) -> B { C::new() }`, `public int Double(int x) => x * 2;`) stay
+ *  in `code` rather than polluting the signature-tier type scan, while
+ *  preserving inline Go `struct{}`/`interface{}` and TS `{ ... }` object
+ *  return types. */
+export function trimSignatureTail(text: string, languageId: string): string {
   if (languageId === "python") {
     let depth = 0;
     let quote: string | undefined;
@@ -461,7 +478,14 @@ function trimSignatureTail(text: string, languageId: string): string {
       i = close + 1;
       continue;
     }
-    if (languageId === "rust") {
+    if (languageId === "csharp") {
+      const strEnd = skipCSharpStringOrChar(text, i);
+      if (strEnd >= 0) {
+        i = strEnd - 1;
+        lastToken = '"';
+        continue;
+      }
+    } else if (languageId === "rust") {
       if (ch === "'") {
         // Rust lifetimes (`'a`, `'static`) share `'` with character literals;
         // only advance past complete char literals so lifetimes never open an
@@ -509,6 +533,14 @@ function trimSignatureTail(text: string, languageId: string): string {
     if (paren > 0 || bracket > 0) {
       continue;
     }
+    if (languageId === "csharp" && angle === 0 && brace === 0) {
+      const opEnd = matchCSharpOperatorTokenEnd(text, i);
+      if (opEnd > i) {
+        i = opEnd - 1;
+        lastToken = text[opEnd - 1];
+        continue;
+      }
+    }
     if (ch === "<") {
       angle++;
       continue;
@@ -555,6 +587,9 @@ function trimSignatureTail(text: string, languageId: string): string {
         continue;
       }
     }
+    if (languageId === "csharp" && brace === 0 && ch === "=" && next === ">") {
+      return text.slice(0, i).trim();
+    }
     if (tsLike && brace === 0 && ch === "=" && next === ">") {
       if (!tsBlockDecl && seenTopAssign) {
         // Initializer arrow body opener (`const f = (...) => ...`); stop before body.
@@ -581,7 +616,12 @@ function trimSignatureTail(text: string, languageId: string): string {
           lastToken === "?" ||
           (lastToken === "=>" && (tsBlockDecl || (tsTypedDecl && !seenTopAssign) || !tsBareArrowHead)) ||
           /\b(?:[A-Za-z_$][\w$]*|this)\s+is\s*$/.test(text.slice(0, i)));
-      if (!isGoInlineTypeBrace && !isTsInlineObjectType && (openedParen || sawArrow >= 0) && brace === 0) {
+      if (
+        !isGoInlineTypeBrace &&
+        !isTsInlineObjectType &&
+        (openedParen || sawArrow >= 0 || languageId === "csharp") &&
+        brace === 0
+      ) {
         return text.slice(0, i).trim();
       }
       brace++;
@@ -819,6 +859,9 @@ export function minePackTypeCandidates(input: {
     excludeName,
   });
 
+  if (input.languageId === "csharp") {
+    return baseCandidates.filter((name) => !CS_CLI_STD_TYPE_NAMES.has(name));
+  }
   if (input.languageId !== "go") {
     return baseCandidates;
   }
@@ -1018,7 +1061,7 @@ export async function packWithExtractor(
   } catch {
     return { status: "not-found", message: `file not found: ${params.file}` };
   }
-  const normalized = rawText.replace(/\r\n/g, "\n");
+  const normalized = rawText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   const lines = normalized.endsWith("\n")
     ? normalized.slice(0, -1).split("\n")
     : normalized.length === 0
@@ -1288,6 +1331,7 @@ export async function packWithExtractor(
         reach: !params.noReach,
         maxCallers,
         skipCallers: params.noCallers,
+        ...(params.restoreHealth !== undefined ? { restoreHealth: params.restoreHealth } : {}),
       });
 
       if (callersOutcome.status !== "ok") {
@@ -1299,7 +1343,11 @@ export async function packWithExtractor(
       // Priority #3: `reach` entries (whole items in order).
       if (!params.noReach) {
         reach = [];
-        for (const entry of callersData.reach ?? []) {
+        for (const rawEntry of callersData.reach ?? []) {
+          const entry =
+            params.languageId === "csharp"
+              ? { ...rawEntry, signature: trimSignatureTail(rawEntry.signature, "csharp") }
+              : rawEntry;
           const cost = estimatePackTokens(reachEntryChars(entry, workspaceRoot));
           if (budget > 0 && usedTokens + cost > budget) {
             dropped.push({ section: "reach", name: entry.name, cause: "budget" });

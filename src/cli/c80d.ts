@@ -32,6 +32,7 @@ import {
   DEFAULT_PACK_MAX_LINES,
   DEFAULT_PACK_MAX_TYPES,
   packWithExtractor,
+  type PackHandle,
 } from "./packCore";
 import type { RemediateParams } from "./remediateCore";
 import type {
@@ -397,6 +398,17 @@ function canonicalizeUri(uri: string): string {
   return fsPath !== undefined ? pathToFileURL(canonicalRoot(fsPath)).href : uri;
 }
 
+function isWorkspaceFileUri(uri: string, projectRoot: string): boolean {
+  const rawPath = safeFileURLToPath(uri);
+  if (rawPath === undefined) {
+    return false;
+  }
+  const fsPath = canonicalRoot(rawPath);
+  const root = canonicalRoot(projectRoot);
+  const rel = path.relative(root, fsPath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 function resolveProjectRootParam(raw: unknown): string | undefined {
   if (typeof raw !== "string" || raw.length === 0) {
     return undefined;
@@ -442,6 +454,7 @@ const SYMBOL_LANGUAGES = new Set([
   "javascriptreact",
   "go",
   "python",
+  "csharp",
 ]);
 
 function isValidCallableSpec(raw: unknown): raw is CallableSpec {
@@ -453,6 +466,18 @@ function isValidCallableSpec(raw: unknown): raw is CallableSpec {
     (t.kind === "symbol" && typeof t.symbolSpec === "string" && t.symbolSpec.length > 0) ||
     (t.kind === "line" && typeof t.line === "number" && Number.isInteger(t.line) && t.line >= 1)
   );
+}
+
+function errorCodeOf(err: unknown): string | undefined {
+  if (
+    err !== null &&
+    typeof err === "object" &&
+    typeof (err as { code?: unknown }).code === "string" &&
+    (err as { code: string }).code.length > 0
+  ) {
+    return (err as { code: string }).code;
+  }
+  return undefined;
 }
 
 /** Open any untracked readable files under the exclusive write lock and drain
@@ -553,19 +578,47 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       const targetFile =
         typeof params.targetFile === "string" ? canonicalRoot(path.isAbsolute(params.targetFile) ? params.targetFile : path.resolve(repoRoot, params.targetFile)) : undefined;
       const targetUri = targetFile !== undefined ? pathToFileURL(targetFile).href : undefined;
-      await disk.sync(projectRoot, languageId, targetUri !== undefined ? [targetUri] : []);
-      const outcome = await pool.withRead(projectRoot, languageId, async (handle) => {
-        if (handle.shape === undefined) {
-          throw new Error(`no shape pipeline for ${languageId}`);
+      const typeName = String(params.typeName ?? "");
+      if (targetUri !== undefined) {
+        await ensureOpenAndSync(projectRoot, languageId, [targetUri]);
+      } else {
+        await disk.sync(projectRoot, languageId, []);
+      }
+      if (languageId === "csharp" && typeName.length > 0) {
+        // Pre-open the defining `.cs` file under `pool.withWrite` so `shape`
+        // inside `pool.withRead` never requires a lazy `didOpen`.
+        const resolvedCursor = await pool.withRead(projectRoot, languageId, async (handle) =>
+          handle.resolveType(typeName),
+        );
+        if (resolvedCursor !== undefined && isWorkspaceFileUri(resolvedCursor.uri, projectRoot)) {
+          await ensureOpenAndSync(projectRoot, languageId, [canonicalizeUri(resolvedCursor.uri)]);
         }
-        return await handle.shape({
-          typeName: String(params.typeName ?? ""),
-          languageId,
-          budget: typeof params.budget === "number" ? params.budget : DEFAULT_SHAPE_BUDGET,
-          ...(targetFile !== undefined ? { targetFile } : {}),
-          projectRoot,
+      }
+      const shapeBudget = typeof params.budget === "number" ? params.budget : DEFAULT_SHAPE_BUDGET;
+      const runShapePass = async (onUnopened?: (uri: string) => void) =>
+        await pool.withRead(projectRoot, languageId, async (handle) => {
+          if (handle.shape === undefined) {
+            throw new Error(`no shape pipeline for ${languageId}`);
+          }
+          return await handle.shape(
+            {
+              typeName,
+              languageId,
+              budget: shapeBudget,
+              ...(targetFile !== undefined ? { targetFile } : {}),
+              projectRoot,
+            },
+            onUnopened,
+          );
         });
-      });
+      const unopenedCollaborators = new Set<string>();
+      let outcome = await runShapePass(
+        languageId === "csharp" ? (uri) => unopenedCollaborators.add(uri) : undefined,
+      );
+      if (languageId === "csharp" && unopenedCollaborators.size > 0) {
+        await ensureOpenAndSync(projectRoot, languageId, [...unopenedCollaborators]);
+        outcome = await runShapePass();
+      }
       if (outcome.status === "ok") {
         return outcome.shape;
       }
@@ -596,26 +649,62 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           : undefined;
       const targetUri = targetFile !== undefined ? pathToFileURL(targetFile).href : undefined;
       const budget = typeof params.budget === "number" ? params.budget : DEFAULT_SHAPE_BUDGET;
-      await disk.sync(projectRoot, languageId, targetUri !== undefined ? [targetUri] : []);
+      if (targetUri !== undefined) {
+        await ensureOpenAndSync(projectRoot, languageId, [targetUri]);
+      } else {
+        await disk.sync(projectRoot, languageId, []);
+      }
+      if (languageId === "csharp") {
+        const preOpenUris = await pool.withRead(projectRoot, languageId, async (handle) => {
+          const uris: string[] = [];
+          for (const typeName of typeNames) {
+            try {
+              const resolvedCursor = await handle.resolveType(typeName);
+              if (resolvedCursor !== undefined && isWorkspaceFileUri(resolvedCursor.uri, projectRoot)) {
+                uris.push(canonicalizeUri(resolvedCursor.uri));
+              }
+            } catch {
+              // let the main shape pass report per-item errors
+            }
+          }
+          return uris;
+        });
+        if (preOpenUris.length > 0) {
+          await ensureOpenAndSync(projectRoot, languageId, preOpenUris);
+        }
+      }
+      type ShapeBatchReplyItem =
+        | { typeName: string; status: "ok"; shape: unknown }
+        | { typeName: string; status: "ambiguous"; candidates: unknown[] }
+        | { typeName: string; status: "not-found" }
+        | { typeName: string; status: "error"; message: string; errorCode?: string };
+      const unopenedCollaborators = new Set<string>();
+      const retryIndices = new Set<number>();
       const items = await pool.withRead(projectRoot, languageId, async (handle) => {
         if (handle.shape === undefined) {
           throw new Error(`no shape pipeline for ${languageId}`);
         }
-        const results: Array<
-          | { typeName: string; status: "ok"; shape: unknown }
-          | { typeName: string; status: "ambiguous"; candidates: unknown[] }
-          | { typeName: string; status: "not-found" }
-          | { typeName: string; status: "error"; message: string }
-        > = [];
-        for (const typeName of typeNames) {
+        const results: ShapeBatchReplyItem[] = [];
+        for (let i = 0; i < typeNames.length; i++) {
+          const typeName = typeNames[i];
+          const onUnopened =
+            languageId === "csharp"
+              ? (uri: string) => {
+                  unopenedCollaborators.add(uri);
+                  retryIndices.add(i);
+                }
+              : undefined;
           try {
-            const outcome = await handle.shape({
-              typeName,
-              languageId,
-              budget,
-              ...(targetFile !== undefined ? { targetFile } : {}),
-              projectRoot,
-            });
+            const outcome = await handle.shape(
+              {
+                typeName,
+                languageId,
+                budget,
+                ...(targetFile !== undefined ? { targetFile } : {}),
+                projectRoot,
+              },
+              onUnopened,
+            );
             if (outcome.status === "ok") {
               results.push({ typeName, status: "ok", shape: outcome.shape });
             } else if (outcome.status === "ambiguous") {
@@ -624,15 +713,52 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
               results.push({ typeName, status: "not-found" });
             }
           } catch (err) {
+            const errorCode = errorCodeOf(err);
             results.push({
               typeName,
               status: "error",
               message: err instanceof Error ? err.message : String(err),
+              ...(errorCode !== undefined ? { errorCode } : {}),
             });
           }
         }
         return results;
       });
+      if (languageId === "csharp" && unopenedCollaborators.size > 0 && retryIndices.size > 0) {
+        await ensureOpenAndSync(projectRoot, languageId, [...unopenedCollaborators]);
+        await pool.withRead(projectRoot, languageId, async (handle) => {
+          if (handle.shape === undefined) {
+            throw new Error(`no shape pipeline for ${languageId}`);
+          }
+          for (const i of retryIndices) {
+            const typeName = typeNames[i];
+            try {
+              const outcome = await handle.shape({
+                typeName,
+                languageId,
+                budget,
+                ...(targetFile !== undefined ? { targetFile } : {}),
+                projectRoot,
+              });
+              if (outcome.status === "ok") {
+                items[i] = { typeName, status: "ok", shape: outcome.shape };
+              } else if (outcome.status === "ambiguous") {
+                items[i] = { typeName, status: "ambiguous", candidates: outcome.candidates };
+              } else {
+                items[i] = { typeName, status: "not-found" };
+              }
+            } catch (err) {
+              const errorCode = errorCodeOf(err);
+              items[i] = {
+                typeName,
+                status: "error",
+                message: err instanceof Error ? err.message : String(err),
+                ...(errorCode !== undefined ? { errorCode } : {}),
+              };
+            }
+          }
+        });
+      }
       return { items };
     }
     case "callers": {
@@ -746,7 +872,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         | { file: string; status: "not-found"; message: string }
         | { file: string; status: "unsupported-language"; message: string }
         | { file: string; status: "warming"; languageId: string; projectRoot: string; message: string }
-        | { file: string; status: "error"; message: string };
+        | { file: string; status: "error"; message: string; errorCode?: string };
 
       const results = new Array<OutlineBatchReplyItem>(rawItems.length);
       interface GroupedOutlineItem {
@@ -816,8 +942,14 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           ready = await ensureReady(params, projectRoot, languageId);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          const errorCode = errorCodeOf(err);
           for (const item of group) {
-            results[item.index] = { file: item.rawFile, status: "error", message };
+            results[item.index] = {
+              file: item.rawFile,
+              status: "error",
+              message,
+              ...(errorCode !== undefined ? { errorCode } : {}),
+            };
           }
           continue;
         }
@@ -855,19 +987,27 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   results[item.index] = { file: item.rawFile, status: "not-found", message: outcome.message };
                 }
               } catch (err) {
+                const errorCode = errorCodeOf(err);
                 results[item.index] = {
                   file: item.rawFile,
                   status: "error",
                   message: err instanceof Error ? err.message : String(err),
+                  ...(errorCode !== undefined ? { errorCode } : {}),
                 };
               }
             }
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          const errorCode = errorCodeOf(err);
           for (const item of group) {
             if (results[item.index] === undefined) {
-              results[item.index] = { file: item.rawFile, status: "error", message };
+              results[item.index] = {
+                file: item.rawFile,
+                status: "error",
+                message,
+                ...(errorCode !== undefined ? { errorCode } : {}),
+              };
             }
           }
         }
@@ -928,7 +1068,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         | { target: string; status: "ambiguous"; candidates: unknown[]; message: string }
         | { target: string; status: "unsupported-language"; message: string }
         | { target: string; status: "warming"; languageId: string; projectRoot: string; message: string }
-        | { target: string; status: "error"; message: string };
+        | { target: string; status: "error"; message: string; errorCode?: string };
 
       const results = new Array<BodyBatchReplyItem>(rawItems.length);
       interface GroupedBodyItem {
@@ -1004,8 +1144,14 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           ready = await ensureReady(params, projectRoot, languageId);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          const errorCode = errorCodeOf(err);
           for (const item of group) {
-            results[item.index] = { target: item.targetRaw, status: "error", message };
+            results[item.index] = {
+              target: item.targetRaw,
+              status: "error",
+              message,
+              ...(errorCode !== undefined ? { errorCode } : {}),
+            };
           }
           continue;
         }
@@ -1054,19 +1200,27 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   };
                 }
               } catch (err) {
+                const errorCode = errorCodeOf(err);
                 results[item.index] = {
                   target: item.targetRaw,
                   status: "error",
                   message: err instanceof Error ? err.message : String(err),
+                  ...(errorCode !== undefined ? { errorCode } : {}),
                 };
               }
             }
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          const errorCode = errorCodeOf(err);
           for (const item of group) {
             if (results[item.index] === undefined) {
-              results[item.index] = { target: item.targetRaw, status: "error", message };
+              results[item.index] = {
+                target: item.targetRaw,
+                status: "error",
+                message,
+                ...(errorCode !== undefined ? { errorCode } : {}),
+              };
             }
           }
         }
@@ -1119,22 +1273,46 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       const noReach = params.noReach === true;
       const noCallers = params.noCallers === true;
       const usages = params.usages === true && !noCallers;
+      const packOpts = {
+        file,
+        languageId,
+        projectRoot,
+        workspaceRoot,
+        target: params.target as CallableSpec,
+        budget,
+        maxTypes,
+        maxLines,
+        maxCallers,
+        noShapes,
+        noReach,
+        noCallers,
+        usages,
+      };
+      if (languageId !== "csharp") {
+        return await pool.withRead(projectRoot, languageId, async (handle) =>
+          packWithExtractor(handle, packOpts),
+        );
+      }
+      const unopenedCollaborators = new Set<string>();
+      const firstPass = await pool.withRead(projectRoot, languageId, async (handle) => {
+        const observingHandle: PackHandle = {
+          documentSymbols: (docUri) => handle.documentSymbols(docUri),
+          ...(handle.shape !== undefined
+            ? {
+                shape: (shapeParams) =>
+                  handle.shape!(shapeParams, (collabUri) => unopenedCollaborators.add(collabUri)),
+              }
+            : {}),
+          ...(handle.callers !== undefined ? { callers: (callersParams) => handle.callers!(callersParams) } : {}),
+        };
+        return await packWithExtractor(observingHandle, packOpts);
+      });
+      if (unopenedCollaborators.size === 0) {
+        return firstPass;
+      }
+      await ensureOpenAndSync(projectRoot, languageId, [...unopenedCollaborators]);
       return await pool.withRead(projectRoot, languageId, async (handle) =>
-        packWithExtractor(handle, {
-          file,
-          languageId,
-          projectRoot,
-          workspaceRoot,
-          target: params.target as CallableSpec,
-          budget,
-          maxTypes,
-          maxLines,
-          maxCallers,
-          noShapes,
-          noReach,
-          noCallers,
-          usages,
-        }),
+        packWithExtractor(handle, packOpts),
       );
     }
     case "remediate": {
@@ -1150,7 +1328,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         return { warming: true, languageId, projectRoot };
       }
       const uri = pathToFileURL(file).href;
-      await disk.sync(projectRoot, languageId, [uri]);
+      await ensureOpenAndSync(projectRoot, languageId, [uri]);
       return await pool.withRead(projectRoot, languageId, async (handle) => {
         if (handle.remediate === undefined) {
           return {};
@@ -1178,7 +1356,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         return { warming: true, languageId, projectRoot };
       }
       const uri = pathToFileURL(file).href;
-      await disk.sync(projectRoot, languageId, [uri]);
+      await ensureOpenAndSync(projectRoot, languageId, [uri]);
       const edit = await pool.withRead(projectRoot, languageId, async (handle) => {
         if (handle.qualifyImport === undefined) {
           return undefined;
@@ -1227,10 +1405,17 @@ function handleConnection(socket: net.Socket): void {
         }
       })
       .catch((err: unknown) => {
+        const code =
+          err !== null &&
+          typeof err === "object" &&
+          typeof (err as { code?: unknown }).code === "string" &&
+          (err as { code: string }).code.length > 0
+            ? (err as { code: string }).code
+            : "internal";
         send({
           id: request.id,
           ok: false,
-          error: { code: "internal", message: err instanceof Error ? err.message : String(err) },
+          error: { code, message: err instanceof Error ? err.message : String(err) },
         });
       });
   };

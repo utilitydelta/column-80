@@ -471,10 +471,10 @@ test("P3-F6: c80 status and c80 stop reject unsupported --lang option with exit 
 });
 
 // ---------------------------------------------------------------------------
-// P3-F7: src/cli/commands/shape.ts returns not-found instead of unsupported-language for --lang csharp / bogus
+// P3-F7: src/cli/commands/shape.ts returns unsupported-language for --lang bogus
 // ---------------------------------------------------------------------------
 
-test("P3-F7: c80 shape --lang csharp (in a C# project) and --lang bogus return error.code='unsupported-language'", () => {
+test("P3-F7: c80 shape --lang bogus returns error.code='unsupported-language'", () => {
   const csDir = mkTmpDir("c80p3adv-cs-");
   initGitRepo(csDir);
   fs.writeFileSync(path.join(csDir, "App.csproj"), '<Project Sdk="Microsoft.NET.Sdk"></Project>\n');
@@ -482,14 +482,6 @@ test("P3-F7: c80 shape --lang csharp (in a C# project) and --lang bogus return e
   const rt = mkRuntimeDir("c80p3adv-csrt-");
 
   try {
-    const csLang = runC80(["shape", "Foo", "--lang", "csharp", "--json"], { cwd: csDir, runtimeDir: rt });
-    assert.strictEqual(csLang.status, 2);
-    assert.strictEqual(
-      csLang.json?.error?.code,
-      "unsupported-language",
-      `--lang csharp must return unsupported-language (matching --file Foo.cs), got ${JSON.stringify(csLang.json?.error)}`,
-    );
-
     const bogusLang = runC80(["shape", "Foo", "--lang", "bogus", "--json"], { cwd: csDir, runtimeDir: rt });
     assert.strictEqual(bogusLang.status, 2);
     assert.strictEqual(

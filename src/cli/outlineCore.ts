@@ -17,9 +17,17 @@ import {
   effectiveRangeEndLine0,
   effectiveRangeStartLine0,
   isAnonymousSymbolName,
+  isCSharpDeclaratorKind,
+  isCSharpOperatorKind,
   isImportOrReexportNode,
   mapOutlineSymbolKind,
+  matchCSharpOperatorTokenEnd,
   narrowAnySymbolCursor,
+  parseCSharpDocSymbolWithSource,
+  resolveCSharpDeclaratorContextInLines,
+  skipCSharpStringOrChar,
+  stripCSharpLineComment,
+  stripLeadingCSharpAttributes,
   stripLeadingRustAttributes,
   stripLeadingTsDecorators,
   type DocumentSymbolCapable,
@@ -95,6 +103,7 @@ function isTsLike(languageId: string): boolean {
 
 interface RawSymbolNode {
   name: string;
+  detail?: string;
   kind: number;
   range: { start: { line: number; character: number }; end: { line: number; character: number } };
   selectionRange?: { start: { line: number; character: number }; end: { line: number; character: number } };
@@ -131,6 +140,7 @@ function parseRawSymbolNode(raw: unknown): RawSymbolNode | undefined {
   }
   const obj = raw as {
     name?: unknown;
+    detail?: unknown;
     kind?: unknown;
     range?: unknown;
     selectionRange?: unknown;
@@ -147,6 +157,7 @@ function parseRawSymbolNode(raw: unknown): RawSymbolNode | undefined {
   const selectionRange = asRange(obj.selectionRange);
   return {
     name: obj.name,
+    ...(typeof obj.detail === "string" ? { detail: obj.detail } : {}),
     kind: obj.kind,
     range,
     ...(selectionRange !== undefined ? { selectionRange } : {}),
@@ -398,8 +409,109 @@ function extractBlockDocSummary(
   return fallbackTag;
 }
 
+/** Extract the first non-empty summary line from contiguous C# `///` XML doc
+ *  lines, converting `<see cref="X"/>` / `<seealso>` / `<paramref>` references
+ *  to plain names, splitting `<para>` paragraphs, stripping remaining XML tags,
+ *  and clamping to 240 chars. */
+export function extractCSharpXmlDocSummary(rawDocLines: readonly string[]): string | undefined {
+  if (rawDocLines.length === 0) {
+    return undefined;
+  }
+  const body = rawDocLines
+    .map((line) => line.trim().replace(/^\/\/\/[ \t]?/, ""))
+    .join("\n");
+  const summaryMatch = /<summary(?:\s+[^>]*?)?(?<!\/)>([\s\S]*?)<\/summary>/i.exec(body);
+  if (summaryMatch === null && /<summary\b[^>]*\/>/i.test(body)) {
+    return undefined;
+  }
+  let text = summaryMatch !== null ? summaryMatch[1] : body;
+  text = text
+    .replace(
+      /<(see|seealso)\b([^>]*?)(?<!\/)>([\s\S]*?)<\/\1\s*>/gi,
+      (_full, _tag, attrs: string, inner: string) => {
+        if (inner.trim().length > 0) {
+          return inner;
+        }
+        const cref = /\bcref\s*=\s*["'](?:[A-Z]:)?([^"']+)["']/i.exec(attrs);
+        if (cref !== null) {
+          return cref[1];
+        }
+        const langword = /\blangword\s*=\s*["']([^"']+)["']/i.exec(attrs);
+        return langword !== null ? langword[1] : "";
+      },
+    )
+    .replace(/<(?:see|seealso)\b[^>]*\bcref\s*=\s*["'](?:[A-Z]:)?([^"']+)["'][^>]*\/>/gi, "$1")
+    .replace(/<(?:see|seealso)\b[^>]*\blangword\s*=\s*["']([^"']+)["'][^>]*\/>/gi, "$1")
+    .replace(/<(?:paramref|typeparamref)\b[^>]*\bname\s*=\s*["']([^"']+)["'][^>]*\/?>/gi, "$1")
+    .replace(/<\/?para\b[^>]*>/gi, "\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+
+  for (const line of text.split("\n")) {
+    const candidate = clampDocSummary(line);
+    if (candidate !== undefined) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+/** Find the first top-level `=>` expression-body operator in a C# declaration
+ *  (outside strings, verbatim/raw/interpolated literals, comments, `operator <`,
+ *  parens, brackets, angles, and braces), or -1. */
+export function findCSharpTopLevelArrow(text: string): number {
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  let brace = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    const strEnd = skipCSharpStringOrChar(text, i);
+    if (strEnd >= 0) {
+      i = strEnd - 1;
+      continue;
+    }
+    const atTop = paren === 0 && bracket === 0 && angle === 0 && brace === 0;
+    if (atTop) {
+      const opEnd = matchCSharpOperatorTokenEnd(text, i);
+      if (opEnd > i) {
+        i = opEnd - 1;
+        continue;
+      }
+      if (ch === "=" && next === ">") {
+        return i;
+      }
+    }
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (ch === "<" && paren === 0 && bracket === 0 && brace === 0) angle += 1;
+    else if (ch === ">" && angle > 0 && text[i - 1] !== "=") angle -= 1;
+    else if (ch === "{") brace += 1;
+    else if (ch === "}" && brace > 0) brace -= 1;
+  }
+  return -1;
+}
+
 /** Extract the first non-empty summary line of the attached doc comment for a
- *  declaration (including Python triple-quoted body docstrings and Rust/Go/TS
+ *  declaration (including Python triple-quoted body docstrings and Rust/Go/TS/C#
  *  header comments across multi-line attributes/decorators). */
 export function extractAttachedDocSummary(
   lines: readonly string[],
@@ -512,6 +624,17 @@ export function extractAttachedDocSummary(
       i++;
     }
     return undefined;
+  }
+
+  if (languageId === "csharp") {
+    const xmlLines: string[] = [];
+    for (let i = triviaStart0; i < defLine0; i++) {
+      const trimmed = lines[i].trim();
+      if (/^\/\/\/(?!\/)/.test(trimmed)) {
+        xmlLines.push(lines[i]);
+      }
+    }
+    return extractCSharpXmlDocSummary(xmlLines);
   }
 
   return undefined;
@@ -664,6 +787,9 @@ function isInlineTypeBrace(rawChunk: string, braceIdx: number, languageId: strin
 }
 
 function stripTrailingLineComment(line: string, languageId: string): string {
+  if (languageId === "csharp") {
+    return stripCSharpLineComment(line);
+  }
   const isPython = languageId === "python";
   const isRust = languageId === "rust";
   const allowBacktick = isTsLike(languageId) || languageId === "go";
@@ -698,6 +824,40 @@ function stripTrailingLineComment(line: string, languageId: string): string {
     }
   }
   return line;
+}
+
+/** Find the first top-level `{` in a C# declaration line outside strings,
+ *  comments, parenthesized expressions, and `[Attribute(...)]` brackets. */
+function findCSharpTopLevelOpenBrace(text: string): number {
+  let paren = 0;
+  let bracket = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    const strEnd = skipCSharpStringOrChar(text, i);
+    if (strEnd >= 0) {
+      i = strEnd - 1;
+      continue;
+    }
+    if (paren === 0 && bracket === 0 && ch === "{") {
+      return i;
+    }
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+  }
+  return -1;
 }
 
 /** Extract a compact single-line declaration signature from disk lines,
@@ -756,10 +916,25 @@ export function extractCompactSignature(
   }
 
   // Non-container leaf declarations (`type`, `constant`, `variable`, `field`).
-  if (kind === "type" || kind === "constant" || kind === "variable" || kind === "field" || kind === "other") {
-    const rawLine = stripTrailingLineComment(lines[defLine0], languageId);
+  // C# operators (`kind === "other"` with `\boperator\b`) route through the
+  // multi-line header scanner below so multi-line parameter lists stay intact.
+  const isCSharpOperator =
+    languageId === "csharp" &&
+    kind === "other" &&
+    (/\boperator\b/.test(fallbackName) || /\boperator\b/.test(lines[defLine0] ?? ""));
+  if (
+    !isCSharpOperator &&
+    (kind === "type" || kind === "constant" || kind === "variable" || kind === "field" || kind === "other")
+  ) {
+    let rawLine = stripTrailingLineComment(lines[defLine0], languageId);
+    if (languageId === "csharp") {
+      const arrowIdx = findCSharpTopLevelArrow(rawLine);
+      if (arrowIdx >= 0) {
+        rawLine = rawLine.slice(0, arrowIdx);
+      }
+    }
     if (endLine0 > defLine0) {
-      const openBrace = rawLine.indexOf("{");
+      const openBrace = languageId === "csharp" ? findCSharpTopLevelOpenBrace(rawLine) : rawLine.indexOf("{");
       if (openBrace >= 0) {
         return collapseSignatureWhitespace(rawLine.slice(0, openBrace)) || fallbackName;
       }
@@ -806,7 +981,13 @@ export function extractCompactSignature(
       i = skipBlockComment(rawChunk, i, languageId === "rust");
       continue;
     }
-    if (ch === '"' || ch === "'" || (ch === "`" && (tsLike || languageId === "go"))) {
+    if (languageId === "csharp") {
+      const strEnd = skipCSharpStringOrChar(rawChunk, i);
+      if (strEnd >= 0) {
+        i = strEnd - 1;
+        continue;
+      }
+    } else if (ch === '"' || ch === "'" || (ch === "`" && (tsLike || languageId === "go"))) {
       // Avoid mistaking Rust lifetime `'a` for a char literal.
       if (ch === "'" && languageId === "rust") {
         const charLit = RUST_CHAR_LIT_RE.exec(rawChunk.slice(i, i + 16));
@@ -821,7 +1002,19 @@ export function extractCompactSignature(
 
     const atTop = paren === 0 && bracket === 0 && angle === 0 && brace === 0;
 
+    if (atTop && languageId === "csharp") {
+      const opEnd = matchCSharpOperatorTokenEnd(rawChunk, i);
+      if (opEnd > i) {
+        i = opEnd - 1;
+        continue;
+      }
+    }
+
     if (atTop && ch === "=" && next === ">") {
+      if (languageId === "csharp" && !isContainer) {
+        stopIdx = i;
+        break;
+      }
       if (tsLike && !isContainer && (seenAssign || isTsDefaultArrow)) {
         stopIdx = i + 2;
         break;
@@ -925,9 +1118,71 @@ function rustImplTraitName(rawName: string): string | undefined {
   return containerAliasesFor(forMatch[1]).primary;
 }
 
+const CS_MODIFIER_KEYWORDS = new Set([
+  "public",
+  "protected",
+  "internal",
+  "private",
+  "file",
+  "static",
+  "readonly",
+  "sealed",
+  "abstract",
+  "virtual",
+  "override",
+  "new",
+  "partial",
+  "unsafe",
+  "extern",
+  "async",
+  "volatile",
+  "const",
+  "required",
+  "ref",
+  "scoped",
+]);
+
+/** Decide C# `--exported` visibility from leading declaration modifiers and
+ *  parent container kind: `public`, `protected`, and `protected internal` (plus
+ *  implicit interface/enum members) are exported; `private`, `internal`,
+ *  `private protected`, C# 11 `file`-scoped types, and implicit-`internal`
+ *  top-level types are not. */
+export function isCSharpExported(
+  headLine: string,
+  parent?: { kind: OutlineSymbolKind; exported: boolean },
+): boolean {
+  if (parent !== undefined && !parent.exported) {
+    return false;
+  }
+  const stripped = stripLeadingCSharpAttributes(headLine);
+  const mods = new Set<string>();
+  let rest = stripped;
+  for (;;) {
+    const m = /^([a-z]+)(?=\s|$)/.exec(rest);
+    if (m === null || !CS_MODIFIER_KEYWORDS.has(m[1])) {
+      break;
+    }
+    mods.add(m[1]);
+    rest = rest.slice(m[0].length).trimStart();
+  }
+  if (mods.has("file") || mods.has("private")) {
+    return false;
+  }
+  if (mods.has("public") || mods.has("protected")) {
+    return true;
+  }
+  if (mods.has("internal")) {
+    return false;
+  }
+  return parent !== undefined && (parent.kind === "interface" || parent.kind === "enum");
+}
+
 interface BuiltOutlineNode {
   sym: OutlineSymbol;
   rawName: string;
+  csTypeParams?: string;
+  csParamList?: string;
+  isCsOperator?: boolean;
   startChar: number;
   children: BuiltOutlineNode[];
 }
@@ -1010,6 +1265,10 @@ function computeExportedFlag(opts: {
     return !name.startsWith("_");
   }
 
+  if (languageId === "csharp") {
+    return isCSharpExported(headLine, parent);
+  }
+
   return true;
 }
 
@@ -1066,7 +1325,9 @@ export async function outlineWithExtractor(
     return { status: "not-found", message: `file not found: ${params.file}` };
   }
 
-  const normalized = rawText.replace(/\r\n/g, "\n");
+  const hasBom = rawText.startsWith("\uFEFF");
+  const adjustLine0Char = (line0: number, ch: number): number => (hasBom && line0 === 0 ? Math.max(0, ch - 1) : ch);
+  const normalized = (hasBom ? rawText.slice(1) : rawText).replace(/\r\n/g, "\n");
   const lines = normalized.endsWith("\n")
     ? normalized.slice(0, -1).split("\n")
     : normalized.length === 0
@@ -1123,6 +1384,18 @@ export async function outlineWithExtractor(
         continue;
       }
 
+      // Unwrap C# `SymbolKind.Namespace` (LSP 3 / VS Code 2) transparently so
+      // single and nested block namespaces never consume `--depth` levels.
+      if (
+        params.languageId === "csharp" &&
+        ((kindScheme === "lsp" && node.kind === 3) || (kindScheme === "vscode" && node.kind === 2))
+      ) {
+        if (node.children.length > 0) {
+          out.push(...buildNodes(node.children, parent));
+        }
+        continue;
+      }
+
       const effEndLine0 = effectiveRangeEndLine0(node.range);
       const maxIdx = Math.max(0, totalLines - 1);
       const clampedStart0 = effectiveRangeStartLine0(node.range, lines, params.languageId, effEndLine0);
@@ -1130,12 +1403,29 @@ export async function outlineWithExtractor(
 
       let name = node.name.trim();
       let goReceiver: string | undefined;
+      let csTypeParams: string | undefined;
+      let csParamList: string | undefined;
+      let isCsOperator = false;
       if (params.languageId === "go") {
         const recv = parseGoReceiverSymbol(name);
         if (recv !== undefined) {
           goReceiver = recv.receiver;
           name = recv.member;
         }
+      } else if (params.languageId === "csharp") {
+        const parsedCs = parseCSharpDocSymbolWithSource(
+          node.name,
+          node.detail,
+          node.kind,
+          kindScheme,
+          node.range,
+          node.selectionRange,
+          lines,
+        );
+        name = parsedCs.bareName;
+        csTypeParams = parsedCs.typeParams;
+        csParamList = parsedCs.paramList;
+        isCsOperator = isCSharpOperatorKind(node.kind, kindScheme);
       }
 
       const cursor = narrowAnySymbolCursor(
@@ -1145,6 +1435,7 @@ export async function outlineWithExtractor(
           bareName: name,
           range: node.range,
           ...(node.selectionRange !== undefined ? { selectionRange: node.selectionRange } : {}),
+          ...(isCsOperator ? { preserveSelectionRange: true } : {}),
         },
         lines,
         params.languageId,
@@ -1169,17 +1460,46 @@ export async function outlineWithExtractor(
       // When a single-line child (e.g. a field in `pub struct Point { pub x: i32, y: i32 }`
       // or `type Box[T any] struct { Val T }`) shares its line with preceding container
       // syntax, slice to `node.range` columns so visibility and signature belong to the
-      // child alone rather than copying the parent header.
-      const isInlineChild =
-        parent !== undefined &&
-        clampedStart0 === clampedEnd0 &&
-        node.range.start.line === defLine0 &&
-        fullHeadLine.slice(0, node.range.start.character).trim().length > 0;
-      const headLine = isInlineChild
-        ? fullHeadLine
-            .slice(node.range.start.character, node.range.end.line === defLine0 ? node.range.end.character : undefined)
-            .trim()
-        : fullHeadLine;
+      // child alone rather than copying the parent header. On C#, Roslyn anchors
+      // field/const/event ranges at `VariableDeclaratorSyntax`, so walk backward across
+      // wrapped modifiers/generic types and handle brace-initializer multi-declarators.
+      const rangeStartChar = adjustLine0Char(node.range.start.line, node.range.start.character);
+      const rangeEndChar =
+        node.range.end.line === defLine0 ? adjustLine0Char(node.range.end.line, node.range.end.character) : undefined;
+      let isInlineChild = false;
+      let headLine = fullHeadLine;
+      let visibilityLine = fullHeadLine;
+      let effStart0 = clampedStart0;
+      let docAnchorLine0 = defLine0;
+      let csMultiLineHeader: string | undefined;
+      if (
+        params.languageId === "csharp" &&
+        isCSharpDeclaratorKind(node.kind, kindScheme) &&
+        node.range.start.line === defLine0
+      ) {
+        const ctx = resolveCSharpDeclaratorContextInLines(lines, defLine0, rangeStartChar, rangeEndChar);
+        isInlineChild = ctx.isInlineChild;
+        headLine = ctx.headLine;
+        visibilityLine = ctx.visibilityLine;
+        if (!ctx.isInlineChild) {
+          effStart0 = Math.min(clampedStart0, ctx.declStartLine0);
+          docAnchorLine0 = ctx.declStartLine0;
+          if (ctx.declStartLine0 < defLine0) {
+            csMultiLineHeader = ctx.fullHeader;
+          }
+        }
+      } else {
+        const rawIsInlineChild =
+          parent !== undefined &&
+          clampedStart0 === clampedEnd0 &&
+          node.range.start.line === defLine0 &&
+          fullHeadLine.slice(0, rangeStartChar).trim().length > 0;
+        if (rawIsInlineChild) {
+          isInlineChild = true;
+          headLine = fullHeadLine.slice(rangeStartChar, rangeEndChar).trim();
+          visibilityLine = headLine;
+        }
+      }
 
       const kind = mapOutlineSymbolKind({
         lspKind: node.kind,
@@ -1188,12 +1508,15 @@ export async function outlineWithExtractor(
         bareName: name,
         lines,
         defLine0,
-        rangeStartLine0: clampedStart0,
+        rangeStartLine0: effStart0,
         rangeEndLine0: clampedEnd0,
-        selectionChar0: node.selectionRange?.start.character,
+        selectionChar0:
+          node.selectionRange !== undefined
+            ? adjustLine0Char(node.selectionRange.start.line, node.selectionRange.start.character)
+            : undefined,
         languageId: params.languageId,
         parentKind: parent?.kind,
-        ...(isInlineChild ? { headLineOverride: headLine } : {}),
+        ...(isInlineChild || csMultiLineHeader !== undefined ? { headLineOverride: headLine } : {}),
       });
 
       const qualifiedName =
@@ -1214,7 +1537,7 @@ export async function outlineWithExtractor(
               kind,
               name,
               rawName: node.name,
-              headLine,
+              headLine: visibilityLine,
               ...(parent !== undefined ? { parent: { kind: parent.kind, exported: parent.exported } } : {}),
               pyDunderAll,
               tsExplicitExports,
@@ -1223,8 +1546,17 @@ export async function outlineWithExtractor(
 
       const signature = isInlineChild
         ? extractCompactSignature([headLine], 0, 0, kind, params.languageId, name)
-        : extractCompactSignature(lines, defLine0, clampedEnd0, kind, params.languageId, name);
-      const doc = isInlineChild ? undefined : extractAttachedDocSummary(lines, defLine0, clampedEnd0, params.languageId);
+        : csMultiLineHeader !== undefined
+          ? extractCompactSignature(
+              clampedEnd0 > defLine0 ? [csMultiLineHeader, ""] : [csMultiLineHeader],
+              0,
+              clampedEnd0 > defLine0 ? 1 : 0,
+              kind,
+              params.languageId,
+              name,
+            )
+          : extractCompactSignature(lines, defLine0, clampedEnd0, kind, params.languageId, name);
+      const doc = isInlineChild ? undefined : extractAttachedDocSummary(lines, docAnchorLine0, clampedEnd0, params.languageId);
 
       let children: BuiltOutlineNode[] = [];
       if (OUTLINE_CONTAINER_KINDS.has(kind) && node.children.length > 0) {
@@ -1252,15 +1584,57 @@ export async function outlineWithExtractor(
         qualifiedName,
         kind,
         signature,
-        startLine: clampedStart0 + 1,
+        startLine: effStart0 + 1,
         endLine: clampedEnd0 + 1,
         defLine: defLine0 + 1,
         exported,
         ...(doc !== undefined ? { doc } : {}),
       };
 
-      const startChar = node.range.start.line === clampedStart0 ? node.range.start.character : 0;
-      out.push({ sym, rawName: node.name, startChar, children });
+      const startChar = node.range.start.line === effStart0 ? node.range.start.character : 0;
+      out.push({
+        sym,
+        rawName: node.name,
+        ...(csTypeParams !== undefined ? { csTypeParams } : {}),
+        ...(csParamList !== undefined ? { csParamList } : {}),
+        ...(isCsOperator ? { isCsOperator: true } : {}),
+        startChar,
+        children,
+      });
+    }
+
+    // Disambiguate overloaded C# callable and operator siblings by appending
+    // their normalized parameter list (plus generic type parameters when two
+    // siblings collide on `bareName + paramList`, e.g. `Create<T>()` vs `Create()`)
+    // so every outline `qualifiedName` round-trips cleanly into `body`/`callers`.
+    if (params.languageId === "csharp") {
+      const isDisambiguatable = (entry: BuiltOutlineNode): boolean =>
+        entry.csParamList !== undefined &&
+        (entry.sym.kind === "method" ||
+          entry.sym.kind === "constructor" ||
+          entry.sym.kind === "function" ||
+          (entry.sym.kind === "other" && (entry.isCsOperator === true || /\boperator\b/.test(entry.sym.name))));
+
+      const nameCounts = new Map<string, number>();
+      const nameParamCounts = new Map<string, number>();
+      for (const entry of out) {
+        if (!isDisambiguatable(entry)) {
+          continue;
+        }
+        nameCounts.set(entry.sym.name, (nameCounts.get(entry.sym.name) ?? 0) + 1);
+        const npKey = `${entry.sym.name}\u0000${entry.csParamList}`;
+        nameParamCounts.set(npKey, (nameParamCounts.get(npKey) ?? 0) + 1);
+      }
+      for (const entry of out) {
+        if (!isDisambiguatable(entry)) {
+          continue;
+        }
+        if ((nameCounts.get(entry.sym.name) ?? 0) > 1) {
+          const npKey = `${entry.sym.name}\u0000${entry.csParamList}`;
+          const tp = (nameParamCounts.get(npKey) ?? 0) > 1 ? (entry.csTypeParams ?? "") : "";
+          entry.sym.qualifiedName = `${entry.sym.qualifiedName}${tp}${entry.csParamList}`;
+        }
+      }
     }
 
     // Normalize sibling order to source declaration order so servers that return

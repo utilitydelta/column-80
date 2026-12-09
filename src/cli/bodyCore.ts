@@ -212,7 +212,7 @@ export async function bodyWithExtractor(
     return { status: "not-found", message: `file not found: ${params.file}` };
   }
 
-  const normalized = rawText.replace(/\r\n/g, "\n");
+  const normalized = rawText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   const lines = normalized.endsWith("\n")
     ? normalized.slice(0, -1).split("\n")
     : normalized.length === 0

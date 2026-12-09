@@ -19,8 +19,9 @@
  *    (the custom Roslyn protocol; --autoLoadProjects alone does nothing);
  *  - incremental didChange sync is MANDATORY (full-text replacement corrupts the
  *    server's view), so applyEdit sends a single ranged change;
- *  - server->client workspace/configuration is answered with an array of nulls,
- *    every other server->client request with null;
+ *  - server->client workspace/configuration is answered with an array of nulls
+ *    (or `false` for Roslyn automatic-restore keys when `disableAutomaticRestore`
+ *    is enabled), every other server->client request with null;
  *  - readiness is the workspace/projectInitializationComplete notification.
  */
 
@@ -30,6 +31,15 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
+import {
+  type CallHierarchyCapable,
+  type CallHierarchyIncomingCall,
+  type CallHierarchyItem,
+  callHierarchyClientCapabilities,
+  hasCallHierarchyCapability,
+  parseCallHierarchyItems,
+  parseIncomingCalls,
+} from "./callHierarchyLsp";
 import {
   CompletionMember,
   DefinitionLocation,
@@ -98,7 +108,39 @@ interface LspMessage {
   error?: unknown;
 }
 
-export class CsLspExtractor implements SurfaceExtractor {
+export interface CsLspStartOptions {
+  projectRoot: string;
+  // One project path or file:// URI, or several — used when opening via `project/open`.
+  csproj?: string | string[];
+  // Solution (.slnx or .sln) path or file:// URI — takes precedence over `csproj` via `solution/open`.
+  solution?: string;
+  // Path to Microsoft.CodeAnalysis.LanguageServer.dll (launched via `dotnetBin ?? "dotnet"`).
+  serverDll?: string;
+  // Path to a native executable apphost (e.g. `roslyn-language-server` or extension apphost).
+  serverBin?: string;
+  // Optional `dotnet` host binary path when launching `serverDll` (defaults to `"dotnet"`).
+  dotnetBin?: string;
+  // When true (default, backward-compatible for standalone/live-test callers),
+  // read queries lazily open unopened URIs from disk. When false (daemon pool),
+  // read queries never emit `textDocument/didOpen` or `textDocument/didChange`.
+  lazyOpen?: boolean;
+  // When true, answer Roslyn's `workspace/configuration` query for automatic
+  // restore (`projects.dotnet_enable_automatic_restore`) with `false` so
+  // opening a NuGet-referencing workspace never triggers an implicit network
+  // restore or writes a failed `obj/project.assets.json`. Defaults to `false`.
+  disableAutomaticRestore?: boolean;
+  // When true, isolate the spawned Roslyn child with an ephemeral `<clear />`
+  // `NuGet.Config` inside `logDir` and cleared `RestoreSources` / `NuGetAudit`
+  // env vars so design-time MSBuild/NuGet restore can resolve only local SDK
+  // targeting packs and can never issue outbound HTTP requests (even for
+  // non-local TFMs or custom repo/user `NuGet.Config` feeds). Defaults to `false`.
+  offlineNugetRestore?: boolean;
+  // Optional parent directory for the ephemeral `cs-lsp-log-*` directory
+  // (defaults to `os.tmpdir()`).
+  logRoot?: string;
+}
+
+export class CsLspExtractor implements SurfaceExtractor, CallHierarchyCapable {
   private nextId = 0;
   private readonly pending = new Map<number, PendingRequest>();
   private buffer = Buffer.alloc(0);
@@ -107,16 +149,31 @@ export class CsLspExtractor implements SurfaceExtractor {
   // the cursor and incremental didChange can diff against the prior buffer.
   private readonly texts = new Map<string, string>();
   private projectInitialized = false;
+  private projectInitializedAt: number | undefined;
+  private readonly activeRestoreTokens = new Set<string>();
+  private callHierarchySupported = false;
   // Set once the process dies or errors; every pending and future request then
   // rejects with it instead of hanging.
   private dead: Error | undefined;
   private readonly logDir: string;
+  private readonly lazyOpen: boolean;
+  private readonly ownsLogDir: boolean;
+  private readonly disableAutomaticRestore: boolean;
+  private readonly offlineNugetRestore: boolean;
 
   private constructor(
     private readonly proc: ChildProcessWithoutNullStreams,
     logDir: string,
+    lazyOpen = true,
+    ownsLogDir = false,
+    disableAutomaticRestore = false,
+    offlineNugetRestore = false,
   ) {
     this.logDir = logDir;
+    this.lazyOpen = lazyOpen;
+    this.ownsLogDir = ownsLogDir;
+    this.disableAutomaticRestore = disableAutomaticRestore;
+    this.offlineNugetRestore = offlineNugetRestore;
     proc.stdout.on("data", (chunk: Buffer) => this.onData(chunk));
     proc.stderr.on("data", () => {}); // Roslyn logs to stderr; not the oracle's concern
     proc.stdin?.on?.("error", (err) => this.failAll(new Error(`roslyn LS stdin error: ${err.message}`)));
@@ -138,67 +195,129 @@ export class CsLspExtractor implements SurfaceExtractor {
     this.pending.clear();
   }
 
-  static async start(opts: {
-    projectRoot: string;
-    // One project file:// URI, or several — a cross-project fixture (a caller
-    // referencing a type defined in a sibling project) needs BOTH loaded, since
-    // workspace/symbol only indexes the projects that were opened.
-    csproj: string | string[];
-    serverDll: string;
-  }): Promise<CsLspExtractor> {
-    const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "cs-lsp-log-"));
-    const proc = spawn(
-      "dotnet",
-      [opts.serverDll, "--stdio", "--logLevel", "Warning", "--extensionLogDirectory", logDir],
-      { cwd: opts.projectRoot, stdio: ["pipe", "pipe", "pipe"] },
-    );
-    const client = new CsLspExtractor(proc, logDir);
-    const rootUri = pathToUri(opts.projectRoot);
-    await client.request("initialize", {
-      processId: process.pid,
-      rootUri,
-      workspaceFolders: [{ uri: rootUri, name: "cs-extraction" }],
-      capabilities: {
-        window: { workDoneProgress: true },
-        workspace: { configuration: true, workspaceFolders: true },
-        textDocument: {
-          completion: {
-            completionItem: {
-              snippetSupport: false,
-              // PLAINTEXT only. The signature rides `documentation`, whose
-              // FIRST LINE is the signature — but only in the plaintext form
-              // Roslyn returns when markdown is not offered.
-              // Advertising markdown makes Roslyn fence the documentation
-              // (```csharp\n<sig>\n```\n<prose>), which buries the signature
-              // behind the fence line; plaintext keeps it on line one, matching
-              // the captured contract and the product (vscode-command) path.
-              documentationFormat: ["plaintext"],
-              // The signature/doc are filled on completionItem/resolve; advertise
-              // both fields as resolvable so Roslyn defers them lazily.
-              resolveSupport: { properties: ["documentation", "detail"] },
+  static async start(opts: CsLspStartOptions): Promise<CsLspExtractor> {
+    const hasServerBin = typeof opts.serverBin === "string" && opts.serverBin.length > 0;
+    const hasServerDll = typeof opts.serverDll === "string" && opts.serverDll.length > 0;
+    if (!hasServerBin && !hasServerDll) {
+      throw new Error("CsLspExtractor.start requires serverBin or serverDll");
+    }
+    const hasSolution = typeof opts.solution === "string" && opts.solution.length > 0;
+    const rawProjects =
+      opts.csproj === undefined
+        ? []
+        : (Array.isArray(opts.csproj) ? opts.csproj : [opts.csproj]).filter(
+            (p): p is string => typeof p === "string" && p.length > 0,
+          );
+    if (!hasSolution && rawProjects.length === 0) {
+      throw new Error("CsLspExtractor.start requires solution or csproj");
+    }
+
+    const hasLogRoot = typeof opts.logRoot === "string" && opts.logRoot.length > 0;
+    const logBase = hasLogRoot ? opts.logRoot! : os.tmpdir();
+    if (hasLogRoot) {
+      fs.mkdirSync(logBase, { recursive: true });
+    }
+    const logDir = fs.mkdtempSync(path.join(logBase, "cs-lsp-log-"));
+    let client: CsLspExtractor | undefined;
+    try {
+      let spawnEnv: NodeJS.ProcessEnv | undefined;
+      if (opts.offlineNugetRestore === true) {
+        // Place the empty NuGet config inside `logDir` so `dispose()` removes it
+        // automatically alongside Roslyn logs (RAII cleanup, zero extra temp dirs).
+        const offlineNugetConfig = path.join(logDir, "offline.nuget.config");
+        fs.writeFileSync(
+          offlineNugetConfig,
+          '<?xml version="1.0" encoding="utf-8"?>\n<configuration>\n  <packageSources>\n    <clear />\n  </packageSources>\n</configuration>\n',
+          "utf8",
+        );
+        spawnEnv = buildOfflineRestoreEnv(process.env, offlineNugetConfig);
+      }
+      const commonArgs = ["--stdio", "--logLevel", "Warning", "--extensionLogDirectory", logDir];
+      const spawnOpts = {
+        cwd: opts.projectRoot,
+        stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
+        ...(spawnEnv !== undefined ? { env: spawnEnv } : {}),
+      };
+      const proc = hasServerBin
+        ? spawn(opts.serverBin!, commonArgs, spawnOpts)
+        : spawn(opts.dotnetBin ?? "dotnet", [opts.serverDll!, ...commonArgs], spawnOpts);
+      client = new CsLspExtractor(
+        proc,
+        logDir,
+        opts.lazyOpen ?? true,
+        true,
+        opts.disableAutomaticRestore ?? false,
+        opts.offlineNugetRestore ?? false,
+      );
+      const rootUri = pathToUri(opts.projectRoot);
+      const initResult = await client.request("initialize", {
+        processId: process.pid,
+        rootUri,
+        workspaceFolders: [{ uri: rootUri, name: "cs-extraction" }],
+        capabilities: {
+          window: { workDoneProgress: true },
+          workspace: {
+            configuration: true,
+            workspaceFolders: true,
+            didChangeWatchedFiles: { dynamicRegistration: true },
+          },
+          textDocument: {
+            completion: {
+              completionItem: {
+                snippetSupport: false,
+                // PLAINTEXT only. The signature rides `documentation`, whose
+                // FIRST LINE is the signature — but only in the plaintext form
+                // Roslyn returns when markdown is not offered.
+                // Advertising markdown makes Roslyn fence the documentation
+                // (```csharp\n<sig>\n```\n<prose>), which buries the signature
+                // behind the fence line; plaintext keeps it on line one, matching
+                // the captured contract and the product (vscode-command) path.
+                documentationFormat: ["plaintext"],
+                // The signature/doc are filled on completionItem/resolve; advertise
+                // both fields as resolvable so Roslyn defers them lazily.
+                resolveSupport: { properties: ["documentation", "detail"] },
+              },
+            },
+            hover: { contentFormat: ["markdown", "plaintext"] },
+            // No linkSupport: Roslyn then returns a plain Location whose range is
+            // the type-name span already (the definition primitive still handles a
+            // LocationLink defensively).
+            definition: {},
+            references: {},
+            documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+            callHierarchy: callHierarchyClientCapabilities(),
+            codeAction: {
+              codeActionLiteralSupport: { codeActionKind: { valueSet: ["quickfix"] } },
+              resolveSupport: { properties: ["edit"] },
             },
           },
-          hover: { contentFormat: ["markdown", "plaintext"] },
-          // No linkSupport: Roslyn then returns a plain Location whose range is
-          // the type-name span already (the definition primitive still handles a
-          // LocationLink defensively).
-          definition: {},
-          references: {},
-          documentSymbol: { hierarchicalDocumentSymbolSupport: true },
-          codeAction: {
-            codeActionLiteralSupport: { codeActionKind: { valueSet: ["quickfix"] } },
-            resolveSupport: { properties: ["edit"] },
-          },
         },
-      },
-    });
-    client.notify("initialized", {});
-    // The custom Roslyn protocol: tell the server which projects to load. A
-    // cross-project fixture passes several so the referenced project is indexed
-    // for workspace/symbol too, not just the entry project.
-    const projects = Array.isArray(opts.csproj) ? opts.csproj : [opts.csproj];
-    client.notify("project/open", { projects });
-    return client;
+      });
+      client.callHierarchySupported = hasCallHierarchyCapability(
+        (initResult as { capabilities?: unknown } | null)?.capabilities,
+      );
+      client.notify("initialized", {});
+      // Explicit workspace loading owns project discovery (`--autoLoadProjects`
+      // is never passed): prefer `solution/open` when a solution is supplied,
+      // otherwise open the explicit `.csproj` list via `project/open`.
+      if (hasSolution) {
+        client.notify("solution/open", { solution: toFileUri(opts.solution!) });
+      } else {
+        client.notify("project/open", { projects: rawProjects.map(toFileUri) });
+      }
+      return client;
+    } catch (err) {
+      if (client !== undefined) {
+        client.dispose();
+      } else {
+        try {
+          fs.rmSync(logDir, { recursive: true, force: true });
+        } catch {
+          // best-effort log cleanup
+        }
+      }
+      throw err;
+    }
   }
 
   /** Push `text` as this document's buffer, opening it if it is not open yet.
@@ -301,6 +420,169 @@ export class CsLspExtractor implements SurfaceExtractor {
     this.notify("workspace/didChangeWatchedFiles", { changes });
   }
 
+  /** Send `workspace/didChangeWatchedFiles` and settle Roslyn's workspace view
+   *  under the caller's exclusive write lock so the immediately following query
+   *  sees edited, created, and deleted unopened `.cs` files without races.
+   *
+   *  Roslyn debounces `workspace/didChangeWatchedFiles` (~200-250ms) and updates
+   *  its project graph / `workspace/symbol` index asynchronously for creates
+   *  (~500-700ms) and deletes (~1200ms). For edited unopened files, a synchronous
+   *  transient `didOpen` + `didClose` refreshes Roslyn's `FileTextLoader` immediately
+   *  (~10-15ms) without leaving the document tracked; creates and deletes wait on
+   *  bounded LSP visibility probes sharing one `timeoutMs` deadline. */
+  async notifyWatchedFilesAndSettle(
+    changes: Array<{ uri: string; type: 1 | 2 | 3 }>,
+    timeoutMs = 2500,
+  ): Promise<void> {
+    if (changes.length === 0 || this.dead !== undefined) {
+      return;
+    }
+    this.notifyWatchedFiles(changes);
+
+    const created: string[] = [];
+    const changed: string[] = [];
+    const deleted: string[] = [];
+    const seen = new Set<string>();
+    for (const change of changes) {
+      const key = `${change.type}\u0000${change.uri}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      if (change.type === 1) {
+        created.push(change.uri);
+      } else if (change.type === 2) {
+        changed.push(change.uri);
+      } else if (change.type === 3) {
+        deleted.push(change.uri);
+      }
+    }
+
+    const deadline = Date.now() + timeoutMs;
+
+    // Edited unopened files: flush Roslyn's cached document text immediately via
+    // a synchronous transient open+close (strictly skipped for already-open URIs
+    // because a duplicate didOpen aborts Roslyn).
+    const TRANSIENT_REFRESH_CAP = 64;
+    if (changed.length > 0 && changed.length <= TRANSIENT_REFRESH_CAP) {
+      for (const uri of changed) {
+        if (this.dead !== undefined) {
+          return;
+        }
+        if (this.versions.has(uri) || !uri.startsWith("file:")) {
+          continue;
+        }
+        let text: string;
+        try {
+          text = fs.readFileSync(fileURLToPath(uri), "utf8");
+        } catch {
+          continue;
+        }
+        this.notify("textDocument/didOpen", {
+          textDocument: { uri, languageId: "csharp", version: 1, text },
+        });
+        this.notify("textDocument/didClose", { textDocument: { uri } });
+      }
+    } else if (changed.length > TRANSIENT_REFRESH_CAP) {
+      const wait = Math.min(350, Math.max(0, deadline - Date.now()));
+      if (wait > 0) {
+        await delay(wait);
+      }
+    }
+
+    // Newly created files: probe type-bearing files first via `workspace/symbol`
+    // so genuine type-less files (e.g. top-level statements or attribute-only
+    // files) cannot starve type-bearing files in the same batch.
+    const createdWithType: Array<{ uri: string; probeName: string }> = [];
+    const createdTypeless: string[] = [];
+    for (const uri of created) {
+      if (!uri.startsWith("file:")) {
+        continue;
+      }
+      let diskText: string;
+      try {
+        diskText = fs.readFileSync(fileURLToPath(uri), "utf8");
+      } catch {
+        continue;
+      }
+      const probeName = firstCsTypeDeclName(diskText);
+      if (probeName !== undefined) {
+        createdWithType.push({ uri, probeName });
+      } else {
+        createdTypeless.push(uri);
+      }
+    }
+
+    for (const { uri, probeName } of createdWithType) {
+      if (this.dead !== undefined || Date.now() >= deadline) {
+        return;
+      }
+      while (this.dead === undefined && Date.now() < deadline) {
+        try {
+          const raw = await this.workspaceSymbols(probeName);
+          const hits = Array.isArray(raw) ? (raw as Array<{ location?: { uri?: unknown } }>) : [];
+          if (hits.some((h) => typeof h.location?.uri === "string" && sameFileUri(h.location.uri, uri))) {
+            break;
+          }
+        } catch {
+          break;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          break;
+        }
+        await delay(Math.min(50, remaining));
+      }
+    }
+
+    for (const uri of createdTypeless) {
+      if (this.dead !== undefined || Date.now() >= deadline) {
+        return;
+      }
+      const fileDeadline = Math.min(deadline, Date.now() + 700);
+      while (this.dead === undefined && Date.now() < fileDeadline) {
+        try {
+          const syms = await this.request("textDocument/documentSymbol", { textDocument: { uri } });
+          if (Array.isArray(syms) && syms.length > 0) {
+            break;
+          }
+        } catch {
+          break;
+        }
+        const remaining = fileDeadline - Date.now();
+        if (remaining <= 0) {
+          break;
+        }
+        await delay(Math.min(50, remaining));
+      }
+    }
+
+    // Deleted files: wait until Roslyn drops the removed document from its workspace.
+    for (const uri of deleted) {
+      if (this.dead !== undefined || Date.now() >= deadline) {
+        return;
+      }
+      if (!uri.startsWith("file:")) {
+        continue;
+      }
+      while (this.dead === undefined && Date.now() < deadline) {
+        try {
+          const syms = await this.request("textDocument/documentSymbol", { textDocument: { uri } });
+          if (!Array.isArray(syms) || syms.length === 0) {
+            break;
+          }
+        } catch {
+          break;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          break;
+        }
+        await delay(Math.min(50, remaining));
+      }
+    }
+  }
+
   async whenReady(timeoutMs = 120_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -308,29 +590,51 @@ export class CsLspExtractor implements SurfaceExtractor {
         throw this.dead;
       }
       if (this.projectInitialized) {
-        return;
+        if (!this.offlineNugetRestore || this.disableAutomaticRestore) {
+          return;
+        }
+        // Roslyn starts local targeting-pack `Restore` ~15ms AFTER emitting
+        // `workspace/projectInitializationComplete`. Wait a short grace window
+        // to observe the `$/progress` begin, then wait until active restore
+        // finishes (bounded) so `obj/project.assets.json` is written before
+        // subsequent `dotnet build --no-restore` calls run.
+        const initAt = this.projectInitializedAt ?? Date.now();
+        const restoreCap = Math.min(deadline, initAt + 15_000);
+        const now = Date.now();
+        if (now >= restoreCap || (now - initAt >= 80 && this.activeRestoreTokens.size === 0)) {
+          return;
+        }
       }
       if (Date.now() > deadline) {
         throw new Error("roslyn LS did not finish project initialization before the timeout");
       }
-      await delay(150);
+      await delay(this.projectInitialized ? 50 : 150);
     }
   }
 
   async completeMembers(cursor: SourceCursor): Promise<CompletionMember[]> {
-    this.ensureOpen(cursor.uri);
+    if (this.lazyOpen) {
+      this.ensureOpen(cursor.uri);
+    }
     // Member-site gate (the tsExtractor pattern): the LS returns the in-scope
     // world at a non-member position, so proceed only when the text before the
     // cursor is an identifier-dot shape. `[]` is the honest "no members". NOTE:
     // the regex is not itself string/comment/float-safe (a `.` inside a string,
     // a `1.` float), so it leans on the upstream fimMemberSite gate and on the
     // LS returning empty inside strings/comments; a standalone hardening is
-    // deferred.
-    const line = (this.texts.get(cursor.uri)?.split("\n")[cursor.line] ?? "").slice(0, cursor.character);
-    if (!/\.[A-Za-z0-9_$]*$/.test(line)) {
+    // deferred. When `lazyOpen === false` and the buffer is not locally open,
+    // pass the query directly rather than silently short-circuiting.
+    const storedText = this.texts.get(cursor.uri);
+    let triggerChar: string | undefined;
+    if (storedText !== undefined) {
+      const line = (storedText.split("\n")[cursor.line] ?? "").slice(0, cursor.character);
+      if (!/\.[A-Za-z0-9_$]*$/.test(line)) {
+        return [];
+      }
+      triggerChar = line.endsWith(".") ? "." : undefined;
+    } else if (this.lazyOpen) {
       return [];
     }
-    const triggerChar = line.endsWith(".") ? "." : undefined;
     for (let attempt = 0; attempt <= COMPLETION_RETRIES; attempt++) {
       const members = await this.completeOnce(cursor, triggerChar);
       if (members.length > 0 || attempt === COMPLETION_RETRIES) {
@@ -394,7 +698,9 @@ export class CsLspExtractor implements SurfaceExtractor {
   }
 
   async hoverSurface(cursor: SourceCursor): Promise<HoverSurface | undefined> {
-    this.ensureOpen(cursor.uri);
+    if (this.lazyOpen) {
+      this.ensureOpen(cursor.uri);
+    }
     const result = (await this.request("textDocument/hover", {
       textDocument: { uri: cursor.uri },
       position: { line: cursor.line, character: cursor.character },
@@ -402,11 +708,17 @@ export class CsLspExtractor implements SurfaceExtractor {
     if (!result || result.contents === undefined || result.contents === null) {
       return undefined;
     }
-    return parseCsHover(hoverMarkdown(result.contents));
+    const parsed = parseCsHover(hoverMarkdown(result.contents));
+    if (parsed !== undefined) {
+      return parsed;
+    }
+    return parsePlaintextHover(result.contents);
   }
 
   async definition(cursor: SourceCursor): Promise<DefinitionLocation | undefined> {
-    this.ensureOpen(cursor.uri);
+    if (this.lazyOpen) {
+      this.ensureOpen(cursor.uri);
+    }
     const result = await this.request("textDocument/definition", {
       textDocument: { uri: cursor.uri },
       position: { line: cursor.line, character: cursor.character },
@@ -457,7 +769,9 @@ export class CsLspExtractor implements SurfaceExtractor {
       // Inside the guard, not above it. `ensureOpen` reads a file and writes to
       // a child's stdin, and neither throws today, but "this leg never throws"
       // should rest on the leg rather than on a helper staying well behaved.
-      this.ensureOpen(cursor.uri);
+      if (this.lazyOpen) {
+        this.ensureOpen(cursor.uri);
+      }
       const reply = await this.request("textDocument/references", {
         textDocument: { uri: cursor.uri },
         position: { line: cursor.line, character: cursor.character },
@@ -476,7 +790,9 @@ export class CsLspExtractor implements SurfaceExtractor {
   }
 
   async qualifyImport(cursor: SourceCursor): Promise<QualifyEdit | undefined> {
-    this.ensureOpen(cursor.uri);
+    if (this.lazyOpen) {
+      this.ensureOpen(cursor.uri);
+    }
     const actions = await this.codeActionsAt(cursor);
     // Prefer the fully-qualify action (the in-span rewrite) over the "using"
     // auto-import; ambiguity counts DISTINCT titles (the namespace), so two
@@ -505,7 +821,9 @@ export class CsLspExtractor implements SurfaceExtractor {
   // offerOutOfSpanImport. Ambiguity (two namespaces' using actions) counts
   // DISTINCT titles and yields nothing rather than an arbitrary pick.
   async importAction(cursor: SourceCursor): Promise<QualifyEdit | undefined> {
-    this.ensureOpen(cursor.uri);
+    if (this.lazyOpen) {
+      this.ensureOpen(cursor.uri);
+    }
     const actions = await this.codeActionsAt(cursor);
     const imports = actions.filter((a) => isCsAddImportAction(a));
     if (new Set(imports.map((a) => a.title)).size !== 1) {
@@ -542,12 +860,16 @@ export class CsLspExtractor implements SurfaceExtractor {
    *  oracle can assert isCsAddImportAction's discrimination over real Roslyn
    *  shapes. Not part of the SurfaceExtractor contract. */
   async rawCodeActionsForTest(cursor: SourceCursor): Promise<Array<{ title?: string; data?: unknown }>> {
-    this.ensureOpen(cursor.uri);
+    if (this.lazyOpen) {
+      this.ensureOpen(cursor.uri);
+    }
     return this.codeActionsAt(cursor);
   }
 
   async membersOfType(defCursor: SourceCursor): Promise<CompletionMember[]> {
-    this.ensureOpen(defCursor.uri);
+    if (this.lazyOpen) {
+      this.ensureOpen(defCursor.uri);
+    }
     // documentSymbol is AST-syntactic (available once the file is open). With
     // hierarchicalDocumentSymbolSupport advertised Roslyn returns the nested
     // DocumentSymbol[] the shared descent needs; the C# builder reduces the
@@ -564,11 +886,13 @@ export class CsLspExtractor implements SurfaceExtractor {
     // then hand back the ENCLOSING class as if it were the named type. Refuse
     // instead. A member site sits on no identifier and is not refused, and
     // neither is a C# syntax word.
-    const lineText = this.texts.get(defCursor.uri)?.split("\n")[defCursor.line];
+    const lineText = this.readTextReadOnly(defCursor.uri)?.split("\n")[defCursor.line];
     if (resolutionReachedWrongTree(symbols, defCursor, csLspSymbolRole, lineText)) {
       return [];
     }
-    return membersFromDocumentSymbols(symbols, defCursor, csLspSymbolRole, toCsSymbolMember);
+    return membersFromDocumentSymbols(symbols, defCursor, csLspSymbolRole, (label, detail, kind) =>
+      toCsSymbolMember(label, detail !== undefined && detail.trim().length > 0 ? detail : label, kind),
+    );
   }
 
 
@@ -585,13 +909,41 @@ export class CsLspExtractor implements SurfaceExtractor {
    *  KIND NUMBERING IS THE LSP'S, not vscode's; the two differ by one. */
   /** The raw hierarchical documentSymbol tree for a file (LSP kind numbering). */
   async documentSymbols(uri: string): Promise<unknown> {
-    this.ensureOpen(uri);
+    if (this.lazyOpen) {
+      this.ensureOpen(uri);
+    }
     return this.request("textDocument/documentSymbol", { textDocument: { uri } });
   }
 
   /** Backward-compatible alias for `documentSymbols(uri)`. */
   async documentSymbolsForTest(uri: string): Promise<unknown> {
     return this.documentSymbols(uri);
+  }
+
+  /** Raw `workspace/symbol` LSP query for CLI-side C# addressing. */
+  async workspaceSymbols(query: string): Promise<unknown> {
+    const raw = await this.request("workspace/symbol", { query });
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  supportsCallHierarchy(): boolean {
+    return this.callHierarchySupported;
+  }
+
+  async prepareCallHierarchy(cursor: SourceCursor): Promise<CallHierarchyItem[]> {
+    if (this.lazyOpen) {
+      this.ensureOpen(cursor.uri);
+    }
+    const raw = await this.request("textDocument/prepareCallHierarchy", {
+      textDocument: { uri: cursor.uri },
+      position: { line: cursor.line, character: cursor.character },
+    });
+    return parseCallHierarchyItems(raw);
+  }
+
+  async incomingCalls(item: CallHierarchyItem): Promise<CallHierarchyIncomingCall[]> {
+    const raw = await this.request("callHierarchy/incomingCalls", { item });
+    return parseIncomingCalls(raw);
   }
 
   // The workspace-symbol resolution leg: a bare type NAME -> the cursor at its
@@ -636,16 +988,36 @@ export class CsLspExtractor implements SurfaceExtractor {
   dispose(): void {
     this.failAll(new Error("Roslyn LS disposed"));
     signalChild(this.proc);
-    try {
-      fs.rmSync(this.logDir, { recursive: true, force: true });
-    } catch {
-      // best-effort log cleanup
+    if (this.ownsLogDir) {
+      try {
+        fs.rmSync(this.logDir, { recursive: true, force: true });
+      } catch {
+        // best-effort log cleanup
+      }
     }
   }
 
-  // The identifier word around the cursor, from the stored buffer text.
+  /** Read buffer text from the tracked overlay, falling back to a read-only
+   *  disk read when `lazyOpen === false` left the URI unopened. Never calls
+   *  `ensureOpen` or mutates `texts`/`versions`. */
+  private readTextReadOnly(uri: string): string | undefined {
+    const open = this.texts.get(uri);
+    if (open !== undefined) {
+      return open;
+    }
+    if (!uri.startsWith("file:")) {
+      return undefined;
+    }
+    try {
+      return fs.readFileSync(fileURLToPath(uri), "utf8");
+    } catch {
+      return undefined;
+    }
+  }
+
+  // The identifier word around the cursor, from the stored buffer text (or read-only disk text).
   private identifierRange(cursor: SourceCursor): LspRange {
-    const line = this.texts.get(cursor.uri)?.split("\n")[cursor.line] ?? "";
+    const line = this.readTextReadOnly(cursor.uri)?.split("\n")[cursor.line] ?? "";
     const isWord = (c: string) => /[A-Za-z0-9_]/.test(c);
     let start = cursor.character;
     while (start > 0 && isWord(line[start - 1])) {
@@ -736,17 +1108,49 @@ export class CsLspExtractor implements SurfaceExtractor {
     }
     if (message.id !== undefined && message.method !== undefined) {
       // Server-to-client request. Must reply or Roslyn can stall: an array of
-      // nulls for a configuration pull, null for everything else (register-
-      // Capability, the refresh requests).
+      // setting values for a configuration pull (null for defaults, `false` for
+      // automatic restore when `disableAutomaticRestore` is set), null for
+      // everything else (registerCapability, the refresh requests).
       const result =
         message.method === "workspace/configuration"
-          ? ((message.params as { items?: unknown[] })?.items ?? []).map(() => null)
+          ? ((message.params as { items?: Array<{ section?: unknown }> })?.items ?? []).map((item) =>
+              this.disableAutomaticRestore &&
+              (item?.section === "projects.dotnet_enable_automatic_restore" ||
+                item?.section === "dotnet.projects.enableAutomaticRestore")
+                ? false
+                : null,
+            )
           : null;
       this.send({ jsonrpc: "2.0", id: message.id, result });
       return;
     }
     if (message.method === "workspace/projectInitializationComplete") {
       this.projectInitialized = true;
+      this.projectInitializedAt ??= Date.now();
+      return;
+    }
+    if (message.method === "$/progress") {
+      const params = message.params;
+      if (params !== null && typeof params === "object") {
+        const p = params as { token?: unknown; value?: unknown };
+        if (
+          (typeof p.token === "number" || typeof p.token === "string") &&
+          p.value !== null &&
+          typeof p.value === "object"
+        ) {
+          const val = p.value as { kind?: unknown; title?: unknown };
+          const tokenKey = `${typeof p.token}:${String(p.token)}`;
+          if (
+            val.kind === "begin" &&
+            typeof val.title === "string" &&
+            /\brestore\b/i.test(val.title)
+          ) {
+            this.activeRestoreTokens.add(tokenKey);
+          } else if (val.kind === "end") {
+            this.activeRestoreTokens.delete(tokenKey);
+          }
+        }
+      }
     }
   }
 }
@@ -808,6 +1212,36 @@ function hoverMarkdown(contents: unknown): string {
     .join("\n\n");
 }
 
+// Honor explicit LSP MarkupContent { kind: "plaintext", value } replies matching
+// the `hover.contentFormat: ["markdown", "plaintext"]` capability advertised in
+// `initialize`, without weakening fenceless markdown degradation.
+function parsePlaintextHover(contents: unknown): HoverSurface | undefined {
+  if (contents === null || typeof contents !== "object" || Array.isArray(contents)) {
+    return undefined;
+  }
+  const mc = contents as { kind?: unknown; value?: unknown };
+  if (mc.kind !== "plaintext" || typeof mc.value !== "string") {
+    return undefined;
+  }
+  const lines = mc.value.split(/\r?\n/);
+  let sigIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim().length > 0) {
+      sigIdx = i;
+      break;
+    }
+  }
+  if (sigIdx < 0) {
+    return undefined;
+  }
+  const signature = lines[sigIdx].trim();
+  const doc = lines
+    .slice(sigIdx + 1)
+    .join("\n")
+    .trim();
+  return doc.length > 0 ? { signature, doc } : { signature };
+}
+
 // The first text edit in a workspace edit, as a transport-neutral QualifyEdit.
 // The fully-qualify action carries exactly one in-span edit; pull it from either
 // the documentChanges or the changes form.
@@ -839,6 +1273,665 @@ function pathToUri(fsPath: string): string {
   return pathToFileURL(fsPath).href;
 }
 
+function toFileUri(pathOrUri: string): string {
+  return pathOrUri.startsWith("file://") ? pathOrUri : pathToFileURL(pathOrUri).href;
+}
+
+function sameFileUri(a: string, b: string): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a.startsWith("file:") || !b.startsWith("file:")) {
+    return false;
+  }
+  try {
+    const pa = path.resolve(fileURLToPath(a));
+    const pb = path.resolve(fileURLToPath(b));
+    return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+  } catch {
+    return false;
+  }
+}
+
+interface CsToken {
+  kind: "ident" | "punct" | "other";
+  text: string;
+  escaped: boolean;
+}
+
+const CS_NON_TYPE_NAME_KEYWORDS = new Set([
+  "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char",
+  "checked", "class", "const", "continue", "decimal", "default", "delegate",
+  "do", "double", "else", "enum", "event", "explicit", "extern", "false",
+  "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit",
+  "in", "int", "interface", "internal", "is", "lock", "long", "namespace",
+  "new", "null", "object", "operator", "out", "override", "params", "private",
+  "protected", "public", "readonly", "ref", "return", "sbyte", "sealed",
+  "short", "sizeof", "stackalloc", "static", "string", "struct", "switch",
+  "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked",
+  "unsafe", "ushort", "using", "virtual", "void", "volatile", "where", "while",
+]);
+
+const CS_TYPE_FOLLOW_PUNCTS = new Set(["{", ";", ":", "<", "("]);
+const MAX_INTERPOLATION_DEPTH = 16;
+
+function isCsNewline(code: number): boolean {
+  return code === 0x0a || code === 0x0d || code === 0x85 || code === 0x2028 || code === 0x2029;
+}
+
+function isCsHorizWhitespace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0b || code === 0x0c || code === 0xa0 || code === 0xfeff;
+}
+
+function isCsIdentStart(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f ||
+    (code >= 0x80 && !isCsNewline(code) && !isCsHorizWhitespace(code))
+  );
+}
+
+function isCsIdentPart(code: number): boolean {
+  return isCsIdentStart(code) || (code >= 0x30 && code <= 0x39);
+}
+
+function skipCsLineComment(source: string, i: number): number {
+  i += 2;
+  while (i < source.length && !isCsNewline(source.charCodeAt(i))) {
+    i++;
+  }
+  return i;
+}
+
+function skipCsBlockComment(source: string, i: number): number {
+  i += 2;
+  while (i + 1 < source.length) {
+    if (source.charCodeAt(i) === 0x2a && source.charCodeAt(i + 1) === 0x2f) {
+      return i + 2;
+    }
+    i++;
+  }
+  return source.length;
+}
+
+function skipCsCharLiteral(source: string, i: number): number {
+  i += 1;
+  while (i < source.length) {
+    const c = source.charCodeAt(i);
+    if (c === 0x5c) {
+      i = Math.min(source.length, i + 2);
+      continue;
+    }
+    if (c === 0x27) {
+      return i + 1;
+    }
+    if (isCsNewline(c)) {
+      return i;
+    }
+    i++;
+  }
+  return i;
+}
+
+function skipCsInterpolationHole(
+  source: string,
+  i: number,
+  closeBraceCount: number,
+  allowFormatNewline: boolean,
+  depth: number,
+): number {
+  if (depth > MAX_INTERPOLATION_DEPTH) {
+    return i;
+  }
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  while (i < source.length) {
+    const skipped = trySkipCsCommentOrLiteral(source, i, depth);
+    if (skipped > i) {
+      i = skipped;
+      continue;
+    }
+    const c = source.charCodeAt(i);
+    if (c === 0x28) {
+      paren++;
+      i++;
+      continue;
+    }
+    if (c === 0x29) {
+      if (paren > 0) {
+        paren--;
+      }
+      i++;
+      continue;
+    }
+    if (c === 0x5b) {
+      bracket++;
+      i++;
+      continue;
+    }
+    if (c === 0x5d) {
+      if (bracket > 0) {
+        bracket--;
+      }
+      i++;
+      continue;
+    }
+    if (c === 0x7b) {
+      brace++;
+      i++;
+      continue;
+    }
+    if (c === 0x7d) {
+      if (brace > 0) {
+        brace--;
+        i++;
+        continue;
+      }
+      if (paren === 0 && bracket === 0) {
+        let run = 0;
+        while (i + run < source.length && source.charCodeAt(i + run) === 0x7d) {
+          run++;
+        }
+        if (run >= closeBraceCount) {
+          return i + closeBraceCount;
+        }
+        i += run;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    // Top-level `:` (excluding `::` alias qualifiers) introduces a literal
+    // format string up to the closing brace(s), so quotes inside formats like
+    // `{d:HH'h'mm}` cannot open an unclosed char literal.
+    if (c === 0x3a && paren === 0 && bracket === 0 && brace === 0) {
+      if (source.charCodeAt(i + 1) === 0x3a) {
+        i += 2;
+        continue;
+      }
+      i++;
+      while (i < source.length) {
+        if (source.charCodeAt(i) === 0x7d) {
+          let run = 0;
+          while (i + run < source.length && source.charCodeAt(i + run) === 0x7d) {
+            run++;
+          }
+          if (run >= closeBraceCount) {
+            return i + closeBraceCount;
+          }
+          i += run;
+          continue;
+        }
+        if (!allowFormatNewline && isCsNewline(source.charCodeAt(i))) {
+          return i;
+        }
+        i++;
+      }
+      return i;
+    }
+    i++;
+  }
+  return i;
+}
+
+function skipCsRegularString(source: string, i: number, interpolated: boolean, depth: number): number {
+  i += 1;
+  while (i < source.length) {
+    const c = source.charCodeAt(i);
+    if (c === 0x5c) {
+      i = Math.min(source.length, i + 2);
+      continue;
+    }
+    if (c === 0x22) {
+      return i + 1;
+    }
+    if (isCsNewline(c)) {
+      return i;
+    }
+    if (interpolated && c === 0x7b) {
+      if (source.charCodeAt(i + 1) === 0x7b) {
+        i += 2;
+        continue;
+      }
+      i = skipCsInterpolationHole(source, i + 1, 1, false, depth + 1);
+      continue;
+    }
+    if (interpolated && c === 0x7d && source.charCodeAt(i + 1) === 0x7d) {
+      i += 2;
+      continue;
+    }
+    i++;
+  }
+  return i;
+}
+
+function skipCsVerbatimString(source: string, i: number, interpolated: boolean, depth: number): number {
+  i += 1;
+  while (i < source.length) {
+    const c = source.charCodeAt(i);
+    if (c === 0x22) {
+      if (source.charCodeAt(i + 1) === 0x22) {
+        i += 2;
+        continue;
+      }
+      return i + 1;
+    }
+    if (interpolated && c === 0x7b) {
+      if (source.charCodeAt(i + 1) === 0x7b) {
+        i += 2;
+        continue;
+      }
+      i = skipCsInterpolationHole(source, i + 1, 1, true, depth + 1);
+      continue;
+    }
+    if (interpolated && c === 0x7d && source.charCodeAt(i + 1) === 0x7d) {
+      i += 2;
+      continue;
+    }
+    i++;
+  }
+  return i;
+}
+
+function skipCsRawString(
+  source: string,
+  i: number,
+  dollarCount: number,
+  quoteCount: number,
+  depth: number,
+): number {
+  while (i < source.length) {
+    const c = source.charCodeAt(i);
+    if (c === 0x22) {
+      let run = 0;
+      while (i + run < source.length && source.charCodeAt(i + run) === 0x22) {
+        run++;
+      }
+      i += run;
+      if (run >= quoteCount) {
+        return i;
+      }
+      continue;
+    }
+    if (dollarCount > 0 && c === 0x7b) {
+      let run = 0;
+      while (i + run < source.length && source.charCodeAt(i + run) === 0x7b) {
+        run++;
+      }
+      i += run;
+      if (run >= dollarCount) {
+        i = skipCsInterpolationHole(source, i, dollarCount, true, depth + 1);
+      }
+      continue;
+    }
+    i++;
+  }
+  return i;
+}
+
+function trySkipCsCommentOrLiteral(source: string, i: number, depth: number): number {
+  const c = source.charCodeAt(i);
+  if (c === 0x2f) {
+    const next = source.charCodeAt(i + 1);
+    if (next === 0x2f) {
+      return skipCsLineComment(source, i);
+    }
+    if (next === 0x2a) {
+      return skipCsBlockComment(source, i);
+    }
+    return -1;
+  }
+  if (c === 0x27) {
+    return skipCsCharLiteral(source, i);
+  }
+  if (c === 0x22 || c === 0x24) {
+    let dollars = 0;
+    while (i + dollars < source.length && source.charCodeAt(i + dollars) === 0x24) {
+      dollars++;
+    }
+    if (source.charCodeAt(i + dollars) === 0x22) {
+      let quotes = 0;
+      while (i + dollars + quotes < source.length && source.charCodeAt(i + dollars + quotes) === 0x22) {
+        quotes++;
+      }
+      if (quotes >= 3) {
+        return skipCsRawString(source, i + dollars + quotes, dollars, quotes, depth);
+      }
+      if (dollars === 1) {
+        return skipCsRegularString(source, i + 1, true, depth);
+      }
+      if (dollars === 0) {
+        return skipCsRegularString(source, i, false, depth);
+      }
+    }
+    if (dollars === 1 && source.charCodeAt(i + 1) === 0x40 && source.charCodeAt(i + 2) === 0x22) {
+      return skipCsVerbatimString(source, i + 2, true, depth);
+    }
+    return -1;
+  }
+  if (c === 0x40) {
+    const next = source.charCodeAt(i + 1);
+    if (next === 0x22) {
+      return skipCsVerbatimString(source, i + 1, false, depth);
+    }
+    if (next === 0x24 && source.charCodeAt(i + 2) === 0x22) {
+      return skipCsVerbatimString(source, i + 2, true, depth);
+    }
+  }
+  return -1;
+}
+
+/** Single-pass C# lexer skipping comments, preprocessor directive lines, char
+ *  literals, and regular/interpolated/verbatim/raw string literals. */
+function lexCsTokens(source: string): CsToken[] {
+  const tokens: CsToken[] = [];
+  let i = 0;
+  let atLineStart = true;
+
+  while (i < source.length) {
+    const c = source.charCodeAt(i);
+    if (isCsNewline(c)) {
+      atLineStart = true;
+      i++;
+      continue;
+    }
+    if (isCsHorizWhitespace(c)) {
+      i++;
+      continue;
+    }
+    if (atLineStart && c === 0x23) {
+      // Preprocessor directive lines (`#region`, `#pragma`, `#if`, etc.) run to EOL.
+      i++;
+      while (i < source.length && !isCsNewline(source.charCodeAt(i))) {
+        i++;
+      }
+      continue;
+    }
+
+    const skipped = trySkipCsCommentOrLiteral(source, i, 0);
+    if (skipped > i) {
+      atLineStart = false;
+      i = skipped;
+      continue;
+    }
+
+    atLineStart = false;
+
+    // Verbatim identifier (`@class`, `@MyType`).
+    if (c === 0x40 && i + 1 < source.length && isCsIdentStart(source.charCodeAt(i + 1))) {
+      const start = i + 1;
+      let end = start + 1;
+      while (end < source.length && isCsIdentPart(source.charCodeAt(end))) {
+        end++;
+      }
+      tokens.push({ kind: "ident", text: source.slice(start, end), escaped: true });
+      i = end;
+      continue;
+    }
+
+    if (isCsIdentStart(c)) {
+      const start = i;
+      let end = i + 1;
+      while (end < source.length && isCsIdentPart(source.charCodeAt(end))) {
+        end++;
+      }
+      tokens.push({ kind: "ident", text: source.slice(start, end), escaped: false });
+      i = end;
+      continue;
+    }
+
+    if (c >= 0x30 && c <= 0x39) {
+      let end = i + 1;
+      while (end < source.length && isCsIdentPart(source.charCodeAt(end))) {
+        end++;
+      }
+      tokens.push({ kind: "other", text: source.slice(i, end), escaped: false });
+      i = end;
+      continue;
+    }
+
+    if (c === 0x3a && source.charCodeAt(i + 1) === 0x3a) {
+      tokens.push({ kind: "punct", text: "::", escaped: false });
+      i += 2;
+      continue;
+    }
+
+    tokens.push({ kind: "punct", text: source[i], escaped: false });
+    i++;
+  }
+
+  return tokens;
+}
+
+function isCsPunct(tok: CsToken | undefined, text: string): boolean {
+  return tok !== undefined && tok.kind === "punct" && tok.text === text;
+}
+
+function isCsKeyword(tok: CsToken | undefined, text: string): boolean {
+  return tok !== undefined && tok.kind === "ident" && !tok.escaped && tok.text === text;
+}
+
+function isCsValidTypeName(tok: CsToken | undefined): tok is CsToken {
+  return tok !== undefined && tok.kind === "ident" && (tok.escaped || !CS_NON_TYPE_NAME_KEYWORDS.has(tok.text));
+}
+
+function skipBalancedTokens(tokens: readonly CsToken[], start: number, open: string, close: string): number {
+  let depth = 0;
+  for (let i = start; i < tokens.length; i++) {
+    if (isCsPunct(tokens[i], open)) {
+      depth++;
+    } else if (isCsPunct(tokens[i], close)) {
+      depth--;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+  }
+  return -1;
+}
+
+/** Parse the declared delegate identifier from a C# `delegate` declaration,
+ *  skipping `ref [readonly]` and arbitrary return types (generics, nullable,
+ *  arrays, pointers, tuples, function pointers) while rejecting anonymous
+ *  `delegate (...) { ... }` expressions and `delegate*<...>` types. */
+function parseCsDelegateDeclName(tokens: readonly CsToken[], delegateIdx: number): string | undefined {
+  let i = delegateIdx + 1;
+  if (isCsKeyword(tokens[i], "ref")) {
+    i++;
+    if (isCsKeyword(tokens[i], "readonly")) {
+      i++;
+    }
+  }
+
+  if (isCsPunct(tokens[i], "(")) {
+    const next = skipBalancedTokens(tokens, i, "(", ")");
+    if (next < 0) {
+      return undefined;
+    }
+    i = next;
+  } else if (isCsKeyword(tokens[i], "delegate") && isCsPunct(tokens[i + 1], "*")) {
+    i += 2;
+    if (isCsKeyword(tokens[i], "managed") || isCsKeyword(tokens[i], "unmanaged")) {
+      i++;
+      if (isCsPunct(tokens[i], "[")) {
+        const next = skipBalancedTokens(tokens, i, "[", "]");
+        if (next < 0) {
+          return undefined;
+        }
+        i = next;
+      }
+    }
+    if (!isCsPunct(tokens[i], "<")) {
+      return undefined;
+    }
+    const next = skipBalancedTokens(tokens, i, "<", ">");
+    if (next < 0) {
+      return undefined;
+    }
+    i = next;
+  } else if (tokens[i]?.kind === "ident") {
+    i++;
+    if (isCsPunct(tokens[i], "::")) {
+      i++;
+      if (tokens[i]?.kind !== "ident") {
+        return undefined;
+      }
+      i++;
+    }
+    if (isCsPunct(tokens[i], "<")) {
+      const next = skipBalancedTokens(tokens, i, "<", ">");
+      if (next < 0) {
+        return undefined;
+      }
+      i = next;
+    }
+    while (isCsPunct(tokens[i], ".")) {
+      i++;
+      if (tokens[i]?.kind !== "ident") {
+        return undefined;
+      }
+      i++;
+      if (isCsPunct(tokens[i], "<")) {
+        const next = skipBalancedTokens(tokens, i, "<", ">");
+        if (next < 0) {
+          return undefined;
+        }
+        i = next;
+      }
+    }
+  } else {
+    return undefined;
+  }
+
+  // Return-type suffixes: nullable `?`, pointer `*`, array rank `[...]`.
+  for (;;) {
+    if (isCsPunct(tokens[i], "?") || isCsPunct(tokens[i], "*")) {
+      i++;
+    } else if (isCsPunct(tokens[i], "[")) {
+      const next = skipBalancedTokens(tokens, i, "[", "]");
+      if (next < 0) {
+        return undefined;
+      }
+      i = next;
+    } else {
+      break;
+    }
+  }
+
+  const nameTok = tokens[i];
+  if (!isCsValidTypeName(nameTok)) {
+    return undefined;
+  }
+  let after = i + 1;
+  if (isCsPunct(tokens[after], "<")) {
+    after = skipBalancedTokens(tokens, after, "<", ">");
+    if (after < 0) {
+      return undefined;
+    }
+  }
+  return isCsPunct(tokens[after], "(") ? nameTok.text : undefined;
+}
+
+/** Extract the first declared C# type identifier (`class`, `struct`,
+ *  `interface`, `enum`, `record`, or `delegate`) from a newly created `.cs`
+ *  source file so `notifyWatchedFilesAndSettle` can probe `workspace/symbol`. */
+function firstCsTypeDeclName(source: string): string | undefined {
+  const tokens = lexCsTokens(source);
+  let parenDepth = 0;
+  let bracketDepth = 0;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind === "punct") {
+      if (tok.text === "(") {
+        parenDepth++;
+      } else if (tok.text === ")") {
+        if (parenDepth > 0) {
+          parenDepth--;
+        }
+      } else if (tok.text === "[") {
+        bracketDepth++;
+      } else if (tok.text === "]") {
+        if (bracketDepth > 0) {
+          bracketDepth--;
+        }
+      }
+      continue;
+    }
+
+    if (parenDepth !== 0 || bracketDepth !== 0 || tok.kind !== "ident" || tok.escaped) {
+      continue;
+    }
+
+    const prev = i > 0 ? tokens[i - 1] : undefined;
+    if (prev?.kind === "punct" && (prev.text === "." || prev.text === ":" || prev.text === "::")) {
+      continue;
+    }
+
+    if (tok.text === "class" || tok.text === "struct" || tok.text === "interface" || tok.text === "enum") {
+      const nameTok = tokens[i + 1];
+      const afterTok = tokens[i + 2];
+      if (isCsValidTypeName(nameTok) && afterTok?.kind === "punct" && CS_TYPE_FOLLOW_PUNCTS.has(afterTok.text)) {
+        return nameTok.text;
+      }
+      continue;
+    }
+
+    if (tok.text === "record") {
+      let nameIdx = i + 1;
+      if (isCsKeyword(tokens[nameIdx], "class") || isCsKeyword(tokens[nameIdx], "struct")) {
+        nameIdx++;
+      }
+      const nameTok = tokens[nameIdx];
+      const afterTok = tokens[nameIdx + 1];
+      if (isCsValidTypeName(nameTok) && afterTok?.kind === "punct" && CS_TYPE_FOLLOW_PUNCTS.has(afterTok.text)) {
+        return nameTok.text;
+      }
+      continue;
+    }
+
+    if (tok.text === "delegate") {
+      const delName = parseCsDelegateDeclName(tokens, i);
+      if (delName !== undefined) {
+        return delName;
+      }
+    }
+  }
+  return undefined;
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const OFFLINE_RESTORE_ENV_KEYS = new Set([
+  "restoreconfigfile",
+  "restoresources",
+  "restoreadditionalprojectsources",
+  "nugetaudit",
+  "msbuilddisablenodereuse",
+  "dotnet_cli_do_not_use_msbuild_server",
+]);
+
+/** Build a child environment that forces MSBuild/NuGet restore strictly offline
+ *  while preserving local SDK targeting-pack resolution and `NUGET_PACKAGES`.
+ *  Disabling MSBuild node reuse and the shared MSBuild server prevents a
+ *  reused worker from reading a deleted `offline.nuget.config` from a prior
+ *  session or inheriting online feeds from a pre-existing host node. */
+function buildOfflineRestoreEnv(baseEnv: NodeJS.ProcessEnv, offlineNugetConfig: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (!OFFLINE_RESTORE_ENV_KEYS.has(key.toLowerCase())) {
+      env[key] = value;
+    }
+  }
+  env.RestoreConfigFile = offlineNugetConfig;
+  env.RestoreSources = "";
+  env.RestoreAdditionalProjectSources = "";
+  env.NuGetAudit = "false";
+  env.MSBUILDDISABLENODEREUSE = "1";
+  env.DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER = "1";
+  return env;
 }

@@ -19,6 +19,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 import { canonicalRoot } from "./paths";
 import { ProjectPool } from "./projectPool";
 import { collectTsManifestFiles } from "./tsConfigRefs";
+import { collectCSharpManifests } from "./roslynDiscovery";
 
 interface StatRecord {
   mtimeMs: number;
@@ -34,6 +35,7 @@ const HASH_CAP = 1024 * 1024;
 const TS_FAMILY = new Set(["typescript", "typescriptreact", "javascript", "javascriptreact"]);
 
 const WATCHED_EXTENSIONS: Record<string, readonly string[]> = {
+  csharp: [".cs"],
   go: [".go"],
   python: [".py", ".pyi"],
   rust: [".rs"],
@@ -194,7 +196,10 @@ function findGitDir(startDir: string): string | undefined {
 
 export class DiskSync {
   private readonly statCache = new Map<string, StatRecord>();
-  private readonly manifestCache = new Map<string, StatRecord>();
+  // Keyed per `(family, canonicalProjectRoot)` so sibling project roots and
+  // different languages never steal manifest invalidation signals from each
+  // other, and newly created or deleted manifests invalidate once primed.
+  private readonly manifestSnapshots = new Map<string, Map<string, StatRecord>>();
   // Keyed per `(languageKind, canonicalProjectRoot)` so sibling packages
   // sharing one `.git` directory each observe a checkout/index change instead
   // of one package consuming the signal for the rest.
@@ -217,14 +222,8 @@ export class DiskSync {
     if (!this.gitStamps.has(stampKey)) {
       this.gitStamps.set(stampKey, this.readGitStamp(root));
     }
-    for (const manifest of this.manifestsFor(root, family)) {
-      const mKey = `${family}\u0000${manifest}`;
-      if (!this.manifestCache.has(mKey)) {
-        const now = statSafe(manifest);
-        if (now !== undefined) {
-          this.manifestCache.set(mKey, now);
-        }
-      }
+    if (!this.manifestSnapshots.has(stampKey)) {
+      this.manifestSnapshots.set(stampKey, this.snapshotManifests(root, family));
     }
     if (!this.watchedSnapshots.has(stampKey)) {
       const snap = scanWatchedFiles(root, family);
@@ -305,10 +304,72 @@ export class DiskSync {
         this.statCache.set(uri, now);
       }
 
+      let invalidated = 0;
+      const prevManifests = this.manifestSnapshots.get(stampKey);
+      const nextManifests = this.snapshotManifests(root, family);
+      this.manifestSnapshots.set(stampKey, nextManifests);
+      if (prevManifests !== undefined) {
+        for (const [manifest, now] of nextManifests) {
+          const before = prevManifests.get(manifest);
+          if (before === undefined || !same(before, now)) {
+            invalidated += 1;
+          }
+        }
+        for (const manifest of prevManifests.keys()) {
+          if (!nextManifests.has(manifest)) {
+            invalidated += 1;
+          }
+        }
+      }
+
+      let restarted = false;
+      if (invalidated > 0) {
+        this.pool.bumpInvalidations(root, languageId);
+        if (TS_FAMILY.has(languageId)) {
+          // A tsconfig edit changes the program; restart so the next query
+          // sees the new project, not a cached program built from the old one.
+          await this.pool.restart(root, languageId);
+          for (const uri of uris) {
+            this.statCache.delete(uri);
+          }
+          restarted = true;
+        } else if (family === "csharp") {
+          // A .sln/.slnx/.csproj/Directory.*.props change alters the Roslyn
+          // workspace graph; restart, await readiness, refresh snapshots, and
+          // re-open queried URIs under this exclusive write lock.
+          await this.pool.restart(root, languageId);
+          await this.pool.waitReady(root, languageId, 45_000);
+          for (const uri of uris) {
+            this.statCache.delete(uri);
+          }
+          const freshSnap = scanWatchedFiles(root, family);
+          if (freshSnap !== undefined) {
+            this.watchedSnapshots.set(stampKey, freshSnap);
+          }
+          const fresh = await this.pool.get(root, languageId);
+          for (const uri of extraUris) {
+            const fsPath = pathFromUri(uri);
+            if (fsPath === undefined) {
+              continue;
+            }
+            const now = statSafe(fsPath);
+            if (now !== undefined) {
+              try {
+                await fresh.ensureOpen(uri, fs.readFileSync(fsPath, "utf8"));
+                this.statCache.set(uri, now);
+              } catch {
+                // best effort; next query retries
+              }
+            }
+          }
+          restarted = true;
+        }
+      }
+
       // Forward untracked source-file creates, edits, and deletes to stdio LSP
       // servers so whole-project queries (`c80 callers`) never read stale
       // indexes on sibling files that were never opened via `didOpen`.
-      if (handle.notifyWatchedFiles !== undefined) {
+      if (!restarted && handle.notifyWatchedFiles !== undefined) {
         const currentSnap = scanWatchedFiles(root, family);
         if (currentSnap !== undefined) {
           const prevSnap = this.watchedSnapshots.get(stampKey);
@@ -390,34 +451,19 @@ export class DiskSync {
           }
         }
       }
-
-      let invalidated = 0;
-      for (const manifest of this.manifestsFor(root, family)) {
-        const mKey = `${family}\u0000${manifest}`;
-        const now = statSafe(manifest);
-        const before = this.manifestCache.get(mKey);
-        if (before !== undefined && !same(before, now)) {
-          invalidated += 1;
-        }
-        if (now === undefined) {
-          this.manifestCache.delete(mKey);
-        } else {
-          this.manifestCache.set(mKey, now);
-        }
-      }
-      if (invalidated > 0) {
-        this.pool.bumpInvalidations(root, languageId);
-        if (TS_FAMILY.has(languageId)) {
-          // A tsconfig edit changes the program; restart so the next query
-          // sees the new project, not a cached program built from the old one.
-          await this.pool.restart(root, languageId);
-          for (const uri of uris) {
-            this.statCache.delete(uri);
-          }
-        }
-      }
       return { applied, closed, invalidated };
     });
+  }
+
+  private snapshotManifests(root: string, family: string): Map<string, StatRecord> {
+    const snap = new Map<string, StatRecord>();
+    for (const manifest of this.manifestsFor(root, family)) {
+      const now = statSafe(manifest);
+      if (now !== undefined) {
+        snap.set(manifest, now);
+      }
+    }
+    return snap;
   }
 
   private readGitStamp(projectRoot: string): string {
@@ -442,19 +488,8 @@ export class DiskSync {
         return ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"].map((name) =>
           path.join(projectRoot, name),
         );
-      case "csharp": {
-        const out: string[] = [];
-        try {
-          for (const entry of fs.readdirSync(projectRoot)) {
-            if (entry.toLowerCase().endsWith(".csproj")) {
-              out.push(path.join(projectRoot, entry));
-            }
-          }
-        } catch {
-          // unreadable root
-        }
-        return out;
-      }
+      case "csharp":
+        return collectCSharpManifests(projectRoot, WATCH_SKIP_DIRS, 4);
       default:
         return [];
     }
