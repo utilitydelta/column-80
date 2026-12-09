@@ -215,7 +215,7 @@ test("stage-cli-pkg.mjs packs a clean standalone npm tarball that runs shape, ca
   });
   assert.strictEqual(stageRes.status, 0, `stage-cli-pkg failed: ${stageRes.stderr}\n${stageRes.stdout}`);
 
-  const tgzName = `c80-${EXPECTED_VERSION}.tgz`;
+  const tgzName = `utilitydelta-c80-${EXPECTED_VERSION}.tgz`;
   const tgzPath = path.join(stageDir, tgzName);
   assert.ok(fs.existsSync(tgzPath), `expected tarball ${tgzPath}`);
 
@@ -226,7 +226,7 @@ test("stage-cli-pkg.mjs packs a clean standalone npm tarball that runs shape, ca
 
   const pkgDir = path.join(installDir, "package");
   const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
-  assert.strictEqual(pkgJson.name, "c80");
+  assert.strictEqual(pkgJson.name, "@utilitydelta/c80");
   assert.strictEqual(pkgJson.version, EXPECTED_VERSION);
   assert.strictEqual(pkgJson.bin.c80, "./dist/c80.cjs");
   assert.strictEqual(pkgJson.engines.node, ">=22");

@@ -16,9 +16,9 @@ on:
   workflow_dispatch:
     inputs:
       pkg_name:
-        description: "npm package name override (default: c80)"
+        description: "npm package name override (default: @utilitydelta/c80)"
         required: false
-        default: "c80"
+        default: "@utilitydelta/c80"
       dry_run:
         description: "Build, pack, and smoke-test only (skip publish)"
         type: boolean
@@ -69,7 +69,7 @@ jobs:
 
       - name: Stage and pack standalone CLI tarball
         env:
-          C80_PKG_NAME: ${{ inputs.pkg_name || 'c80' }}
+          C80_PKG_NAME: ${{ inputs.pkg_name || '@utilitydelta/c80' }}
         run: node scripts/stage-cli-pkg.mjs
 
       - name: Smoke-test global install from tarball outside repo
@@ -114,7 +114,7 @@ jobs:
 
             Install via npm or directly from this release:
             ```bash
-            npm install -g c80
+            npm install -g @utilitydelta/c80
             c80 skill --install
             ```
 

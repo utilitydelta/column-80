@@ -19,7 +19,7 @@ const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), 
 
 function parseArgs(argv) {
   let outDir = path.join(REPO_ROOT, "dist", "c80-pkg");
-  let pkgName = process.env.C80_PKG_NAME || "c80";
+  let pkgName = process.env.C80_PKG_NAME || "@utilitydelta/c80";
   let pack = true;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];

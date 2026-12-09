@@ -50,7 +50,7 @@ Dropping a `SKILL.md` in your repo only triggered the CLI **28% of the time** (`
 Install in two lines (Node >= 22, agents can run `c80 skill` to set themselves up):
 
 ```bash
-npm i -g c80
+npm i -g @utilitydelta/c80
 c80 skill --install
 ```
 

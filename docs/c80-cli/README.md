@@ -7,7 +7,7 @@ Offline local LSP CLI for coding agents (Claude Code, AGY, Codex). Gives your ag
 Requires Node.js >= 22.
 
 ```bash
-npm install -g c80
+npm install -g @utilitydelta/c80
 ```
 
 Verify the install:
