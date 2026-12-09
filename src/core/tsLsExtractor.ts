@@ -33,6 +33,12 @@ import {
   selectSoleTypeCursor,
 } from "./extraction";
 import { toTsCompletionMember, tsElementMemberKind } from "./tsExtraction";
+import type {
+  CallHierarchyCapable,
+  CallHierarchyIncomingCall,
+  CallHierarchyItem,
+  LspRange,
+} from "./callHierarchyLsp";
 
 type TsModule = typeof tsTypes;
 
@@ -121,7 +127,111 @@ function dirStatToken(dir: string): string {
   }
 }
 
-export class TsLsExtractor implements SurfaceExtractor {
+const VLQ_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const VLQ_LOOKUP = new Map<string, number>([...VLQ_CHARS].map((c, idx) => [c, idx]));
+
+/** Pure Source Map v3 reverse lookup: given a `.d.ts.map` JSON and a target
+ *  `(sourceIndex, origLine0, origCol0)`, find the closest generated
+ *  `(genLine0, genCol0)` position in the `.d.ts` file. */
+function findGeneratedPosInSourceMap(
+  mappings: string,
+  targetSourceIdx: number,
+  targetLine0: number,
+  targetCol0: number,
+): { line: number; character: number } | undefined {
+  let genLine = 0;
+  let genCol = 0;
+  let srcIdx = 0;
+  let origLine = 0;
+  let origCol = 0;
+  let best: { line: number; character: number; dist: number } | undefined;
+
+  let i = 0;
+  const decodeVlq = (): number | undefined => {
+    let result = 0;
+    let shift = 0;
+    while (i < mappings.length) {
+      const digit = VLQ_LOOKUP.get(mappings[i++]);
+      if (digit === undefined) {
+        return undefined;
+      }
+      result += (digit & 31) << shift;
+      if ((digit & 32) === 0) {
+        const neg = (result & 1) === 1;
+        const val = result >> 1;
+        return neg ? -val : val;
+      }
+      shift += 5;
+    }
+    return undefined;
+  };
+
+  while (i < mappings.length) {
+    const ch = mappings[i];
+    if (ch === ";") {
+      genLine++;
+      genCol = 0;
+      i++;
+      continue;
+    }
+    if (ch === ",") {
+      i++;
+      continue;
+    }
+    const dGenCol = decodeVlq();
+    if (dGenCol === undefined) {
+      break;
+    }
+    genCol += dGenCol;
+    if (i < mappings.length && mappings[i] !== "," && mappings[i] !== ";") {
+      const dSrc = decodeVlq();
+      const dOrigLine = decodeVlq();
+      const dOrigCol = decodeVlq();
+      if (dSrc === undefined || dOrigLine === undefined || dOrigCol === undefined) {
+        break;
+      }
+      srcIdx += dSrc;
+      origLine += dOrigLine;
+      origCol += dOrigCol;
+      // Optional 5th field (name index) — consume if present.
+      if (i < mappings.length && mappings[i] !== "," && mappings[i] !== ";") {
+        decodeVlq();
+      }
+      if (srcIdx === targetSourceIdx && origLine === targetLine0) {
+        const dist = Math.abs(origCol - targetCol0);
+        if (best === undefined || dist < best.dist) {
+          best = { line: genLine, character: genCol, dist };
+          if (dist === 0) {
+            return { line: genLine, character: genCol };
+          }
+        }
+      }
+    }
+  }
+  return best !== undefined ? { line: best.line, character: best.character } : undefined;
+}
+
+const TS_LSP_SYMBOL_KIND: Readonly<Record<string, number>> = {
+  class: 5,
+  interface: 11,
+  enum: 10,
+  "enum member": 22,
+  type: 26,
+  method: 6,
+  function: 12,
+  property: 7,
+  getter: 7,
+  setter: 7,
+  constructor: 9,
+  module: 2,
+  script: 1,
+  var: 13,
+  let: 13,
+  const: 14,
+  parameter: 13,
+};
+
+export class TsLsExtractor implements SurfaceExtractor, CallHierarchyCapable {
   private readonly service: tsTypes.LanguageService;
   // In-memory buffers over the disk state (unsaved editors). Keyed by canonical
   // fs path so symlinked URIs never duplicate program entries.
@@ -138,7 +248,9 @@ export class TsLsExtractor implements SurfaceExtractor {
   // actually changed (picking up newly created/deleted files even in the same
   // tick, while doing zero tree walks across read-only queries).
   private readonly configData: unknown;
+  private readonly configFilePath: string | undefined;
   private readonly projectRoot: string;
+  private readonly refConfigCache = new Map<string, tsTypes.ParsedCommandLine | undefined>();
   private cachedFileNames: string[] = [];
   private watchedDirs = new Map<string, string>();
   private watchedTruncated = false;
@@ -147,20 +259,57 @@ export class TsLsExtractor implements SurfaceExtractor {
   private constructor(
     private readonly ts: TsModule,
     projectRoot: string,
+    explicitConfigPath?: string,
   ) {
     this.projectRoot = canonicalFsPath(projectRoot);
-    const configPath = path.join(this.projectRoot, "tsconfig.json");
-    // A MISSING tsconfig runs under default options (the surface's contract).
-    // A tsconfig that EXISTS but cannot be read or parsed is a named
-    // start-time rejection: silently answering under options the project did
-    // not choose (paths, jsx, strict all lost) would make every later surface
-    // differ from the project's truth.
-    const configExists = ts.sys.fileExists(configPath);
-    const config = configExists ? ts.readConfigFile(configPath, ts.sys.readFile) : { config: {} };
-    if (config.error) {
-      throw tsConfigError(ts, configPath, [config.error]);
+    const defaultTsConfig = path.join(this.projectRoot, "tsconfig.json");
+    const defaultJsConfig = path.join(this.projectRoot, "jsconfig.json");
+    let configPath = explicitConfigPath !== undefined ? canonicalFsPath(explicitConfigPath) : defaultTsConfig;
+    let configExists = ts.sys.fileExists(configPath);
+    let isJsConfig = false;
+
+    if (!configExists && explicitConfigPath !== undefined) {
+      const err = new Error(`tsconfig at ${configPath} does not exist`);
+      err.name = "TsConfigError";
+      throw err;
     }
-    this.configData = config.config ?? {};
+    if (!configExists && explicitConfigPath === undefined && ts.sys.fileExists(defaultJsConfig)) {
+      configPath = defaultJsConfig;
+      configExists = true;
+      isJsConfig = true;
+    }
+
+    // A MISSING tsconfig/jsconfig runs under JS-friendly defaults (`allowJs: true`)
+    // so plain JavaScript projects work out of the box. A config file that EXISTS
+    // (or was explicitly referenced) but cannot be read or parsed is a named
+    // start-time rejection: silently answering under options the project did not
+    // choose (paths, jsx, strict all lost) would make every later surface differ
+    // from the project's truth.
+    let rawConfigData: unknown;
+    if (configExists) {
+      const config = ts.readConfigFile(configPath, ts.sys.readFile);
+      if (config.error) {
+        throw tsConfigError(ts, configPath, [config.error]);
+      }
+      const cfgObj = (config.config ?? {}) as Record<string, unknown>;
+      if (isJsConfig) {
+        const prevOpts =
+          cfgObj.compilerOptions !== null && typeof cfgObj.compilerOptions === "object"
+            ? (cfgObj.compilerOptions as Record<string, unknown>)
+            : {};
+        rawConfigData = {
+          ...cfgObj,
+          compilerOptions: { allowJs: true, checkJs: false, ...prevOpts },
+        };
+      } else {
+        rawConfigData = cfgObj;
+      }
+      this.configFilePath = configPath;
+    } else {
+      rawConfigData = { compilerOptions: { allowJs: true, checkJs: false } };
+      this.configFilePath = undefined;
+    }
+    this.configData = rawConfigData;
     const parsed = this.parseProjectFiles();
     if (configExists) {
       // Config-level failures (circular extends, bad option values) land in
@@ -172,6 +321,10 @@ export class TsLsExtractor implements SurfaceExtractor {
         throw tsConfigError(ts, configPath, broken);
       }
     }
+    const hasProjectRefs =
+      Array.isArray(parsed.projectReferences) &&
+      parsed.projectReferences.length > 0 &&
+      typeof ts.getParsedCommandLineOfConfigFile === "function";
     const host: tsTypes.LanguageServiceHost = {
       getScriptFileNames: () => [...new Set([...this.currentFileNames(), ...this.overlays.keys()])],
       // A disk edit to a file that was never overlaid must still rebuild the
@@ -208,11 +361,42 @@ export class TsLsExtractor implements SurfaceExtractor {
       readDirectory: ts.sys.readDirectory,
       directoryExists: ts.sys.directoryExists,
       getDirectories: ts.sys.getDirectories,
+      ...(hasProjectRefs
+        ? {
+            getProjectReferences: () => parsed.projectReferences,
+            getParsedCommandLine: (fileName: string) => this.readReferencedConfig(fileName),
+            useSourceOfProjectReferenceRedirect: () => true,
+            useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
+            ...(typeof ts.sys.realpath === "function" ? { realpath: ts.sys.realpath } : {}),
+          }
+        : {}),
     };
     this.service = ts.createLanguageService(host, ts.createDocumentRegistry());
   }
 
-  static async start(opts: { projectRoot: string; ts?: unknown }): Promise<TsLsExtractor> {
+  private readReferencedConfig(fileName: string): tsTypes.ParsedCommandLine | undefined {
+    const key = canonicalFsPath(fileName);
+    if (this.refConfigCache.has(key)) {
+      return this.refConfigCache.get(key);
+    }
+    try {
+      const parsed = this.ts.getParsedCommandLineOfConfigFile(key, undefined, {
+        useCaseSensitiveFileNames: this.ts.sys.useCaseSensitiveFileNames,
+        readDirectory: this.ts.sys.readDirectory,
+        fileExists: this.ts.sys.fileExists,
+        readFile: this.ts.sys.readFile,
+        getCurrentDirectory: this.ts.sys.getCurrentDirectory,
+        onUnRecoverableConfigFileDiagnostic: () => {},
+      });
+      this.refConfigCache.set(key, parsed);
+      return parsed;
+    } catch {
+      this.refConfigCache.set(key, undefined);
+      return undefined;
+    }
+  }
+
+  static async start(opts: { projectRoot: string; configPath?: string; ts?: unknown }): Promise<TsLsExtractor> {
     const ts = (opts.ts as TsModule | undefined) ?? resolveProjectTs(opts.projectRoot);
     if (!ts || typeof ts.createLanguageService !== "function") {
       const err = new Error(
@@ -222,7 +406,11 @@ export class TsLsExtractor implements SurfaceExtractor {
       err.name = "TsResolveError";
       throw err;
     }
-    const extractor = new TsLsExtractor(ts, path.resolve(opts.projectRoot));
+    const extractor = new TsLsExtractor(
+      ts,
+      path.resolve(opts.projectRoot),
+      opts.configPath !== undefined ? path.resolve(opts.configPath) : undefined,
+    );
     // Prime the program so the first primitive is not the one paying for the
     // full type graph. Purely the perf warm-up: a broken tsconfig never
     // reaches here - the constructor rejects it by name (TsConfigError).
@@ -245,6 +433,7 @@ export class TsLsExtractor implements SurfaceExtractor {
   invalidateDiskVersions(): void {
     this.diskEpoch += 1;
     this.fileNamesDirty = true;
+    this.refConfigCache.clear();
   }
 
   /** Every URI currently carrying an in-memory overlay. This is the set
@@ -327,7 +516,11 @@ export class TsLsExtractor implements SurfaceExtractor {
           }
         : {}),
     };
-    const parsed = this.ts.parseJsonConfigFileContent(this.configData, hostSys, this.projectRoot);
+    const configBaseDir = this.configFilePath !== undefined ? path.dirname(this.configFilePath) : this.projectRoot;
+    const parsed =
+      this.configFilePath !== undefined
+        ? this.ts.parseJsonConfigFileContent(this.configData, hostSys, configBaseDir, undefined, this.configFilePath)
+        : this.ts.parseJsonConfigFileContent(this.configData, hostSys, configBaseDir);
     this.cachedFileNames = parsed.fileNames.map((f) => canonicalFsPath(f));
 
     // Collect excluded directory paths declared by tsconfig `exclude`.
@@ -912,6 +1105,233 @@ export class TsLsExtractor implements SurfaceExtractor {
     }
   }
 
+  private isCheckerPrimitiveType(
+    checker: tsTypes.TypeChecker,
+    rootType: tsTypes.Type,
+  ): boolean {
+    const tf = this.ts.TypeFlags;
+    const primMask =
+      tf.StringLike |
+      tf.NumberLike |
+      tf.BooleanLike |
+      tf.BigIntLike |
+      tf.ESSymbolLike |
+      tf.Void |
+      tf.Undefined |
+      tf.Null |
+      tf.Never |
+      tf.Unknown;
+    const constraintMask =
+      tf.TypeParameter | tf.Conditional | tf.IndexedAccess | tf.Substitution;
+    const visiting = new Set<tsTypes.Type>();
+    const memo = new Map<tsTypes.Type, boolean>();
+
+    const isPrim = (t: tsTypes.Type): boolean => {
+      const cached = memo.get(t);
+      if (cached !== undefined) {
+        return cached;
+      }
+      if (visiting.has(t)) {
+        return false;
+      }
+      visiting.add(t);
+      let result = false;
+      if ((t.flags & primMask) !== 0 && (t.flags & tf.Object) === 0 && (t.flags & tf.Intersection) === 0) {
+        result = true;
+      } else if (t.isUnion()) {
+        result = t.types.length > 0 && t.types.every(isPrim);
+      } else if ((t.flags & constraintMask) !== 0) {
+        const base = checker.getBaseConstraintOfType(t);
+        if (base !== undefined && base !== t) {
+          result = isPrim(base);
+        }
+      }
+      visiting.delete(t);
+      memo.set(t, result);
+      return result;
+    };
+
+    return isPrim(rootType);
+  }
+
+  /** True when `defCursor` names a `type` alias whose resolved checker type (or
+   *  base constraint for generic/conditional/indexed aliases) is purely
+   *  primitive or a union of primitives/literals. */
+  isPrimitiveAliasType(defCursor: SourceCursor): boolean {
+    if (this.disposed) {
+      return false;
+    }
+    try {
+      const loc = this.locate(defCursor);
+      if (!loc) {
+        return false;
+      }
+      const program = this.service.getProgram();
+      const sourceFile = program?.getSourceFile(loc.file);
+      if (!program || !sourceFile) {
+        return false;
+      }
+      const decl = this.enclosingTypeDeclaration(sourceFile, loc.offset);
+      if (!decl || !decl.name || !this.ts.isTypeAliasDeclaration(decl)) {
+        return false;
+      }
+      const checker = program.getTypeChecker();
+      const symbol = checker.getSymbolAtLocation(decl.name);
+      if (!symbol) {
+        return false;
+      }
+      return this.isCheckerPrimitiveType(checker, checker.getDeclaredTypeOfSymbol(symbol));
+    } catch {
+      return false;
+    }
+  }
+
+  /** Property/method names contributed SOLELY by primitive prototype branches
+   *  (`String.prototype`, `Number.prototype`, `Boolean.prototype`, etc.) of a
+   *  branded/opaque primitive `type` alias (e.g. `string & { readonly __brand: "id" }`),
+   *  preserving every own member declared on the non-primitive object branch(es). */
+  primitivePrototypeMemberNames(defCursor: SourceCursor): Set<string> {
+    const empty = new Set<string>();
+    if (this.disposed) {
+      return empty;
+    }
+    try {
+      const loc = this.locate(defCursor);
+      if (!loc) {
+        return empty;
+      }
+      const program = this.service.getProgram();
+      const sourceFile = program?.getSourceFile(loc.file);
+      if (!program || !sourceFile) {
+        return empty;
+      }
+      const decl = this.enclosingTypeDeclaration(sourceFile, loc.offset);
+      if (!decl || !decl.name || !this.ts.isTypeAliasDeclaration(decl)) {
+        return empty;
+      }
+      const checker = program.getTypeChecker();
+      const symbol = checker.getSymbolAtLocation(decl.name);
+      if (!symbol) {
+        return empty;
+      }
+      const tf = this.ts.TypeFlags;
+      const constraintMask =
+        tf.TypeParameter | tf.Conditional | tf.IndexedAccess | tf.Substitution;
+      const visiting = new Set<tsTypes.Type>();
+
+      const collectProtoNames = (t: tsTypes.Type): Set<string> => {
+        if (visiting.has(t)) {
+          return new Set<string>();
+        }
+        visiting.add(t);
+        try {
+          if (this.isCheckerPrimitiveType(checker, t)) {
+            return new Set(checker.getPropertiesOfType(t).map((p) => p.name));
+          }
+          if ((t.flags & constraintMask) !== 0) {
+            const base = checker.getBaseConstraintOfType(t);
+            if (base !== undefined && base !== t) {
+              return collectProtoNames(base);
+            }
+          }
+          if (t.isIntersection()) {
+            const primArms: tsTypes.Type[] = [];
+            const otherArms: tsTypes.Type[] = [];
+            for (const arm of t.types) {
+              if (this.isCheckerPrimitiveType(checker, arm)) {
+                primArms.push(arm);
+              } else {
+                otherArms.push(arm);
+              }
+            }
+            if (primArms.length === 0) {
+              return new Set<string>();
+            }
+            const protoNames = new Set<string>();
+            for (const arm of primArms) {
+              for (const prop of checker.getPropertiesOfType(arm)) {
+                protoNames.add(prop.name);
+              }
+            }
+            const ownNames = new Set<string>();
+            for (const arm of otherArms) {
+              const nestedProto = collectProtoNames(arm);
+              for (const prop of checker.getPropertiesOfType(arm)) {
+                if (!nestedProto.has(prop.name)) {
+                  ownNames.add(prop.name);
+                }
+              }
+            }
+            for (const own of ownNames) {
+              protoNames.delete(own);
+            }
+            return protoNames;
+          }
+          if (t.isUnion() && t.types.length > 0) {
+            const armSets = t.types.map((arm) => collectProtoNames(arm));
+            if (armSets.some((s) => s.size === 0)) {
+              return new Set<string>();
+            }
+            const common = new Set<string>();
+            for (const name of armSets[0]) {
+              if (armSets.every((s) => s.has(name))) {
+                common.add(name);
+              }
+            }
+            return common;
+          }
+          return new Set<string>();
+        } finally {
+          visiting.delete(t);
+        }
+      };
+
+      return collectProtoNames(checker.getDeclaredTypeOfSymbol(symbol));
+    } catch {
+      return empty;
+    }
+  }
+
+  /** All distinct exact-name type declaration cursors matching `name`, for
+   *  CLI-side workspace preference, ambiguity reporting, and `--file`
+   *  disambiguation. Returns every exact-name match (including `.d.ts` and
+   *  `node_modules`) so the caller applies one unified preference pass across
+   *  single and solution-style projects. */
+  resolveTypeCandidatesByName(name: string): SourceCursor[] {
+    if (this.disposed) {
+      return [];
+    }
+    try {
+      const hits = this.service
+        .getNavigateToItems(name, NAVTO_MAX_RESULTS)
+        .filter((i) => i.name === name && i.matchKind === "exact" && TS_TYPE_ELEMENT_KINDS.has(i.kind));
+      const program = this.service.getProgram();
+      const dedup = new Map<string, SourceCursor>();
+      for (const hit of hits) {
+        const file = canonicalFsPath(hit.fileName);
+        const text = this.fileText(file);
+        if (text === undefined) {
+          continue;
+        }
+        const sourceFile = program?.getSourceFile(file) ?? program?.getSourceFile(path.resolve(hit.fileName));
+        const decl = sourceFile ? this.enclosingTypeDeclaration(sourceFile, hit.textSpan.start) : undefined;
+        const nameStart = decl?.name?.getStart(sourceFile);
+        const at = positionAt(text, nameStart ?? hit.textSpan.start);
+        const key = `${file}\u0000${at.line}\u0000${at.character}`;
+        if (!dedup.has(key)) {
+          dedup.set(key, {
+            uri: pathToFileURL(file).href,
+            line: at.line,
+            character: at.character,
+          });
+        }
+      }
+      return [...dedup.values()];
+    } catch {
+      return [];
+    }
+  }
+
   /** The by-name resolution leg: a bare type NAME -> the cursor at its
    *  declaration's name token. The product transport's headless sibling, and it
    *  answers from `getNavigateToItems` - the same source the TypeScript
@@ -1000,22 +1420,30 @@ export class TsLsExtractor implements SurfaceExtractor {
       const lc = sourceFile.getLineAndCharacterOfPosition(pos);
       return { line: lc.line, character: lc.character };
     };
-    // ScriptElementKind is a STRING enum; only the kinds a container walk can
-    // act on are mapped, and anything else answers Variable rather than a
-    // guessed container - naming a non-container as one would put a module's
-    // name where a type's belongs.
-    const LSP_KIND: Record<string, number> = {
-      class: 5, interface: 11, enum: 10, "enum member": 22, type: 26,
-      method: 6, function: 12, property: 7, getter: 7, setter: 7,
-      constructor: 9, module: 2, var: 13, let: 13, const: 14, parameter: 13,
-    };
     const walk = (node: tsTypes.NavigationTree): unknown => {
-      const span = node.spans[0] ?? { start: 0, length: 0 };
-      const nameSpan = node.nameSpan ?? span;
+      // Union all `node.spans` so overloaded functions cover every overload
+      // signature AND the implementation body, not only `spans[0]`.
+      let rangeStart = 0;
+      let rangeEnd = 0;
+      if (node.spans.length > 0) {
+        rangeStart = node.spans[0].start;
+        rangeEnd = node.spans[0].start + node.spans[0].length;
+        for (let i = 1; i < node.spans.length; i++) {
+          const s = node.spans[i];
+          if (s.start < rangeStart) {
+            rangeStart = s.start;
+          }
+          const sEnd = s.start + s.length;
+          if (sEnd > rangeEnd) {
+            rangeEnd = sEnd;
+          }
+        }
+      }
+      const nameSpan = node.nameSpan ?? node.spans[0] ?? { start: 0, length: 0 };
       return {
         name: node.text,
-        kind: LSP_KIND[node.kind] ?? 13,
-        range: { start: at(span.start), end: at(span.start + span.length) },
+        kind: TS_LSP_SYMBOL_KIND[node.kind] ?? 13,
+        range: { start: at(rangeStart), end: at(rangeEnd) },
         selectionRange: { start: at(nameSpan.start), end: at(nameSpan.start + nameSpan.length) },
         children: (node.childItems ?? []).map(walk),
       };
@@ -1030,6 +1458,659 @@ export class TsLsExtractor implements SurfaceExtractor {
   /** Backward-compatible alias for `documentSymbols(uri)`. */
   async documentSymbolsForTest(uri: string): Promise<unknown> {
     return this.documentSymbols(uri);
+  }
+
+  supportsCallHierarchy(): boolean {
+    return (
+      !this.disposed &&
+      typeof this.service.prepareCallHierarchy === "function" &&
+      typeof this.service.provideCallHierarchyIncomingCalls === "function"
+    );
+  }
+
+  async prepareCallHierarchy(cursor: SourceCursor): Promise<CallHierarchyItem[]> {
+    if (this.disposed) {
+      throw new Error("TypeScript language service is disposed");
+    }
+    if (!this.supportsCallHierarchy()) {
+      throw new Error("TypeScript language service does not support call hierarchy");
+    }
+    const loc = this.locate(cursor);
+    if (!loc) {
+      return [];
+    }
+    const raw = this.service.prepareCallHierarchy(loc.file, loc.offset);
+    if (raw === undefined) {
+      return [];
+    }
+    const list = Array.isArray(raw) ? raw : [raw];
+    const out: CallHierarchyItem[] = [];
+    for (const item of list) {
+      const mapped = this.toCallHierarchyItem(item);
+      if (mapped !== undefined) {
+        out.push(mapped);
+      }
+    }
+    return out;
+  }
+
+  /** True when `uri` is part of this project's TypeScript/JavaScript program. */
+  hasSourceFile(uri: string): boolean {
+    if (this.disposed) {
+      return false;
+    }
+    try {
+      const file = canonicalFsPath(fileURLToPath(uri));
+      return this.service.getProgram()?.getSourceFile(file) !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  /** When a sibling project imports a `.d.ts` declaration emitted from
+   *  `item.uri` (via `.d.ts.map`) without direct `references` redirection,
+   *  map `item`'s source position onto the `.d.ts` declaration cursor so
+   *  `incomingCalls` still finds cross-project callers. */
+  findMappedDeclarationItem(item: CallHierarchyItem): CallHierarchyItem | undefined {
+    if (this.disposed) {
+      return undefined;
+    }
+    let targetFile: string;
+    try {
+      targetFile = canonicalFsPath(fileURLToPath(item.uri));
+    } catch {
+      return undefined;
+    }
+    const program = this.service.getProgram();
+    if (program === undefined) {
+      return undefined;
+    }
+    const targetLine0 = item.selectionRange.start.line;
+    const targetCol0 = item.selectionRange.start.character;
+    for (const sf of program.getSourceFiles()) {
+      if (!sf.fileName.endsWith(".d.ts") || sf.fileName.includes(`${path.sep}node_modules${path.sep}typescript${path.sep}`)) {
+        continue;
+      }
+      const markerIdx = sf.text.lastIndexOf("sourceMappingURL=");
+      if (markerIdx < 0) {
+        continue;
+      }
+      const rawUrl = sf.text.slice(markerIdx + "sourceMappingURL=".length).split(/\r?\n/)[0].trim();
+      if (rawUrl === "" || rawUrl.startsWith("data:")) {
+        continue;
+      }
+      const sfDir = path.dirname(sf.fileName);
+      let decodedUrl = rawUrl;
+      try {
+        decodedUrl = decodeURIComponent(rawUrl);
+      } catch {
+        decodedUrl = rawUrl;
+      }
+      const decodedMapPath = path.resolve(sfDir, decodedUrl);
+      const rawMapPath = path.resolve(sfDir, rawUrl);
+      const mapPath = fs.existsSync(decodedMapPath) ? decodedMapPath : rawMapPath;
+      let mapJson: { sourceRoot?: unknown; sources?: unknown; mappings?: unknown };
+      try {
+        mapJson = JSON.parse(fs.readFileSync(mapPath, "utf8")) as typeof mapJson;
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(mapJson.sources) || typeof mapJson.mappings !== "string") {
+        continue;
+      }
+      const sourceRoot = typeof mapJson.sourceRoot === "string" ? mapJson.sourceRoot : "";
+      let decodedSourceRoot = sourceRoot;
+      try {
+        decodedSourceRoot = decodeURIComponent(sourceRoot);
+      } catch {
+        decodedSourceRoot = sourceRoot;
+      }
+      const mapDir = path.dirname(mapPath);
+      const srcIdx = mapJson.sources.findIndex((s) => {
+        if (typeof s !== "string") {
+          return false;
+        }
+        if (canonicalFsPath(path.resolve(mapDir, sourceRoot, s)) === targetFile) {
+          return true;
+        }
+        let decodedS = s;
+        try {
+          decodedS = decodeURIComponent(s);
+        } catch {
+          return false;
+        }
+        return (
+          canonicalFsPath(path.resolve(mapDir, sourceRoot, decodedS)) === targetFile ||
+          canonicalFsPath(path.resolve(mapDir, decodedSourceRoot, decodedS)) === targetFile
+        );
+      });
+      if (srcIdx < 0) {
+        continue;
+      }
+      const genPos = findGeneratedPosInSourceMap(mapJson.mappings, srcIdx, targetLine0, targetCol0);
+      if (genPos === undefined) {
+        continue;
+      }
+      const dtsFile = canonicalFsPath(sf.fileName);
+      const dtsUri = pathToFileURL(dtsFile).href;
+      const dtsLoc = this.locate({ uri: dtsUri, line: genPos.line, character: genPos.character });
+      if (dtsLoc !== undefined) {
+        const prepared = this.service.prepareCallHierarchy(dtsLoc.file, dtsLoc.offset);
+        const first = Array.isArray(prepared) ? prepared[0] : prepared;
+        if (first !== undefined) {
+          const mapped = this.toCallHierarchyItem(first);
+          if (mapped !== undefined) {
+            return mapped;
+          }
+        }
+      }
+      return {
+        ...item,
+        uri: dtsUri,
+        range: { start: genPos, end: { line: genPos.line, character: genPos.character + item.name.length } },
+        selectionRange: { start: genPos, end: { line: genPos.line, character: genPos.character + item.name.length } },
+      };
+    }
+    return undefined;
+  }
+
+  async incomingCalls(item: CallHierarchyItem): Promise<CallHierarchyIncomingCall[]> {
+    if (this.disposed) {
+      throw new Error("TypeScript language service is disposed");
+    }
+    if (!this.supportsCallHierarchy()) {
+      throw new Error("TypeScript language service does not support call hierarchy");
+    }
+    const loc = this.locate({
+      uri: item.uri,
+      line: item.selectionRange.start.line,
+      character: item.selectionRange.start.character,
+    });
+    if (!loc) {
+      throw new Error(`cannot locate call-hierarchy item in ${item.uri}`);
+    }
+    const rawCalls = this.service.provideCallHierarchyIncomingCalls(loc.file, loc.offset) ?? [];
+    const out: CallHierarchyIncomingCall[] = [];
+    for (const call of rawCalls) {
+      const from = this.toCallHierarchyItem(call.from);
+      if (from === undefined) {
+        continue;
+      }
+      const fromFile = canonicalFsPath(call.from.file);
+      const fromText = this.fileText(fromFile);
+      const fromRanges: LspRange[] = [];
+      if (fromText !== undefined) {
+        for (const span of call.fromSpans ?? []) {
+          fromRanges.push({
+            start: positionAt(fromText, span.start),
+            end: positionAt(fromText, span.start + span.length),
+          });
+        }
+      }
+      out.push({ from, fromRanges });
+    }
+    // TypeScript's `provideCallHierarchyIncomingCalls` returns `[]` on ambient
+    // `.d.ts` `declare const fn: (...) => ...` arrow exports; supplement via
+    // `findReferences` accepting ONLY genuine call sites (never imports/types).
+    if (loc.file.endsWith(".d.ts") && out.length === 0) {
+      this.appendDtsReferenceCallers(loc.file, loc.offset, out);
+    }
+    // TypeScript's FindAllReferences omits cross-file CommonJS `require(...)`
+    // callers for `module.exports` exports; supplement via the TypeChecker on
+    // JS CommonJS modules so plain JS projects stay accurate.
+    if (/\.[cm]?jsx?$/i.test(loc.file)) {
+      this.appendCommonJsIncomingCalls(loc.file, loc.offset, out);
+    }
+    return out;
+  }
+
+  /** Return the enclosing call/new/tagged-template node ONLY when `ident` is
+   *  the actual callee (directly `fn(...)` or via property access `ns.fn(...)`),
+   *  rejecting imports, exports, type queries, and argument references. */
+  private findCalleeCallNode(
+    ident: tsTypes.Identifier,
+  ): tsTypes.CallExpression | tsTypes.NewExpression | tsTypes.TaggedTemplateExpression | undefined {
+    let expr: tsTypes.Node = ident;
+    if (expr.parent !== undefined && this.ts.isPropertyAccessExpression(expr.parent) && expr.parent.name === expr) {
+      expr = expr.parent;
+    }
+    while (expr.parent !== undefined && this.ts.isParenthesizedExpression(expr.parent)) {
+      expr = expr.parent;
+    }
+    const parent = expr.parent;
+    if (parent === undefined) {
+      return undefined;
+    }
+    if ((this.ts.isCallExpression(parent) || this.ts.isNewExpression(parent)) && parent.expression === expr) {
+      return parent;
+    }
+    if (this.ts.isTaggedTemplateExpression(parent) && parent.tag === expr) {
+      return parent;
+    }
+    return undefined;
+  }
+
+  private appendDtsReferenceCallers(
+    dtsFile: string,
+    dtsOffset: number,
+    out: CallHierarchyIncomingCall[],
+  ): void {
+    const program = this.service.getProgram();
+    if (program === undefined) {
+      return;
+    }
+    const refGroups = this.service.findReferences(dtsFile, dtsOffset);
+    if (refGroups === undefined || refGroups.length === 0) {
+      return;
+    }
+    const existingSites = new Set<string>();
+    for (const call of out) {
+      for (const r of call.fromRanges) {
+        existingSites.add(`${call.from.uri}\u0000${r.start.line}\u0000${r.start.character}`);
+      }
+    }
+    const grouped = new Map<string, { from: CallHierarchyItem; fromRanges: LspRange[] }>();
+    const nodeModulesSeg = `${path.sep}node_modules${path.sep}`;
+
+    for (const group of refGroups) {
+      for (const entry of group.references) {
+        if (entry.isDefinition) {
+          continue;
+        }
+        const refFile = canonicalFsPath(entry.fileName);
+        if (refFile.includes(nodeModulesSeg)) {
+          continue;
+        }
+        const refSf = program.getSourceFile(refFile);
+        if (refSf === undefined || refSf.isDeclarationFile) {
+          continue;
+        }
+        const ident = this.findIdentifierAtOffset(refSf, entry.textSpan.start);
+        if (ident === undefined) {
+          continue;
+        }
+        const callNode = this.findCalleeCallNode(ident);
+        if (callNode === undefined) {
+          continue;
+        }
+        const refUri = pathToFileURL(refFile).href;
+        const refText = this.fileText(refFile) ?? refSf.text;
+        const siteStart = positionAt(refText, ident.getStart(refSf));
+        const siteKey = `${refUri}\u0000${siteStart.line}\u0000${siteStart.character}`;
+        if (existingSites.has(siteKey)) {
+          continue;
+        }
+        existingSites.add(siteKey);
+        const fromItem = this.enclosingCallHierarchyItem(refSf, callNode);
+        if (fromItem === undefined) {
+          continue;
+        }
+        const groupKey = `${fromItem.uri}\u0000${fromItem.selectionRange.start.line}\u0000${fromItem.selectionRange.start.character}\u0000${fromItem.name}`;
+        let bucket = grouped.get(groupKey);
+        if (bucket === undefined) {
+          bucket = { from: fromItem, fromRanges: [] };
+          grouped.set(groupKey, bucket);
+        }
+        bucket.fromRanges.push({ start: siteStart, end: positionAt(refText, ident.getEnd()) });
+      }
+    }
+    for (const entry of grouped.values()) {
+      out.push(entry);
+    }
+  }
+
+  private appendCommonJsIncomingCalls(
+    targetFile: string,
+    targetOffset: number,
+    out: CallHierarchyIncomingCall[],
+  ): void {
+    const program = this.service.getProgram();
+    if (program === undefined) {
+      return;
+    }
+    const targetSf = program.getSourceFile(targetFile);
+    if (targetSf === undefined) {
+      return;
+    }
+    // Only CommonJS modules (`module.exports` / `exports.*`) need this supplement;
+    // ESM exports are already handled natively by `provideCallHierarchyIncomingCalls`.
+    const cjsIndicator = (targetSf as unknown as { commonJsModuleIndicator?: unknown }).commonJsModuleIndicator;
+    if (cjsIndicator === undefined) {
+      return;
+    }
+    const checker = program.getTypeChecker();
+    const targetIdent = this.findIdentifierAtOffset(targetSf, targetOffset);
+    if (targetIdent === undefined) {
+      return;
+    }
+    const targetSym = checker.getSymbolAtLocation(targetIdent);
+    if (targetSym === undefined) {
+      return;
+    }
+    const targetIdentStart = targetIdent.getStart(targetSf);
+    const resolveFinalSymbol = (sym: tsTypes.Symbol | undefined): tsTypes.Symbol | undefined => {
+      let cur = sym;
+      const seen = new Set<tsTypes.Symbol>();
+      while (cur !== undefined && (cur.flags & this.ts.SymbolFlags.Alias) !== 0 && !seen.has(cur)) {
+        seen.add(cur);
+        try {
+          cur = checker.getAliasedSymbol(cur);
+        } catch {
+          break;
+        }
+      }
+      return cur;
+    };
+
+    const targetSymbols = new Set<tsTypes.Symbol>([targetSym]);
+    const finalTargetSym = resolveFinalSymbol(targetSym);
+    if (finalTargetSym !== undefined) {
+      targetSymbols.add(finalTargetSym);
+    }
+    const targetDefStarts = new Set<number>([targetIdentStart]);
+    // When targeting a named FunctionExpression assigned directly to an export
+    // (`exports.helper = function helper(x) {}` or `{ api: function helper() {} }`),
+    // include the assigned LHS export symbol so `require(...)` callers match it.
+    if (
+      targetIdent.parent !== undefined &&
+      this.ts.isFunctionExpression(targetIdent.parent) &&
+      targetIdent.parent.name === targetIdent
+    ) {
+      const fnExpr = targetIdent.parent;
+      const holder = fnExpr.parent;
+      if (holder !== undefined && this.ts.isBinaryExpression(holder) && holder.right === fnExpr) {
+        const lhsSym = resolveFinalSymbol(checker.getSymbolAtLocation(holder.left));
+        if (lhsSym !== undefined) {
+          targetSymbols.add(lhsSym);
+        }
+        if (this.ts.isPropertyAccessExpression(holder.left)) {
+          const lhsNameSym = resolveFinalSymbol(checker.getSymbolAtLocation(holder.left.name));
+          if (lhsNameSym !== undefined) {
+            targetSymbols.add(lhsNameSym);
+          }
+          targetDefStarts.add(holder.left.getStart(targetSf));
+          targetDefStarts.add(holder.left.name.getStart(targetSf));
+        } else if (this.ts.isIdentifier(holder.left)) {
+          targetDefStarts.add(holder.left.getStart(targetSf));
+        }
+      } else if (holder !== undefined && this.ts.isPropertyAssignment(holder) && holder.initializer === fnExpr) {
+        const propSym = resolveFinalSymbol(checker.getSymbolAtLocation(holder.name));
+        if (propSym !== undefined) {
+          targetSymbols.add(propSym);
+        }
+        targetDefStarts.add(holder.name.getStart(targetSf));
+      }
+    }
+
+    const exprTargetsTarget = (expr: tsTypes.Expression): boolean => {
+      const exprSym = resolveFinalSymbol(checker.getSymbolAtLocation(expr));
+      if (exprSym !== undefined && targetSymbols.has(exprSym)) {
+        return true;
+      }
+      if (this.ts.isFunctionExpression(expr) && expr.name !== undefined) {
+        const fnSym = resolveFinalSymbol(checker.getSymbolAtLocation(expr.name));
+        if (fnSym !== undefined && targetSymbols.has(fnSym)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const declTargetsTarget = (decl: tsTypes.Node | undefined): boolean => {
+      if (decl === undefined || decl.getSourceFile() !== targetSf) {
+        return false;
+      }
+      if (this.ts.isPropertyAssignment(decl)) {
+        return exprTargetsTarget(decl.initializer);
+      }
+      if (this.ts.isShorthandPropertyAssignment(decl)) {
+        const valSym = resolveFinalSymbol(checker.getShorthandAssignmentValueSymbol(decl));
+        return valSym !== undefined && targetSymbols.has(valSym);
+      }
+      if (this.ts.isBinaryExpression(decl)) {
+        return exprTargetsTarget(decl.right);
+      }
+      if (
+        this.ts.isPropertyAccessExpression(decl) &&
+        decl.parent !== undefined &&
+        this.ts.isBinaryExpression(decl.parent) &&
+        decl.parent.left === decl
+      ) {
+        return exprTargetsTarget(decl.parent.right);
+      }
+      return false;
+    };
+
+    const existingSites = new Set<string>();
+    for (const call of out) {
+      for (const r of call.fromRanges) {
+        existingSites.add(`${call.from.uri}\u0000${r.start.line}\u0000${r.start.character}`);
+      }
+    }
+
+    const grouped = new Map<string, { from: CallHierarchyItem; fromRanges: LspRange[] }>();
+    const nodeModulesSeg = `${path.sep}node_modules${path.sep}`;
+
+    for (const sf of program.getSourceFiles()) {
+      if (sf === targetSf || sf.isDeclarationFile || sf.fileName.includes(nodeModulesSeg)) {
+        continue;
+      }
+      if (!sf.text.includes("require") && !sf.text.includes("import")) {
+        continue;
+      }
+      const sfFile = canonicalFsPath(sf.fileName);
+      const sfUri = pathToFileURL(sfFile).href;
+      const sfText = this.fileText(sfFile) ?? sf.text;
+
+      const visit = (node: tsTypes.Node): void => {
+        if (this.ts.isCallExpression(node) || this.ts.isNewExpression(node)) {
+          const expr = node.expression;
+          const callee = this.ts.isPropertyAccessExpression(expr) ? expr.name : expr;
+          if (this.ts.isIdentifier(callee)) {
+            const rawSym = checker.getSymbolAtLocation(callee);
+            const resolved = resolveFinalSymbol(rawSym);
+            let matches = resolved !== undefined && targetSymbols.has(resolved);
+            if (!matches && resolved !== undefined) {
+              const decls: tsTypes.Declaration[] = [];
+              if (resolved.valueDeclaration !== undefined) {
+                decls.push(resolved.valueDeclaration);
+              }
+              if (resolved.declarations !== undefined) {
+                for (const d of resolved.declarations) {
+                  if (d !== resolved.valueDeclaration) {
+                    decls.push(d);
+                  }
+                }
+              }
+              matches = decls.some((d) => declTargetsTarget(d));
+            }
+            if (
+              !matches &&
+              rawSym?.valueDeclaration !== undefined &&
+              this.ts.isBindingElement(rawSym.valueDeclaration)
+            ) {
+              const defs = this.service.getDefinitionAtPosition(sf.fileName, callee.getStart(sf));
+              matches = Boolean(
+                defs?.some((d) => {
+                  if (canonicalFsPath(d.fileName) !== targetFile) {
+                    return false;
+                  }
+                  if (targetDefStarts.has(d.textSpan.start)) {
+                    return true;
+                  }
+                  const defIdent = this.findIdentifierAtOffset(targetSf, d.textSpan.start);
+                  return (
+                    declTargetsTarget(defIdent?.parent) ||
+                    declTargetsTarget(defIdent?.parent?.parent)
+                  );
+                }),
+              );
+            }
+            if (matches) {
+              const callStart = callee.getStart(sf);
+              const callEnd = callee.getEnd();
+              const siteStart = positionAt(sfText, callStart);
+              const siteKey = `${sfUri}\u0000${siteStart.line}\u0000${siteStart.character}`;
+              if (!existingSites.has(siteKey)) {
+                existingSites.add(siteKey);
+                const fromItem = this.enclosingCallHierarchyItem(sf, node);
+                if (fromItem !== undefined) {
+                  const groupKey = `${fromItem.uri}\u0000${fromItem.selectionRange.start.line}\u0000${fromItem.selectionRange.start.character}\u0000${fromItem.name}`;
+                  let bucket = grouped.get(groupKey);
+                  if (bucket === undefined) {
+                    bucket = { from: fromItem, fromRanges: [] };
+                    grouped.set(groupKey, bucket);
+                  }
+                  bucket.fromRanges.push({ start: siteStart, end: positionAt(sfText, callEnd) });
+                }
+              }
+            }
+          }
+        }
+        this.ts.forEachChild(node, visit);
+      };
+      visit(sf);
+    }
+
+    for (const entry of grouped.values()) {
+      out.push(entry);
+    }
+  }
+
+  private findIdentifierAtOffset(sf: tsTypes.SourceFile, offset: number): tsTypes.Identifier | undefined {
+    let found: tsTypes.Identifier | undefined;
+    const visit = (node: tsTypes.Node): void => {
+      if (found !== undefined) {
+        return;
+      }
+      if (offset < node.getFullStart() || offset > node.getEnd()) {
+        return;
+      }
+      if (this.ts.isIdentifier(node) && offset >= node.getStart(sf) && offset <= node.getEnd()) {
+        found = node;
+        return;
+      }
+      this.ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return found;
+  }
+
+  private enclosingCallHierarchyItem(sf: tsTypes.SourceFile, node: tsTypes.Node): CallHierarchyItem | undefined {
+    const sfFile = canonicalFsPath(sf.fileName);
+    const sfUri = pathToFileURL(sfFile).href;
+    const sfText = this.fileText(sfFile) ?? sf.text;
+    let cur: tsTypes.Node | undefined = node.parent;
+    while (cur !== undefined && !this.ts.isSourceFile(cur)) {
+      if (
+        this.ts.isFunctionDeclaration(cur) ||
+        this.ts.isMethodDeclaration(cur) ||
+        this.ts.isFunctionExpression(cur) ||
+        this.ts.isArrowFunction(cur) ||
+        this.ts.isGetAccessorDeclaration(cur) ||
+        this.ts.isSetAccessorDeclaration(cur) ||
+        this.ts.isConstructorDeclaration(cur)
+      ) {
+        const named = (cur as { name?: tsTypes.PropertyName }).name;
+        const probeOffsets: number[] = [];
+        let synthBinding: { nameNode: tsTypes.MemberName; spanNode: tsTypes.Node } | undefined;
+        if (named !== undefined) {
+          probeOffsets.push(named.getStart(sf));
+        } else {
+          const parent: tsTypes.Node | undefined = cur.parent;
+          if (parent !== undefined) {
+            if (this.ts.isVariableDeclaration(parent) && this.ts.isIdentifier(parent.name)) {
+              probeOffsets.push(parent.name.getStart(sf));
+            } else if (this.ts.isPropertyAssignment(parent) || this.ts.isPropertyDeclaration(parent)) {
+              probeOffsets.push(parent.name.getStart(sf));
+              if (this.ts.isIdentifier(parent.name)) {
+                synthBinding = { nameNode: parent.name, spanNode: parent };
+              }
+            } else if (
+              this.ts.isBinaryExpression(parent) &&
+              parent.operatorToken.kind === this.ts.SyntaxKind.EqualsToken &&
+              parent.right === cur
+            ) {
+              if (this.ts.isPropertyAccessExpression(parent.left)) {
+                probeOffsets.push(parent.left.name.getStart(sf));
+                synthBinding = { nameNode: parent.left.name, spanNode: parent };
+              } else if (this.ts.isIdentifier(parent.left)) {
+                probeOffsets.push(parent.left.getStart(sf));
+              }
+            }
+          }
+          probeOffsets.push(cur.getStart(sf));
+        }
+        for (const pos of probeOffsets) {
+          const raw = this.service.prepareCallHierarchy(sf.fileName, pos);
+          const first = Array.isArray(raw) ? raw[0] : raw;
+          if (first !== undefined) {
+            const mapped = this.toCallHierarchyItem(first);
+            if (mapped !== undefined) {
+              return mapped;
+            }
+          }
+        }
+        if (synthBinding !== undefined) {
+          const { nameNode, spanNode } = synthBinding;
+          return {
+            name: nameNode.text,
+            kind: 12,
+            uri: sfUri,
+            range: {
+              start: positionAt(sfText, spanNode.getStart(sf)),
+              end: positionAt(sfText, spanNode.getEnd()),
+            },
+            selectionRange: {
+              start: positionAt(sfText, nameNode.getStart(sf)),
+              end: positionAt(sfText, nameNode.getEnd()),
+            },
+          };
+        }
+      }
+      cur = cur.parent;
+    }
+    const raw = this.service.prepareCallHierarchy(sf.fileName, 0);
+    const first = Array.isArray(raw) ? raw[0] : raw;
+    if (first !== undefined) {
+      const mapped = this.toCallHierarchyItem(first);
+      if (mapped !== undefined) {
+        return mapped;
+      }
+    }
+    return {
+      name: path.basename(sfFile),
+      kind: 2,
+      uri: sfUri,
+      range: { start: { line: 0, character: 0 }, end: positionAt(sfText, sfText.length) },
+      selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+    };
+  }
+
+  private toCallHierarchyItem(item: tsTypes.CallHierarchyItem): CallHierarchyItem | undefined {
+    const file = canonicalFsPath(item.file);
+    const text = this.fileText(file);
+    if (text === undefined) {
+      return undefined;
+    }
+    const range: LspRange = {
+      start: positionAt(text, item.span.start),
+      end: positionAt(text, item.span.start + item.span.length),
+    };
+    const selectionRange: LspRange = {
+      start: positionAt(text, item.selectionSpan.start),
+      end: positionAt(text, item.selectionSpan.start + item.selectionSpan.length),
+    };
+    return {
+      name: item.name,
+      kind: TS_LSP_SYMBOL_KIND[item.kind] ?? 12,
+      ...(typeof item.containerName === "string" && item.containerName.length > 0
+        ? { detail: item.containerName }
+        : {}),
+      uri: pathToFileURL(file).href,
+      range,
+      selectionRange,
+    };
   }
 
   private locate(cursor: SourceCursor): { file: string; offset: number } | undefined {

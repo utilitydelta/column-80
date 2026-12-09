@@ -704,6 +704,7 @@
     "vscode:prepublish": "npm run build",
     "build": "node esbuild.mjs",
     "build:cli": "node esbuild.cli.mjs",
+    "pack:cli": "npm run build:cli && node scripts/stage-cli-pkg.mjs",
     "bench:c80": "node scripts/c80-bench.mjs",
     "native:build": "node native/build.mjs",
     "watch": "node esbuild.mjs --watch",

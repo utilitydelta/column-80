@@ -135,17 +135,28 @@ export function reachQueries(fn: FunctionUnderReview, lang: CriticizeLang): read
   }
   const seen = new Set<string>();
   const out: ReachQuery[] = [];
+  let prevTrimmed = "";
   for (const entry of bodyLines(fn, lang)) {
     for (const hit of entry.masked.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
       const name = hit[0];
-      if (name.length < 2 || NEVER_ASK.has(name.toLowerCase()) || seen.has(name)) {
+      const index = hit.index ?? 0;
+      const before = entry.masked.slice(0, index).trimEnd();
+      const lead = before.length > 0 ? before : prevTrimmed;
+      // Member/path-qualified names (`.from(...)`, `.use(...)`, `T::from(...)`)
+      // denote methods or associated functions rather than statement keywords.
+      const memberQualified = lead.endsWith(".") || lead.endsWith("::");
+      if (name.length < 2 || (!memberQualified && NEVER_ASK.has(name.toLowerCase())) || seen.has(name)) {
         continue;
       }
       seen.add(name);
-      out.push({ name, line: entry.line, character: hit.index ?? 0 });
+      out.push({ name, line: entry.line, character: index });
       if (out.length >= REACH_QUERY_CAP) {
         return out;
       }
+    }
+    const trimmed = entry.masked.trim();
+    if (trimmed.length > 0) {
+      prevTrimmed = trimmed;
     }
   }
   return out;

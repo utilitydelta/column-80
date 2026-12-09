@@ -108,3 +108,11 @@ Independent real-world usage during a Rust refactor (`SchemaLane` in `celeriant_
    - **Phase 2:** Ship headless call hierarchy + **`c80 callers <file::fn>`** (blast radius, workspace-only `--usages`, opt-in `--reach`) across Rust, Go, TypeScript, and Python.
    - **Defer `c80 tests` out of Session 2:** both live dogfooding (`scripts/ff.py`) and all 109 benchmark runs confirmed agents already prefer repo-native test runners (`cargo test`, `go test`, `npm test`, `scripts/ff.py`). Revisit only if real usage asks for `failureDigest` wrapping.
 3. **Update deployment guidance (Session 4):** Pair `SKILL.md` with a 2-line `AGENTS.md` pointer (lifts `agy` adoption from `28%` -> `100%`), and keep `c80 mcp` thin (~110 lines over `c80d`) primarily for OpenCode / smaller local models.
+
+---
+
+## 6. Post-Session 2 Status Update (`session-v82`)
+
+All six Section 3 `c80 shape` defects and headless `c80 callers` (Rust, Go, TypeScript/JS, Python) are now implemented on `feat/c80-cli` and verified live across `column-80`, `arrow-rs-object-store`, and `badger` (`21/21` pass in `7.09s`, `0` orphans, `0` `not-found`/empty-body regressions on `Options`, `table.Options`, `WriteBatch`, `Entry`, `Item`, `CompressionType`, `OpenTable`, `PutOptions`, `Error`, `Attributes::insert`, `DropCause`, and `walkDataShape`). The updated drop-in skill template and 2-line `AGENTS.md` pointer live in [c80-cli/SKILL-template.md](c80-cli/SKILL-template.md).
+
+Re-running the `agy-h2-rule` Go tasks (`GO-1`, `GO-2`) to measure the post-fix Go token delta empirically is still pending; the Section 2 table above remains the unmodified Session 3 pre-fix baseline.

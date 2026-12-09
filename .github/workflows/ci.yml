@@ -53,8 +53,11 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run typecheck:cli
+      - run: npm run build:cli
       - run: npm run test:unit
       - run: npm run build
+      - run: npm run pack:cli
       # The native pair compiles on every push, on the one runner that can also prove it runs:
       # `--list` against a box with no audio device must exit 2 with a sentence, not crash.
       - uses: actions/cache@v4

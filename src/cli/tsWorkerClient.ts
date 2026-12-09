@@ -7,6 +7,7 @@ import * as path from "path";
 import { Worker } from "worker_threads";
 import type { SourceCursor, QualifyEdit } from "../core/extraction";
 import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
+import type { CallersOutcomeData, CallersParams } from "./callersCore";
 import type { RemediateParams, RemediateReply } from "./remediateCore";
 
 interface Pending {
@@ -143,6 +144,10 @@ export class TsWorkerClient {
       character: cursor.character,
     })) as QualifyEdit | null;
     return result ?? undefined;
+  }
+
+  async callers(params: CallersParams): Promise<CallersOutcomeData> {
+    return (await this.request("callers", { ...params })) as CallersOutcomeData;
   }
 
   async dispose(): Promise<void> {

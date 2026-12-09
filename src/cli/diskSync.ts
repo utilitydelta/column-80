@@ -15,9 +15,10 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import { canonicalRoot } from "./paths";
 import { ProjectPool } from "./projectPool";
+import { collectTsManifestFiles } from "./tsConfigRefs";
 
 interface StatRecord {
   mtimeMs: number;
@@ -32,8 +33,86 @@ interface StatRecord {
 const HASH_CAP = 1024 * 1024;
 const TS_FAMILY = new Set(["typescript", "typescriptreact", "javascript", "javascriptreact"]);
 
+const WATCHED_EXTENSIONS: Record<string, readonly string[]> = {
+  go: [".go"],
+  python: [".py", ".pyi"],
+  rust: [".rs"],
+};
+
+const WATCH_SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "target",
+  ".venv",
+  "venv",
+  "vendor",
+  "dist",
+  "build",
+  "__pycache__",
+  "bin",
+  "obj",
+  ".next",
+  "coverage",
+  ".mypy_cache",
+  ".pytest_cache",
+  ".ruff_cache",
+  ".tox",
+]);
+
+const MAX_WATCHED_DIRS = 2000;
+const MAX_WATCHED_FILES = 5000;
+
 function manifestFamily(languageId: string): string {
   return TS_FAMILY.has(languageId) ? "typescript" : languageId;
+}
+
+/** Bounded snapshot of source files under `projectRoot` for stdio LSP servers
+ *  that do not watch unopened files on disk (`gopls`, `pyright`, `rust-analyzer`).
+ *  Uses nanosecond stat metadata (zero file reads, zero `fs.watch` / inotify). */
+function scanWatchedFiles(projectRoot: string, family: string): Map<string, string> | undefined {
+  const exts = WATCHED_EXTENSIONS[family];
+  if (exts === undefined) {
+    return undefined;
+  }
+  const out = new Map<string, string>();
+  const queue: string[] = [canonicalRoot(projectRoot)];
+  let dirsVisited = 0;
+
+  while (queue.length > 0 && dirsVisited < MAX_WATCHED_DIRS && out.size < MAX_WATCHED_FILES) {
+    const dir = queue.shift()!;
+    dirsVisited += 1;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (WATCH_SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) {
+          continue;
+        }
+        if (dirsVisited + queue.length < MAX_WATCHED_DIRS) {
+          queue.push(path.join(dir, entry.name));
+        }
+        continue;
+      }
+      if (!entry.isFile() || out.size >= MAX_WATCHED_FILES) {
+        continue;
+      }
+      if (!exts.some((ext) => entry.name.endsWith(ext))) {
+        continue;
+      }
+      const abs = path.join(dir, entry.name);
+      try {
+        const st = fs.statSync(abs, { bigint: true });
+        out.set(pathToFileURL(abs).href, `${st.mtimeNs}:${st.ctimeNs}:${st.size}:${st.ino}`);
+      } catch {
+        // file vanished mid-scan; next query catches it
+      }
+    }
+  }
+  return out;
 }
 
 export interface SyncResult {
@@ -120,13 +199,17 @@ export class DiskSync {
   // sharing one `.git` directory each observe a checkout/index change instead
   // of one package consuming the signal for the rest.
   private readonly gitStamps = new Map<string, string>();
+  // Bounded per-project source-file snapshots for stdio LSP servers (`gopls`,
+  // `pyright`, `rust-analyzer`) so edits/creates/deletes in unopened files are
+  // forwarded via `workspace/didChangeWatchedFiles` before the next query.
+  private readonly watchedSnapshots = new Map<string, Map<string, string>>();
 
   constructor(private readonly pool: ProjectPool) {}
 
-  /** Seed the git-stamp and manifest-stat baselines when an extractor starts,
-   *  so a manifest edit or `git checkout` occurring between `c80 warm` and the
-   *  first query is detected on that very first query rather than silently
-   *  absorbed as "first sight". */
+  /** Seed the git-stamp, manifest-stat, and watched-file baselines when an
+   *  extractor starts, so edits occurring between `c80 warm` and the first
+   *  query are detected on that very first query rather than silently absorbed
+   *  as "first sight". */
   prime(projectRoot: string, languageId: string): void {
     const root = canonicalRoot(projectRoot);
     const family = manifestFamily(languageId);
@@ -143,6 +226,12 @@ export class DiskSync {
         }
       }
     }
+    if (!this.watchedSnapshots.has(stampKey)) {
+      const snap = scanWatchedFiles(root, family);
+      if (snap !== undefined) {
+        this.watchedSnapshots.set(stampKey, snap);
+      }
+    }
   }
 
   /** Drain every change for this extractor before a query, under its exclusive
@@ -154,6 +243,7 @@ export class DiskSync {
       let closed = 0;
       const family = manifestFamily(handle.languageId);
       const tracked = await handle.trackedUris();
+      const trackedSet = new Set<string>(tracked);
       const uris = new Set<string>([...tracked, ...extraUris]);
 
       // A `git checkout` can rewrite files (including >1MB files above
@@ -163,9 +253,10 @@ export class DiskSync {
       const stampKey = `${family}\u0000${root}`;
       const stamp = this.readGitStamp(root);
       const prevStamp = this.gitStamps.get(stampKey);
+      const gitChanged = prevStamp !== undefined && prevStamp !== stamp;
       if (prevStamp !== stamp) {
         this.gitStamps.set(stampKey, stamp);
-        if (prevStamp !== undefined) {
+        if (gitChanged) {
           for (const uri of uris) {
             this.statCache.delete(uri);
           }
@@ -183,7 +274,7 @@ export class DiskSync {
         const now = statSafe(fsPath);
         const before = this.statCache.get(uri);
         if (now === undefined) {
-          if (before !== undefined || tracked.includes(uri)) {
+          if (before !== undefined || trackedSet.has(uri)) {
             await handle.closeDocument(uri);
             closed += 1;
           }
@@ -212,6 +303,92 @@ export class DiskSync {
           }
         }
         this.statCache.set(uri, now);
+      }
+
+      // Forward untracked source-file creates, edits, and deletes to stdio LSP
+      // servers so whole-project queries (`c80 callers`) never read stale
+      // indexes on sibling files that were never opened via `didOpen`.
+      if (handle.notifyWatchedFiles !== undefined) {
+        const currentSnap = scanWatchedFiles(root, family);
+        if (currentSnap !== undefined) {
+          const prevSnap = this.watchedSnapshots.get(stampKey);
+          this.watchedSnapshots.set(stampKey, currentSnap);
+          if (prevSnap !== undefined) {
+            let newGoPackageDir = false;
+            let prevGoDirs: Set<string> | undefined;
+            if (family === "go") {
+              prevGoDirs = new Set<string>();
+              for (const prevUri of prevSnap.keys()) {
+                const prevPath = pathFromUri(prevUri);
+                if (prevPath !== undefined) {
+                  prevGoDirs.add(path.dirname(prevPath));
+                }
+              }
+            }
+            const changes: Array<{ uri: string; type: 1 | 2 | 3 }> = [];
+            for (const [uri, fileStamp] of currentSnap) {
+              const old = prevSnap.get(uri);
+              if (old === undefined) {
+                changes.push({ uri, type: 1 });
+                if (prevGoDirs !== undefined) {
+                  const fsPath = pathFromUri(uri);
+                  if (fsPath !== undefined && !prevGoDirs.has(path.dirname(fsPath))) {
+                    newGoPackageDir = true;
+                  }
+                }
+              } else if ((old !== fileStamp || gitChanged) && !trackedSet.has(uri)) {
+                changes.push({ uri, type: 2 });
+              }
+            }
+            for (const uri of prevSnap.keys()) {
+              if (!currentSnap.has(uri)) {
+                // Only emit `type: 3` (Deleted) when the file is actually gone
+                // from disk: a repo exceeding `MAX_WATCHED_FILES` can drop
+                // existing untouched files past the scan cap without deleting them.
+                const fsPath = pathFromUri(uri);
+                if (fsPath !== undefined) {
+                  try {
+                    if (fs.existsSync(fsPath)) {
+                      continue;
+                    }
+                  } catch {
+                    // stat error: fall through and treat as gone
+                  }
+                }
+                changes.push({ uri, type: 3 });
+              }
+            }
+            if (newGoPackageDir) {
+              // gopls does not add previously-unseen package directories to its
+              // workspace package graph via `workspace/didChangeWatchedFiles`
+              // alone; restart only when a new Go package directory appears and
+              // await readiness so the following query never sees a cold server.
+              await this.pool.restart(root, languageId);
+              await this.pool.waitReady(root, languageId, 45_000);
+              for (const uri of uris) {
+                this.statCache.delete(uri);
+              }
+              const fresh = await this.pool.get(root, languageId);
+              for (const uri of extraUris) {
+                const fsPath = pathFromUri(uri);
+                if (fsPath === undefined) {
+                  continue;
+                }
+                const now = statSafe(fsPath);
+                if (now !== undefined) {
+                  try {
+                    await fresh.ensureOpen(uri, fs.readFileSync(fsPath, "utf8"));
+                    this.statCache.set(uri, now);
+                  } catch {
+                    // best effort; next query retries
+                  }
+                }
+              }
+            } else if (changes.length > 0) {
+              await handle.notifyWatchedFiles(changes);
+            }
+          }
+        }
       }
 
       let invalidated = 0;
@@ -256,7 +433,7 @@ export class DiskSync {
   private manifestsFor(projectRoot: string, family: string): string[] {
     switch (family) {
       case "typescript":
-        return [path.join(projectRoot, "tsconfig.json")];
+        return collectTsManifestFiles(projectRoot);
       case "rust":
         return [path.join(projectRoot, "Cargo.toml")];
       case "go":

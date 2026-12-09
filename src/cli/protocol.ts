@@ -7,7 +7,24 @@
  * envelope the blind tests pin.
  */
 
-export type CliCommand = "verify" | "shape" | "warm" | "status" | "stop";
+import type { ShapeResult } from "./shapeCore";
+import type { CallerEntry, CallersResult, ReachEntry, UsageWindowEntry } from "./callersCore";
+
+export type { CallerEntry, CallersResult, ReachEntry, UsageWindowEntry };
+
+export interface BatchShapeItem {
+  typeName: string;
+  ok: boolean;
+  result?: ShapeResult;
+  error?: CliError;
+}
+
+export interface BatchShapeResult {
+  batch: true;
+  results: BatchShapeItem[];
+}
+
+export type CliCommand = "verify" | "shape" | "callers" | "skill" | "warm" | "status" | "stop";
 
 export type CliErrorCode =
   | "usage"

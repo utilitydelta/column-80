@@ -14,6 +14,8 @@ import { canonicalRoot, lockPathFor, socketPathFor } from "./paths";
 import { languagesAtRoot, projectRootForFile, ProjectPool } from "./projectPool";
 import { DiskSync } from "./diskSync";
 import { languageForFile } from "./language";
+import type { CallableSpec } from "./addressing";
+import { DEFAULT_MAX_CALLERS } from "./callersCore";
 import type { RemediateParams } from "./remediateCore";
 import type {
   DaemonRequest,
@@ -509,6 +511,118 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         return { ambiguous: true, candidates: outcome.candidates };
       }
       return null;
+    }
+    case "shapeBatch": {
+      const projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";
+      const languageId = typeof params.languageId === "string" ? params.languageId : "";
+      const rawTypeNames = Array.isArray(params.typeNames) ? params.typeNames : [];
+      if (
+        projectRoot === "" ||
+        languageId === "" ||
+        rawTypeNames.length === 0 ||
+        rawTypeNames.some((n) => typeof n !== "string" || n.trim().length === 0)
+      ) {
+        throw new Error("shapeBatch needs projectRoot, languageId, and non-empty typeNames");
+      }
+      const typeNames = rawTypeNames as string[];
+      if (!(await ensureReady(params, projectRoot, languageId))) {
+        return { warming: true, languageId, projectRoot };
+      }
+      const targetFile =
+        typeof params.targetFile === "string"
+          ? canonicalRoot(path.isAbsolute(params.targetFile) ? params.targetFile : path.resolve(repoRoot, params.targetFile))
+          : undefined;
+      const targetUri = targetFile !== undefined ? pathToFileURL(targetFile).href : undefined;
+      const budget = typeof params.budget === "number" ? params.budget : 600;
+      await disk.sync(projectRoot, languageId, targetUri !== undefined ? [targetUri] : []);
+      const items = await pool.withRead(projectRoot, languageId, async (handle) => {
+        if (handle.shape === undefined) {
+          throw new Error(`no shape pipeline for ${languageId}`);
+        }
+        const results: Array<
+          | { typeName: string; status: "ok"; shape: unknown }
+          | { typeName: string; status: "ambiguous"; candidates: unknown[] }
+          | { typeName: string; status: "not-found" }
+          | { typeName: string; status: "error"; message: string }
+        > = [];
+        for (const typeName of typeNames) {
+          try {
+            const outcome = await handle.shape({
+              typeName,
+              languageId,
+              budget,
+              ...(targetFile !== undefined ? { targetFile } : {}),
+              projectRoot,
+            });
+            if (outcome.status === "ok") {
+              results.push({ typeName, status: "ok", shape: outcome.shape });
+            } else if (outcome.status === "ambiguous") {
+              results.push({ typeName, status: "ambiguous", candidates: outcome.candidates });
+            } else {
+              results.push({ typeName, status: "not-found" });
+            }
+          } catch (err) {
+            results.push({
+              typeName,
+              status: "error",
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+        return results;
+      });
+      return { items };
+    }
+    case "callers": {
+      const projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const languageId = typeof params.languageId === "string" ? params.languageId : "";
+      const rawFile = typeof params.file === "string" ? params.file : "";
+      const file =
+        rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
+      const rawTarget = params.target as Partial<CallableSpec> | undefined;
+      const validTarget =
+        rawTarget !== undefined &&
+        ((rawTarget.kind === "symbol" && typeof rawTarget.symbolSpec === "string" && rawTarget.symbolSpec.length > 0) ||
+          (rawTarget.kind === "line" && typeof rawTarget.line === "number" && Number.isInteger(rawTarget.line) && rawTarget.line >= 1));
+      if (projectRoot === "" || languageId === "" || file === "" || !validTarget) {
+        throw new Error("callers needs projectRoot, languageId, file, and a valid target");
+      }
+      if (!(await ensureReady(params, projectRoot, languageId))) {
+        return { warming: true, languageId, projectRoot };
+      }
+      const uri = pathToFileURL(file).href;
+      const text = readableText(uri);
+      if (text !== undefined) {
+        await pool.withWrite(projectRoot, languageId, async (handle) => {
+          const tracked = await handle.trackedUris();
+          if (!tracked.includes(uri)) {
+            await handle.ensureOpen(uri, text);
+          }
+        });
+      }
+      await disk.sync(projectRoot, languageId, [uri]);
+      // Hold the per-extractor shared read lock across the entire callers
+      // pipeline so diskSync cannot mutate overlays or invalidate
+      // CallHierarchyItem handles mid-walk.
+      return await pool.withRead(projectRoot, languageId, async (handle) => {
+        if (handle.callers === undefined) {
+          throw new Error(`no callers pipeline for ${languageId}`);
+        }
+        return await handle.callers({
+          file,
+          languageId,
+          projectRoot,
+          workspaceRoot,
+          target: rawTarget as CallableSpec,
+          usages: params.usages === true,
+          reach: params.reach === true,
+          maxCallers:
+            typeof params.maxCallers === "number" && Number.isInteger(params.maxCallers) && params.maxCallers >= 1
+              ? params.maxCallers
+              : DEFAULT_MAX_CALLERS,
+        });
+      });
     }
     case "remediate": {
       const projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";

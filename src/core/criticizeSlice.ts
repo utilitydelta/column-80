@@ -12,7 +12,9 @@ import {
   CriticizeLang,
   FunctionUnderReview,
   bodyLines,
+  isTsBlockHead,
   maskLine,
+  tsInlineObjectTypeEnd,
   unitDefect,
 } from "./criticizeTypes";
 
@@ -186,6 +188,183 @@ function findBody(
   return headEnd + 1 + pythonDocstringSpan(lines, headEnd + 1, to);
 }
 
+/** True when `masked` carries a top-level initializer `=` (not `==`, `=>`, etc.). */
+function containsTopLevelAssign(masked: string): boolean {
+  let depth = 0;
+  let angle = 0;
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) {
+        depth--;
+      }
+      continue;
+    }
+    if (depth > 0) {
+      continue;
+    }
+    if (ch === "<") {
+      angle++;
+      continue;
+    }
+    if (ch === ">" && masked[i - 1] !== "=") {
+      if (angle > 0) {
+        angle--;
+      }
+      continue;
+    }
+    if (angle > 0) {
+      continue;
+    }
+    if (
+      ch === "=" &&
+      masked[i + 1] !== "=" &&
+      masked[i + 1] !== ">" &&
+      masked[i - 1] !== "!" &&
+      masked[i - 1] !== "<" &&
+      masked[i - 1] !== ">" &&
+      masked[i - 1] !== "="
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasLaterBrace(lines: readonly string[], from: number, to: number, lang: CriticizeLang): boolean {
+  for (let j = from; j <= to; j++) {
+    if (maskLine(lines[j], lang).includes("{")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** TypeScript-only head scanner: handles multi-line `=> ({ ... })`, bare-param
+ *  arrows (`const f = x =>\n ...`), inline object return types, Allman-brace
+ *  methods returning function types, and overloaded function/method headers
+ *  while refusing truncated heads with no body opener. */
+function findTsHeadEnd(
+  lines: readonly string[],
+  headAt: number,
+  to: number,
+  lang: CriticizeLang,
+): number | undefined {
+  const firstMasked = maskLine(lines[headAt], lang);
+  const blockHead = isTsBlockHead(firstMasked);
+  const firstTrimmed = firstMasked.trimStart();
+  const startsWithVarDecl = /^(?:export\s+)?(?:const|let|var)\b/.test(firstTrimmed);
+  const needsAssignBeforeArrow =
+    startsWithVarDecl ||
+    /^(?:public|private|protected|static|readonly|override|abstract|declare)\s+/.test(firstTrimmed) ||
+    containsTopLevelAssign(firstMasked);
+
+  let depth = 0;
+  let angle = 0;
+  let opened = false;
+  let seenAssign = false;
+  let inReturnType = false;
+
+  for (let i = headAt; i <= to; i++) {
+    const masked = i === headAt ? firstMasked : maskLine(lines[i], lang);
+    for (let j = 0; j < masked.length; j++) {
+      const ch = masked[j];
+      if (ch === "(" || ch === "[") {
+        if (ch === "(" && depth === 0 && angle === 0 && (blockHead || seenAssign || !needsAssignBeforeArrow)) {
+          opened = true;
+        }
+        depth++;
+        continue;
+      }
+      if (ch === ")" || ch === "]") {
+        if (depth > 0) {
+          depth--;
+        }
+        continue;
+      }
+      if (depth > 0) {
+        continue;
+      }
+      if (ch === "<") {
+        angle++;
+        continue;
+      }
+      if (ch === ">" && masked[j - 1] !== "=") {
+        if (angle > 0) {
+          angle--;
+        }
+        continue;
+      }
+      if (angle > 0) {
+        continue;
+      }
+      if (
+        ch === "=" &&
+        masked[j + 1] !== "=" &&
+        masked[j + 1] !== ">" &&
+        masked[j - 1] !== "!" &&
+        masked[j - 1] !== "<" &&
+        masked[j - 1] !== ">" &&
+        masked[j - 1] !== "="
+      ) {
+        seenAssign = true;
+        inReturnType = false;
+        continue;
+      }
+      if (ch === ":" && opened) {
+        inReturnType = true;
+        continue;
+      }
+      // Return BEFORE scanning tokens after `=>` so `=> ({` never inflates
+      // parameter `depth` into the RHS expression body.
+      if (ch === "=" && masked[j + 1] === ">") {
+        if (!blockHead && (seenAssign || !needsAssignBeforeArrow)) {
+          return i;
+        }
+        j++;
+        continue;
+      }
+      if (ch === "{") {
+        if (inReturnType) {
+          const inlineEnd = tsInlineObjectTypeEnd(masked, j, true);
+          if (inlineEnd >= 0) {
+            j = inlineEnd;
+            continue;
+          }
+        }
+        if (opened) {
+          return i;
+        }
+        depth++;
+        continue;
+      }
+      if (ch === "}") {
+        if (depth > 0) {
+          depth--;
+        }
+        continue;
+      }
+      // Overload signature terminator (`export function f(x: A): B;`) followed
+      // by an implementation `{` below: continue to the implementation head.
+      if (ch === ";" && opened) {
+        if (!seenAssign && i < to && hasLaterBrace(lines, i + 1, to, lang)) {
+          opened = false;
+          depth = 0;
+          angle = 0;
+          inReturnType = false;
+          break;
+        }
+        return i;
+      }
+    }
+  }
+  return undefined;
+}
+
 /** The last line of the declaration head: the line carrying the body's opening
  *  brace, or Python's trailing colon. A `where` clause or a multi-line
  *  parameter list puts that several lines below the head. */
@@ -195,6 +374,9 @@ function findHeadEnd(
   to: number,
   lang: CriticizeLang,
 ): number | undefined {
+  if (lang.craft.paramStyle === "typescript") {
+    return findTsHeadEnd(lines, headAt, to, lang);
+  }
   let depth = 0;
   let opened = false;
   for (let i = headAt; i <= to; i++) {

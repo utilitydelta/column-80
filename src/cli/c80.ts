@@ -9,6 +9,10 @@ import * as path from "path";
 import { runVerify } from "./commands/verify";
 import { runStatus, runStop, runWarm } from "./commands/daemon";
 import { runShape } from "./commands/shape";
+import { runCallers } from "./commands/callers";
+import { runSkill, type SkillInstallTarget } from "./commands/skill";
+import { DEFAULT_MAX_CALLERS } from "./callersCore";
+import { C80_VERSION } from "./version";
 import { CliCommand, CliEnvelope, EXIT_OK, EXIT_REFUSAL } from "./protocol";
 
 /** Epoch ms the process started (`performance.timeOrigin` is the Node process
@@ -28,13 +32,16 @@ const USAGE = `c80 <command> [options]
 
 Commands:
   verify <file> [--remediate] [--json] [--wait-ready <ms>] [--no-wait]
-  shape <TypeName> [--file <path>|--lang <id>] [--budget <tokens>] [--wait-ready <ms>] [--no-wait] [--json]
+  shape <TypeName...> [--file <path>|--lang <id>] [--budget <tokens>] [--wait-ready <ms>] [--no-wait] [--json]
+  callers <target> [--usages] [--reach] [--max-callers <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  skill [--pointer] [--install [--target claude|agents|all] [--dir <path>]] [--json]
   warm [--root <dir>] [--lang <id>] [--json]
   status [--root <dir>] [--json]
   stop [--root <dir>] [--json]
 
 Options:
-  -h, --help  Show usage and exit`;
+  -h, --help     Show usage and exit
+  -v, --version  Show version and exit`;
 
 function failure(command: CliCommand, message: string): CliEnvelope<never> {
   return {
@@ -93,7 +100,7 @@ function parsePositiveInt(raw: string): number | undefined {
   return n !== undefined && n > 0 ? n : undefined;
 }
 
-const KNOWN_COMMANDS: readonly CliCommand[] = ["verify", "shape", "warm", "status", "stop"];
+const KNOWN_COMMANDS: readonly CliCommand[] = ["verify", "shape", "callers", "skill", "warm", "status", "stop"];
 
 function asCommand(name: string | undefined): CliCommand | undefined {
   return KNOWN_COMMANDS.includes(name as CliCommand) ? (name as CliCommand) : undefined;
@@ -107,6 +114,12 @@ async function main(): Promise<void> {
 
   if (command === "--help" || command === "-h") {
     process.stdout.write(`${USAGE}\n`);
+    process.exitCode = EXIT_OK;
+    return;
+  }
+
+  if (command === "--version" || command === "-v") {
+    process.stdout.write(`${C80_VERSION}\n`);
     process.exitCode = EXIT_OK;
     return;
   }
@@ -242,7 +255,7 @@ async function main(): Promise<void> {
   }
 
   if (command === "shape") {
-    let typeName: string | undefined;
+    const typeNames: string[] = [];
     let file: string | undefined;
     let lang: string | undefined;
     let budget = 600;
@@ -294,19 +307,19 @@ async function main(): Promise<void> {
         emitUsageError("shape", `unknown option ${arg}`, json);
         return;
       }
-      if (typeName === undefined) {
-        typeName = arg;
-        continue;
+      if (arg.trim().length === 0) {
+        emitUsageError("shape", "shape type name must not be empty", json);
+        return;
       }
-      emitUsageError("shape", `unexpected argument ${arg}`, json);
-      return;
+      typeNames.push(arg);
     }
-    if (typeName === undefined) {
+    if (typeNames.length === 0) {
       emitUsageError("shape", "shape needs a type name", json);
       return;
     }
     const outcome = await runShape({
-      typeName,
+      typeName: typeNames[0],
+      typeNames,
       ...(file !== undefined ? { file } : {}),
       ...(lang !== undefined ? { lang } : {}),
       budget,
@@ -316,6 +329,171 @@ async function main(): Promise<void> {
     });
     if (json) {
       process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
+    } else {
+      process.stdout.write(`${outcome.text}\n`);
+    }
+    process.exitCode = outcome.exitCode;
+    return;
+  }
+
+  if (command === "callers") {
+    let target: string | undefined;
+    let usages = false;
+    let reach = false;
+    let maxCallers = DEFAULT_MAX_CALLERS;
+    let root: string | undefined;
+    let waitReadyMs = 45_000;
+    let noWait = false;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
+      if (arg === "--json") {
+        continue;
+      }
+      if (arg === "--usages") {
+        usages = true;
+        continue;
+      }
+      if (arg === "--reach") {
+        reach = true;
+        continue;
+      }
+      if (arg === "--no-wait") {
+        noWait = true;
+        continue;
+      }
+      const opt = parseValueOption(rest, i, ["--max-callers", "--wait-ready", "--root"]);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          emitUsageError("callers", opt.error, json);
+          return;
+        }
+        if (opt.flag === "--max-callers") {
+          const parsed = parsePositiveInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("callers", "--max-callers must be a positive integer", json);
+            return;
+          }
+          maxCallers = parsed;
+        } else if (opt.flag === "--wait-ready") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            emitUsageError("callers", "--wait-ready must be a non-negative integer", json);
+            return;
+          }
+          waitReadyMs = parsed;
+        } else {
+          root = opt.value;
+        }
+        i = opt.nextIndex;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        emitUsageError("callers", `unknown option ${arg}`, json);
+        return;
+      }
+      if (target === undefined) {
+        target = arg;
+        continue;
+      }
+      emitUsageError("callers", `unexpected argument ${arg}`, json);
+      return;
+    }
+
+    if (target === undefined || target.trim().length === 0) {
+      emitUsageError("callers", "callers needs a target (<file>::<symbol> or <file>:<line>)", json);
+      return;
+    }
+
+    const outcome = await runCallers({
+      target,
+      usages,
+      reach,
+      maxCallers,
+      ...(root !== undefined ? { root } : {}),
+      waitReadyMs,
+      noWait,
+      processStartMs: PROCESS_START_MS,
+    });
+    if (json) {
+      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
+    } else {
+      process.stdout.write(`${outcome.text}\n`);
+    }
+    process.exitCode = outcome.exitCode;
+    return;
+  }
+
+  if (command === "skill") {
+    let pointer = false;
+    let install = false;
+    let target: SkillInstallTarget = "all";
+    let targetSpecified = false;
+    let dir: string | undefined;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
+      if (arg === "--json") {
+        continue;
+      }
+      if (arg === "--pointer") {
+        pointer = true;
+        continue;
+      }
+      if (arg === "--install") {
+        install = true;
+        continue;
+      }
+      const opt = parseValueOption(rest, i, ["--target", "--dir"]);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          emitUsageError("skill", opt.error, json);
+          return;
+        }
+        if (opt.flag === "--target") {
+          if (opt.value !== "claude" && opt.value !== "agents" && opt.value !== "all") {
+            emitUsageError("skill", "--target must be one of: claude, agents, all", json);
+            return;
+          }
+          target = opt.value;
+          targetSpecified = true;
+        } else {
+          dir = opt.value;
+        }
+        i = opt.nextIndex;
+        continue;
+      }
+      emitUsageError("skill", `unknown option ${arg}`, json);
+      return;
+    }
+
+    if (pointer && install) {
+      emitUsageError("skill", "--pointer and --install cannot be used together", json);
+      return;
+    }
+    if (!install && (targetSpecified || dir !== undefined)) {
+      emitUsageError("skill", "--target and --dir require --install", json);
+      return;
+    }
+
+    const outcome = runSkill({
+      mode: install ? "install" : pointer ? "pointer" : "print",
+      target,
+      ...(dir !== undefined ? { dir } : {}),
+      processStartMs: PROCESS_START_MS,
+    });
+    if (json) {
+      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
+    } else if (outcome.exitCode !== EXIT_OK) {
+      process.stderr.write(`${outcome.text}\n`);
     } else {
       process.stdout.write(`${outcome.text}\n`);
     }

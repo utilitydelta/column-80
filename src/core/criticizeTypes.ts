@@ -707,6 +707,236 @@ export function maskedBody(fn: FunctionUnderReview, lang: CriticizeLang): readon
   return bodyLines(fn, lang).map((entry) => entry.masked);
 }
 
+/** True when `masked` starts a TypeScript `function` declaration or named
+ *  class/object method whose body MUST open with `{` (never `=>`). Any `=>`
+ *  inside its signature is a function-type annotation, not an arrow body. */
+export function isTsBlockHead(masked: string): boolean {
+  if (/^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?function(?:\s*\*|\b)/.test(masked)) {
+    return true;
+  }
+  const trimmed = masked.trimStart();
+  if (/^(?:export\s+)?(?:const|let|var)\b/.test(trimmed)) {
+    return false;
+  }
+  // Anonymous async arrow: `async (...) =>` or `async <T>(...) =>`.
+  if (/^async\s*(?:\(|<)/.test(trimmed)) {
+    return false;
+  }
+  const modifiers =
+    /^(?:export|default|declare|public|private|protected|static|readonly|override|abstract|async|get|set)\b/;
+  let i = 0;
+  while (i < trimmed.length) {
+    const m = modifiers.exec(trimmed.slice(i));
+    if (m === null) {
+      break;
+    }
+    const after = i + m[0].length;
+    if (after < trimmed.length && /\s/.test(trimmed[after])) {
+      i = after;
+      while (i < trimmed.length && /\s/.test(trimmed[i])) {
+        i++;
+      }
+      continue;
+    }
+    break;
+  }
+  if (trimmed[i] === "*") {
+    i++;
+    while (i < trimmed.length && /\s/.test(trimmed[i])) {
+      i++;
+    }
+  }
+  if (trimmed[i] === "[") {
+    let d = 0;
+    while (i < trimmed.length) {
+      if (trimmed[i] === "[") {
+        d++;
+      } else if (trimmed[i] === "]") {
+        d--;
+        if (d === 0) {
+          i++;
+          break;
+        }
+      }
+      i++;
+    }
+  } else {
+    const ident = /^[#$A-Za-z_][A-Za-z0-9_$]*/.exec(trimmed.slice(i));
+    if (ident === null) {
+      return false;
+    }
+    i += ident[0].length;
+  }
+  if (trimmed[i] === "?") {
+    i++;
+  }
+  while (i < trimmed.length && /\s/.test(trimmed[i])) {
+    i++;
+  }
+  if (trimmed[i] === "<") {
+    let angle = 0;
+    let paren = 0;
+    let brace = 0;
+    let bracket = 0;
+    while (i < trimmed.length) {
+      const ch = trimmed[i];
+      if (ch === "=" && trimmed[i + 1] === ">") {
+        i += 2;
+        continue;
+      }
+      if (ch === "(") paren++;
+      else if (ch === ")" && paren > 0) paren--;
+      else if (ch === "{") brace++;
+      else if (ch === "}" && brace > 0) brace--;
+      else if (ch === "[") bracket++;
+      else if (ch === "]" && bracket > 0) bracket--;
+      else if (paren === 0 && brace === 0 && bracket === 0) {
+        if (ch === "<") {
+          angle++;
+        } else if (ch === ">") {
+          angle--;
+          if (angle === 0) {
+            i++;
+            break;
+          }
+        }
+      }
+      i++;
+    }
+    if (angle !== 0) {
+      return true;
+    }
+    while (i < trimmed.length && /\s/.test(trimmed[i])) {
+      i++;
+    }
+  }
+  return trimmed[i] === "(";
+}
+
+/** Matching `}` index of a single-line balanced TypeScript inline object
+ *  return-type literal (`: { box: ReturnBox } => ...` or `: { box: T } | null {`),
+ *  or `-1` when `{` is a real body opener rather than a return-type literal. */
+export function tsInlineObjectTypeEnd(masked: string, braceIdx: number, allowSemicolon: boolean): number {
+  let brace = 0;
+  let paren = 0;
+  let bracket = 0;
+  let closeIdx = -1;
+  for (let i = braceIdx; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch === "{") {
+      brace++;
+    } else if (ch === "}") {
+      brace--;
+      if (brace === 0 && paren === 0 && bracket === 0) {
+        closeIdx = i;
+        break;
+      }
+    } else if (ch === "(") {
+      paren++;
+    } else if (ch === ")" && paren > 0) {
+      paren--;
+    } else if (ch === "[") {
+      bracket++;
+    } else if (ch === "]" && bracket > 0) {
+      bracket--;
+    }
+  }
+  if (closeIdx < 0) {
+    return -1;
+  }
+  let i = closeIdx + 1;
+  let afterCombinator = false;
+  while (i < masked.length) {
+    const ch = masked[i];
+    if (ch === " " || ch === "\t") {
+      i++;
+      continue;
+    }
+    if ((ch === "=" && masked[i + 1] === ">") || ch === "{") {
+      return closeIdx;
+    }
+    if (allowSemicolon && ch === ";") {
+      return closeIdx;
+    }
+    if (ch === "|" || ch === "&") {
+      afterCombinator = true;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      let d = 0;
+      while (i < masked.length) {
+        if (masked[i] === "[") d++;
+        else if (masked[i] === "]") {
+          d--;
+          if (d === 0) {
+            i++;
+            break;
+          }
+        }
+        i++;
+      }
+      if (d !== 0) {
+        return -1;
+      }
+      continue;
+    }
+    if (afterCombinator) {
+      if (ch === "(") {
+        let d = 0;
+        while (i < masked.length) {
+          if (masked[i] === "(") d++;
+          else if (masked[i] === ")") {
+            d--;
+            if (d === 0) {
+              i++;
+              break;
+            }
+          }
+          i++;
+        }
+        if (d !== 0) {
+          return -1;
+        }
+        afterCombinator = false;
+        continue;
+      }
+      const ident = /^[A-Za-z0-9_$.]+/.exec(masked.slice(i));
+      if (ident !== null) {
+        i += ident[0].length;
+        while (i < masked.length && (masked[i] === " " || masked[i] === "\t")) {
+          i++;
+        }
+        if (masked[i] === "<") {
+          let d = 0;
+          while (i < masked.length) {
+            if (masked[i] === "=" && masked[i + 1] === ">") {
+              i += 2;
+              continue;
+            }
+            if (masked[i] === "<") d++;
+            else if (masked[i] === ">") {
+              d--;
+              if (d === 0) {
+                i++;
+                break;
+              }
+            }
+            i++;
+          }
+          if (d !== 0) {
+            return -1;
+          }
+        }
+        afterCombinator = false;
+        continue;
+      }
+    }
+    return -1;
+  }
+  return -1;
+}
+
 /**
  * Where the body opens on a masked declaration head line, or -1.
  *
@@ -716,6 +946,9 @@ export function maskedBody(fn: FunctionUnderReview, lang: CriticizeLang): readon
  * would hand a piece of the signature to the detectors as body.
  */
 function bodyOpenerEnd(masked: string, lang: CriticizeLang): number {
+  if (lang.craft.paramStyle === "typescript") {
+    return tsBodyOpenerEnd(masked);
+  }
   const openers = lang.craft.blocks === "indentation" ? [":"] : ["{", "=>"];
   let depth = 0;
   for (let i = 0; i < masked.length; i++) {
@@ -734,6 +967,116 @@ function bodyOpenerEnd(masked: string, lang: CriticizeLang): number {
     const opener = openers.find((o) => masked.startsWith(o, i));
     if (opener !== undefined) {
       return i + opener.length;
+    }
+  }
+  return -1;
+}
+
+function tsBodyOpenerEnd(masked: string): number {
+  const blockHead = isTsBlockHead(masked);
+  const trimmed = masked.trimStart();
+  const hasDeclPrefix =
+    /^(?:export\s+)?(?:const|let|var)\b/.test(trimmed) ||
+    /^(?:public|private|protected|static|readonly|override|abstract|declare)\s+/.test(trimmed);
+
+  // Skip past a top-level `=` initializer so type annotations before `=`
+  // (`const f: (x: T) => R = (x) => body`) never split the signature into body.
+  let scanFrom = 0;
+  if (!blockHead) {
+    let d = 0;
+    let angle = 0;
+    for (let i = 0; i < masked.length; i++) {
+      const ch = masked[i];
+      if (ch === "(" || ch === "[" || ch === "{") {
+        d++;
+        continue;
+      }
+      if (ch === ")" || ch === "]" || ch === "}") {
+        if (d > 0) d--;
+        continue;
+      }
+      if (d > 0) {
+        continue;
+      }
+      if (ch === "<") {
+        angle++;
+        continue;
+      }
+      if (ch === ">" && masked[i - 1] !== "=") {
+        if (angle > 0) angle--;
+        continue;
+      }
+      if (angle > 0) {
+        continue;
+      }
+      if (!hasDeclPrefix && ch === "=" && masked[i + 1] === ">") {
+        // Bare arrow `x => a = 1`: `=>` precedes any `=`, so do not skip past `=`.
+        break;
+      }
+      if (
+        ch === "=" &&
+        masked[i + 1] !== "=" &&
+        masked[i + 1] !== ">" &&
+        masked[i - 1] !== "!" &&
+        masked[i - 1] !== "<" &&
+        masked[i - 1] !== ">" &&
+        masked[i - 1] !== "="
+      ) {
+        scanFrom = i + 1;
+        break;
+      }
+    }
+  }
+
+  let depth = 0;
+  let angle = 0;
+  let passedParams = false;
+  let inReturnType = false;
+  for (let i = scanFrom; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch === "(" || ch === "[") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]") {
+      if (depth > 0) {
+        depth--;
+        if (ch === ")" && depth === 0 && angle === 0) {
+          passedParams = true;
+        }
+      }
+      continue;
+    }
+    if (depth > 0) {
+      continue;
+    }
+    if (ch === "<") {
+      angle++;
+      continue;
+    }
+    if (ch === ">" && masked[i - 1] !== "=") {
+      if (angle > 0) angle--;
+      continue;
+    }
+    if (angle > 0) {
+      continue;
+    }
+    if (ch === ":" && passedParams) {
+      inReturnType = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (inReturnType) {
+        const inlineEnd = tsInlineObjectTypeEnd(masked, i, false);
+        if (inlineEnd >= 0) {
+          i = inlineEnd;
+          continue;
+        }
+      }
+      return i + 1;
+    }
+    if (!blockHead && ch === "=" && masked[i + 1] === ">") {
+      return i + 2;
     }
   }
   return -1;

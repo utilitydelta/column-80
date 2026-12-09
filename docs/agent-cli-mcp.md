@@ -4,7 +4,7 @@ Mainstream CLI coding agents (Claude Code, Codex, AGY) still navigate codebases 
 
 Column 80 was built explicitly against agent mode ([ARCHITECTURE.md](../ARCHITECTURE.md)). No chat panel, no MCP, no automatic repo indexing. That stays untouched. Yet one layout rule built for headless testing (`src/core/` never imports `vscode`) quietly produced 128 pure TypeScript modules: five headless language server transports, five offline compiler oracles, bounded cross-file type walks, call-graph test discovery, failure compression, and a deterministic code rubric.
 
-This document evaluates extracting those internals into a separate sibling tool (a local daemon with a thin CLI and an optional coarse MCP adapter) to cut token cost, cut latency, and raise accuracy in Claude Code, Codex, and AGY. None of it belongs inside the VS Code extension. The VS-Code-free technical implementation plan lives in [agent-cli-mcp-plan.md](agent-cli-mcp-plan.md).
+This document evaluates extracting those internals into a separate sibling tool (a local daemon with a thin CLI and an optional coarse MCP adapter) to cut token cost, cut latency, and raise accuracy in Claude Code, Codex, and AGY. None of it belongs inside the VS Code extension. The VS-Code-free technical implementation plan lives in [agent-cli-mcp-plan.md](agent-cli-mcp-plan.md), the delivery roadmap in [cli-roadmap.md](cli-roadmap.md), the 109-run falsification benchmark in [cli-benchmark-results.md](cli-benchmark-results.md), and the drop-in agent skill template in [c80-cli/SKILL-template.md](c80-cli/SKILL-template.md). `c80` / `c80d` (`verify`, hardened `shape`, and `callers` across Rust, Go, TypeScript/JS, and Python) is now shipped on `feat/c80-cli`.
 
 ## Where grep wins, and where it bleeds
 

@@ -33,6 +33,15 @@
 
 import { ChildProcessWithoutNullStreams, spawn } from "child_process";
 import { signalChild } from "./signalChild";
+import {
+  type CallHierarchyCapable,
+  type CallHierarchyIncomingCall,
+  type CallHierarchyItem,
+  callHierarchyClientCapabilities,
+  hasCallHierarchyCapability,
+  parseCallHierarchyItems,
+  parseIncomingCalls,
+} from "./callHierarchyLsp";
 import * as fs from "fs";
 import * as path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -124,7 +133,7 @@ export interface PyLspStartOptions {
   diagnosticMode?: "openFilesOnly" | "workspace";
 }
 
-export class PyLspExtractor implements SurfaceExtractor {
+export class PyLspExtractor implements SurfaceExtractor, CallHierarchyCapable {
   private nextId = 0;
   private readonly pending = new Map<number, PendingRequest>();
   private buffer = Buffer.alloc(0);
@@ -134,9 +143,11 @@ export class PyLspExtractor implements SurfaceExtractor {
   private readonly texts = new Map<string, string>();
   // Uris that have received at least one publishDiagnostics (the readiness gate).
   private readonly diagsReceived = new Set<string>();
+  private readonly diagListeners = new Set<(uri: string | undefined) => void>();
   private readonly settled = new Set<string>();
   private startupUri?: string;
   private initialized = false;
+  private callHierarchySupported = false;
   private dead: Error | undefined;
   private readonly pythonPath?: string;
   private readonly diagnosticMode: "openFilesOnly" | "workspace";
@@ -170,6 +181,10 @@ export class PyLspExtractor implements SurfaceExtractor {
       pending.reject(this.dead);
     }
     this.pending.clear();
+    for (const listener of [...this.diagListeners]) {
+      listener(undefined);
+    }
+    this.diagListeners.clear();
   }
 
   static async start(opts: PyLspStartOptions): Promise<PyLspExtractor> {
@@ -194,7 +209,7 @@ export class PyLspExtractor implements SurfaceExtractor {
     const diagnosticMode = opts.diagnosticMode ?? "openFilesOnly";
     const client = new PyLspExtractor(proc, pythonPath, diagnosticMode, opts.projectRoot);
     const rootUri = pathToUri(opts.projectRoot);
-    await client.request("initialize", {
+    const initResult = await client.request("initialize", {
       processId: process.pid,
       rootUri,
       workspaceFolders: [{ uri: rootUri, name: "py-extraction" }],
@@ -214,6 +229,7 @@ export class PyLspExtractor implements SurfaceExtractor {
           },
           hover: { contentFormat: ["markdown", "plaintext"] },
           documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+          callHierarchy: callHierarchyClientCapabilities(),
           definition: { linkSupport: true },
           references: {},
           codeAction: {
@@ -223,6 +239,9 @@ export class PyLspExtractor implements SurfaceExtractor {
         },
       },
     });
+    client.callHierarchySupported = hasCallHierarchyCapability(
+      (initResult as { capabilities?: unknown } | null)?.capabilities,
+    );
     client.notify("initialized", {});
     // Push the settings once so they land before the first query, in addition
     // to answering the server's configuration pulls.
@@ -325,6 +344,48 @@ export class PyLspExtractor implements SurfaceExtractor {
   /** workspace/didChangeWatchedFiles (types: 1=created, 2=changed, 3=deleted). */
   notifyWatchedFiles(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): void {
     this.notify("workspace/didChangeWatchedFiles", { changes });
+  }
+
+  /** Send `workspace/didChangeWatchedFiles` and wait event-driven for pyright's
+   *  scheduled reanalysis (`publishDiagnostics`) to finish on the changed URIs.
+   *  Without this barrier, an immediate follow-up LSP request invokes pyright's
+   *  `recordUserInteractionTime()`, pushing its 250ms reanalysis timer out and
+   *  answering against the stale tracked file list. */
+  async notifyWatchedFilesAndSettle(
+    changes: Array<{ uri: string; type: 1 | 2 | 3 }>,
+    timeoutMs = 1500,
+  ): Promise<void> {
+    if (changes.length === 0 || this.dead) {
+      return;
+    }
+    const awaiting = new Set(
+      changes.map((c) => c.uri).filter((u) => !isExternalPythonUri(u)),
+    );
+    if (awaiting.size === 0 || this.diagnosticMode !== "workspace") {
+      this.notifyWatchedFiles(changes);
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.diagListeners.delete(onDiag);
+        resolve();
+      };
+      const onDiag = (uri: string | undefined) => {
+        if (uri === undefined || this.dead) {
+          done();
+          return;
+        }
+        awaiting.delete(uri);
+        if (awaiting.size === 0) {
+          done();
+        }
+      };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref();
+      this.diagListeners.add(onDiag);
+      this.notifyWatchedFiles(changes);
+    });
   }
 
   // Open the doc and wait for pyright to index it (the first publishDiagnostics),
@@ -627,6 +688,25 @@ export class PyLspExtractor implements SurfaceExtractor {
     return this.documentSymbols(uri);
   }
 
+  supportsCallHierarchy(): boolean {
+    return this.callHierarchySupported;
+  }
+
+  async prepareCallHierarchy(cursor: SourceCursor): Promise<CallHierarchyItem[]> {
+    await this.ready(cursor.uri);
+    const raw = await this.request("textDocument/prepareCallHierarchy", {
+      textDocument: { uri: cursor.uri },
+      position: { line: cursor.line, character: cursor.character },
+    });
+    return parseCallHierarchyItems(raw);
+  }
+
+  async incomingCalls(item: CallHierarchyItem): Promise<CallHierarchyIncomingCall[]> {
+    await this.ready(item.uri);
+    const raw = await this.request("callHierarchy/incomingCalls", { item });
+    return parseIncomingCalls(raw);
+  }
+
   async membersOfType(
     defCursor: SourceCursor,
     budgetMs?: number,
@@ -695,32 +775,54 @@ export class PyLspExtractor implements SurfaceExtractor {
    *  `Fim.TileSite`), empty for a top-level class. */
   async resolveTypeCursorByName(name: string, hint?: TypeNameHint): Promise<SourceCursor | undefined> {
     try {
-      // If pyright started on an empty workspace (0 `.py` files) or all files
-      // were closed, lazily open the first `.py` file now so `workspace/symbol`
-      // is armed on projects that added Python files after startup.
-      if (this.versions.size === 0 && this.projectRoot !== undefined) {
-        const startup = firstWorkspacePythonFile(this.projectRoot);
-        if (startup !== undefined) {
-          const uri = pathToUri(startup);
-          this.startupUri = uri;
-          this.ensureOpen(uri);
-        }
-      }
-      // Ensure any opened workspace documents have settled with pyright before
-      // querying workspace/symbol, preventing cold/post-edit false negatives.
-      for (const uri of [...this.versions.keys()]) {
-        if (!isExternalPythonUri(uri) && !this.settled.has(uri)) {
-          await this.ready(uri);
-        }
-      }
-      const candidates = workspaceSymbolCandidates(
-        await this.request("workspace/symbol", { query: name }),
-        pyLspSymbolRole,
-      );
+      const candidates = await this.queryWorkspaceTypeCandidates(name);
       return selectSoleTypeCursor(candidates, name, hint);
     } catch {
       return undefined;
     }
+  }
+
+  /** All distinct exact-name Python container cursors matching `name`, for
+   *  CLI-side ambiguity reporting and `--file` disambiguation. */
+  async resolveTypeCandidatesByName(name: string): Promise<SourceCursor[]> {
+    try {
+      const candidates = await this.queryWorkspaceTypeCandidates(name);
+      const exact = candidates.filter((c) => c.name === name && c.role === "container");
+      const distinct: SourceCursor[] = [];
+      for (const c of exact) {
+        if (!distinct.some((d) => d.uri === c.uri && d.line === c.line && d.character === c.character)) {
+          distinct.push({ uri: c.uri, line: c.line, character: c.character });
+        }
+      }
+      return distinct;
+    } catch {
+      return [];
+    }
+  }
+
+  private async queryWorkspaceTypeCandidates(name: string): Promise<ReturnType<typeof workspaceSymbolCandidates>> {
+    // If pyright started on an empty workspace (0 `.py` files) or all files
+    // were closed, lazily open the first `.py` file now so `workspace/symbol`
+    // is armed on projects that added Python files after startup.
+    if (this.versions.size === 0 && this.projectRoot !== undefined) {
+      const startup = firstWorkspacePythonFile(this.projectRoot);
+      if (startup !== undefined) {
+        const uri = pathToUri(startup);
+        this.startupUri = uri;
+        this.ensureOpen(uri);
+      }
+    }
+    // Ensure any opened workspace documents have settled with pyright before
+    // querying workspace/symbol, preventing cold/post-edit false negatives.
+    for (const uri of [...this.versions.keys()]) {
+      if (!isExternalPythonUri(uri) && !this.settled.has(uri)) {
+        await this.ready(uri);
+      }
+    }
+    return workspaceSymbolCandidates(
+      await this.request("workspace/symbol", { query: name }),
+      pyLspSymbolRole,
+    );
   }
 
   /** False once the pyright LS child has exited, errored, or been disposed. */
@@ -830,6 +932,9 @@ export class PyLspExtractor implements SurfaceExtractor {
       const uri = (message.params as { uri?: string })?.uri;
       if (typeof uri === "string") {
         this.diagsReceived.add(uri);
+        for (const listener of [...this.diagListeners]) {
+          listener(uri);
+        }
       }
     }
   }

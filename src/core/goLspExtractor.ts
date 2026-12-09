@@ -22,6 +22,15 @@ import * as fs from "fs";
 import * as path from "path";
 import { fileURLToPath } from "url";
 import { signalChild } from "./signalChild";
+import {
+  type CallHierarchyCapable,
+  type CallHierarchyIncomingCall,
+  type CallHierarchyItem,
+  callHierarchyClientCapabilities,
+  hasCallHierarchyCapability,
+  parseCallHierarchyItems,
+  parseIncomingCalls,
+} from "./callHierarchyLsp";
 import type {
   CompletionMember,
   DefinitionLocation,
@@ -83,7 +92,7 @@ export interface GoLspStartOptions {
   goplsPath?: string;
 }
 
-export class GoLspExtractor implements SurfaceExtractor {
+export class GoLspExtractor implements SurfaceExtractor, CallHierarchyCapable {
   private nextId = 0;
   private readonly pending = new Map<number, PendingRequest>();
   private buffer = Buffer.alloc(0);
@@ -94,6 +103,7 @@ export class GoLspExtractor implements SurfaceExtractor {
   private readonly diagnostics = new Map<string, unknown[]>();
   private readonly activeProgress = new Set<string | number>();
   private sawProgress = false;
+  private callHierarchySupported = false;
   private readonly startedAt = Date.now();
   private dead: Error | undefined;
 
@@ -129,12 +139,15 @@ export class GoLspExtractor implements SurfaceExtractor {
     });
     const client = new GoLspExtractor(proc);
     const rootUri = pathToUri(opts.projectRoot);
-    await client.request("initialize", {
+    const initResult = await client.request("initialize", {
       processId: process.pid,
       rootUri,
       workspaceFolders: [{ uri: rootUri, name: "extraction" }],
       capabilities: {
         window: { workDoneProgress: true },
+        workspace: {
+          didChangeWatchedFiles: { dynamicRegistration: false },
+        },
         textDocument: {
           completion: {
             completionItem: {
@@ -151,6 +164,7 @@ export class GoLspExtractor implements SurfaceExtractor {
           definition: {},
           references: {},
           documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+          callHierarchy: callHierarchyClientCapabilities(),
           codeAction: {
             codeActionLiteralSupport: { codeActionKind: { valueSet: ["quickfix"] } },
             resolveSupport: { properties: ["edit"] },
@@ -160,6 +174,9 @@ export class GoLspExtractor implements SurfaceExtractor {
       },
       initializationOptions: {},
     });
+    client.callHierarchySupported = hasCallHierarchyCapability(
+      (initResult as { capabilities?: unknown } | null)?.capabilities,
+    );
     client.notify("initialized", {});
     return client;
   }
@@ -306,13 +323,13 @@ export class GoLspExtractor implements SurfaceExtractor {
       position: { line: cursor.line, character: cursor.character },
     });
     const loc = (Array.isArray(result) ? result[0] : result) as
-      | { uri?: string; range?: LspRange; targetUri?: string; targetRange?: LspRange }
+      | { uri?: string; range?: LspRange; targetUri?: string; targetSelectionRange?: LspRange; targetRange?: LspRange }
       | undefined;
     if (!loc) {
       return undefined;
     }
     const uri = loc.uri ?? loc.targetUri;
-    const range = loc.range ?? loc.targetRange;
+    const range = loc.range ?? loc.targetSelectionRange ?? loc.targetRange;
     if (!uri || !range) {
       return undefined;
     }
@@ -456,6 +473,30 @@ export class GoLspExtractor implements SurfaceExtractor {
       return [{ name: s.name, role: goLspSymbolRole(s.kind), containerName, uri, line: start.line, character: start.character }];
     });
     return resolveGoTypeCursorWithHint(candidates, name, hint);
+  }
+
+  /** Raw `workspace/symbol` LSP query for CLI-side Go addressing (preserves
+   *  multi-package ambiguity and qualified `pkg.Type` filtering). */
+  async workspaceSymbols(query: string): Promise<unknown> {
+    return this.request("workspace/symbol", { query });
+  }
+
+  supportsCallHierarchy(): boolean {
+    return this.callHierarchySupported;
+  }
+
+  async prepareCallHierarchy(cursor: SourceCursor): Promise<CallHierarchyItem[]> {
+    this.ensureOpen(cursor.uri);
+    const raw = await this.request("textDocument/prepareCallHierarchy", {
+      textDocument: { uri: cursor.uri },
+      position: { line: cursor.line, character: cursor.character },
+    });
+    return parseCallHierarchyItems(raw);
+  }
+
+  async incomingCalls(item: CallHierarchyItem): Promise<CallHierarchyIncomingCall[]> {
+    const raw = await this.request("callHierarchy/incomingCalls", { item });
+    return parseIncomingCalls(raw);
   }
 
   /** False once the gopls child has exited, errored, or been disposed. */

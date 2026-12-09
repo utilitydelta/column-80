@@ -13,11 +13,12 @@ import { languagesAtRoot, projectRootForFile, projectRootForLanguage } from "../
 import { languageForFile } from "../language";
 import type { AmbiguousCandidate } from "../addressing";
 import type { ShapeResult } from "../shapeCore";
-import type { CliEnvelope } from "../protocol";
+import type { BatchShapeItem, BatchShapeResult, CliEnvelope, CliErrorCode } from "../protocol";
 import { EXIT_OK, EXIT_REFUSAL } from "../protocol";
 
 export interface ShapeOptions {
-  typeName: string;
+  typeName?: string;
+  typeNames?: string[];
   file?: string;
   lang?: string;
   budget: number;
@@ -29,8 +30,125 @@ export interface ShapeOptions {
 
 export interface ShapeOutcome {
   exitCode: number;
-  envelope: CliEnvelope<ShapeResult>;
+  envelope: CliEnvelope<ShapeResult | BatchShapeResult>;
   text: string;
+}
+
+export type DaemonBatchItem =
+  | { typeName: string; status: "ok"; shape: ShapeResult }
+  | { typeName: string; status: "ambiguous"; candidates?: AmbiguousCandidate[] }
+  | { typeName: string; status: "not-found" }
+  | { typeName: string; status: "error"; message: string };
+
+/** Format a single resolved `ShapeResult` in text mode with 1-based `:definedLine`. */
+export function formatShapeText(shape: ShapeResult): string {
+  const location =
+    shape.definedIn !== undefined
+      ? shape.definedLine !== undefined
+        ? `${shape.definedIn}:${shape.definedLine}`
+        : shape.definedIn
+      : "?";
+  return [
+    `${shape.typeName} (${shape.languageId}) in ${location}`,
+    ...(shape.importLine !== undefined ? [`import: ${shape.importLine}`] : []),
+    shape.block.trimEnd(),
+  ]
+    .filter((part) => part.length > 0)
+    .join("\n");
+}
+
+/** Assemble the batch CLI envelope, text sections (`\n---\n`), and exit code
+ *  (`0` when at least one symbol resolved, `2` when all failed). */
+export function buildBatchShapeOutcome(params: {
+  rawItems: readonly DaemonBatchItem[];
+  languageId: string;
+  projectRoot: string;
+  workspaceRoot: string;
+  started: number;
+  processStartMs?: number;
+}): ShapeOutcome {
+  const { rawItems, languageId, projectRoot, workspaceRoot, started, processStartMs } = params;
+  const items: BatchShapeItem[] = [];
+  const textSections: string[] = [];
+
+  for (const raw of rawItems) {
+    if (raw.status === "ok") {
+      items.push({ typeName: raw.typeName, ok: true, result: raw.shape });
+      textSections.push(formatShapeText(raw.shape));
+    } else if (raw.status === "ambiguous") {
+      const candidates = Array.isArray(raw.candidates) ? raw.candidates : [];
+      const summary = candidates.map((c) => `${c.file}:${c.line}`).join(", ");
+      const message = `multiple ${languageId} declarations named ${raw.typeName} found${summary ? ` (${summary})` : ""}`;
+      items.push({
+        typeName: raw.typeName,
+        ok: false,
+        error: {
+          code: "ambiguous-symbol",
+          message,
+          details: { languageId, projectRoot, typeName: raw.typeName, candidates },
+        },
+      });
+      textSections.push(`${raw.typeName}: ambiguous-symbol: ${message}`);
+    } else if (raw.status === "error") {
+      const missing = /ENOENT|not installed|could not start|not found on PATH/i.test(raw.message);
+      const code: CliErrorCode = missing ? "toolchain-missing" : "daemon-error";
+      items.push({
+        typeName: raw.typeName,
+        ok: false,
+        error: { code, message: raw.message },
+      });
+      textSections.push(`${raw.typeName}: ${code}: ${raw.message}`);
+    } else {
+      const message = `no ${languageId} type named ${raw.typeName} resolved from ${projectRoot}`;
+      items.push({
+        typeName: raw.typeName,
+        ok: false,
+        error: { code: "not-found", message },
+      });
+      textSections.push(`${raw.typeName}: not-found: ${message}`);
+    }
+  }
+
+  const anyOk = items.some((item) => item.ok);
+  const batchResult: BatchShapeResult = { batch: true, results: items };
+  const meta = {
+    workspaceRoot,
+    projectRoot,
+    languageId,
+    ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
+    queryMs: Date.now() - started,
+    warnings: [],
+  };
+
+  if (anyOk) {
+    return {
+      exitCode: EXIT_OK,
+      text: textSections.join("\n---\n"),
+      envelope: {
+        ok: true,
+        command: "shape",
+        result: batchResult,
+        meta,
+      },
+    };
+  }
+
+  const firstCode: CliErrorCode = items[0]?.error?.code ?? "not-found";
+  return {
+    exitCode: EXIT_REFUSAL,
+    text: textSections.join("\n---\n"),
+    envelope: {
+      ok: false,
+      command: "shape",
+      result: batchResult,
+      error: {
+        code: firstCode,
+        message: `all ${items.length} shape queries failed`,
+        details: batchResult,
+      },
+      meta,
+    },
+  };
 }
 
 function realPath(p: string): string {
@@ -138,6 +256,19 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
   // package subdirectory resolves its own manifest instead of a sibling.
   const workspaceRoot = repoRootFor(opts.file !== undefined ? path.resolve(opts.file) : cwdRoot, cwdRoot);
 
+  const typeNames =
+    opts.typeNames !== undefined
+      ? opts.typeNames
+      : opts.typeName !== undefined
+        ? [opts.typeName]
+        : [];
+  if (typeNames.length === 0) {
+    return failure(workspaceRoot, started, opts.processStartMs, "usage", "shape needs a type name");
+  }
+  if (typeNames.some((n) => typeof n !== "string" || n.trim().length === 0)) {
+    return failure(workspaceRoot, started, opts.processStartMs, "usage", "shape type name must not be empty");
+  }
+
   let languageId: string | undefined;
   let projectRoot: string | undefined;
   let targetFile: string | undefined;
@@ -239,13 +370,49 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
   }
   try {
     await ensureDaemon(workspaceRoot);
+    if (typeNames.length > 1) {
+      const batchReply = (await requestOnce(
+        workspaceRoot,
+        "shapeBatch",
+        {
+          projectRoot: root,
+          languageId,
+          typeNames,
+          budget: opts.budget,
+          waitReadyMs: opts.waitReadyMs,
+          noWait: opts.noWait,
+          ...(targetFile !== undefined ? { targetFile } : {}),
+        },
+        opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
+      )) as { warming: true } | { items: DaemonBatchItem[] };
+      if ("warming" in batchReply) {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "warming",
+          `the ${languageId} extractor is still warming; retry, or allow --wait-ready`,
+          { languageId, projectRoot: root },
+        );
+      }
+      return buildBatchShapeOutcome({
+        rawItems: batchReply.items,
+        languageId,
+        projectRoot: root,
+        workspaceRoot,
+        started,
+        processStartMs: opts.processStartMs,
+      });
+    }
+
+    const singleTypeName = typeNames[0];
     const result = (await requestOnce(
       workspaceRoot,
       "shape",
       {
         projectRoot: root,
         languageId,
-        typeName: opts.typeName,
+        typeName: singleTypeName,
         budget: opts.budget,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
@@ -271,8 +438,8 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
         started,
         opts.processStartMs,
         "ambiguous-symbol",
-        `multiple ${languageId} declarations named ${opts.typeName} found${summary ? ` (${summary})` : ""}`,
-        { languageId, projectRoot: root, typeName: opts.typeName, candidates },
+        `multiple ${languageId} declarations named ${singleTypeName} found${summary ? ` (${summary})` : ""}`,
+        { languageId, projectRoot: root, typeName: singleTypeName, candidates },
       );
     }
     if (result === null) {
@@ -281,17 +448,11 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
         started,
         opts.processStartMs,
         "not-found",
-        `no ${languageId} type named ${opts.typeName} resolved from ${root}`,
+        `no ${languageId} type named ${singleTypeName} resolved from ${root}`,
       );
     }
     const shape = result as ShapeResult;
-    const text = [
-      `${shape.typeName} (${shape.languageId}) in ${shape.definedIn ?? "?"}`,
-      ...(shape.importLine !== undefined ? [`import: ${shape.importLine}`] : []),
-      shape.block,
-    ]
-      .filter((part) => part.length > 0)
-      .join("\n");
+    const text = formatShapeText(shape);
     return {
       exitCode: EXIT_OK,
       text,

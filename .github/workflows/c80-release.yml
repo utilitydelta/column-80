@@ -1,0 +1,160 @@
+# Ship standalone `c80` CLI on tag: push `c80-v0.1.0` -> verify tag matches
+# `src/cli/version.ts`, build + isolate + test, pack standalone tarball,
+# global-install smoke test outside the repo, attach `.tgz` to GitHub Release,
+# and publish to npm via OIDC Trusted Publishing (zero long-lived secrets) or
+# optional `NPM_TOKEN` fallback.
+#
+# Deliberately decoupled from `.github/workflows/release.yml` (`v*` tags for the
+# VS Code `.vsix` extension).
+
+name: c80-release
+
+on:
+  push:
+    tags:
+      - "c80-v*"
+  workflow_dispatch:
+    inputs:
+      pkg_name:
+        description: "npm package name override (default: c80)"
+        required: false
+        default: "c80"
+      dry_run:
+        description: "Build, pack, and smoke-test only (skip publish)"
+        type: boolean
+        default: true
+
+jobs:
+  release-cli:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # Omit `registry-url` deliberately: setup-node with `registry-url` writes
+      # `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` into .npmrc,
+      # which causes npm to skip OIDC Trusted Publishing when no token is set.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      # npm Trusted Publishing (OIDC) requires npm >= 11.5.1.
+      - name: Ensure npm supports OIDC Trusted Publishing
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Verify tag matches src/cli/version.ts
+        if: startsWith(github.ref, 'refs/tags/c80-v')
+        run: |
+          VER="$(node -e 'const fs=require("fs"); const m=fs.readFileSync("src/cli/version.ts","utf8").match(/C80_VERSION\s*=\s*"([^"]+)"/); if(!m) process.exit(1); console.log(m[1]);')"
+          EXPECTED="c80-v${VER}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match C80_VERSION ${EXPECTED}" >&2
+            exit 1
+          fi
+
+      - run: npm ci
+      - run: npm run typecheck:cli
+      - run: npm run build:cli
+      - run: SKIP_LIVE=1 node --test test/c80*.test.cjs
+
+      - name: Stage and pack standalone CLI tarball
+        env:
+          C80_PKG_NAME: ${{ inputs.pkg_name || 'c80' }}
+        run: node scripts/stage-cli-pkg.mjs
+
+      - name: Smoke-test global install from tarball outside repo
+        run: |
+          set -euo pipefail
+          TGZ="$(ls dist/c80-pkg/*.tgz | head -n 1)"
+          PREFIX="$(mktemp -d)"
+          WS="$(mktemp -d)"
+          RT="$(mktemp -d /tmp/c80-smoke-XXXXXX)"
+          chmod 700 "$RT"
+          trap 'C80_RUNTIME_DIR="$RT" "$PREFIX/bin/c80" stop --root "$WS" >/dev/null 2>&1 || true; rm -rf "$PREFIX" "$WS" "$RT"' EXIT
+
+          npm install --prefix "$PREFIX" --global "$TGZ"
+          export PATH="$PREFIX/bin:$PATH"
+          export C80_RUNTIME_DIR="$RT"
+
+          c80 --version
+          c80 --help >/dev/null
+          c80 skill --install --dir "$WS"
+
+          printf 'def helper(x: int) -> int:\n    return x + 1\n\ndef main() -> int:\n    return helper(41)\n' > "$WS/app.py"
+
+          OUT="$(cd "$WS" && c80 callers app.py::helper --json)"
+          echo "$OUT"
+          node -e 'const d = JSON.parse(process.argv[1]); if (!d.ok || d.result.blastCount < 1) process.exit(1);' "$OUT"
+          c80 stop --root "$WS"
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: c80-tarball
+          path: dist/c80-pkg/*.tgz
+          if-no-files-found: error
+
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/c80-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/c80-pkg/*.tgz
+          body: |
+            Standalone `c80` local LSP CLI tarball.
+
+            Install via npm or directly from this release:
+            ```bash
+            npm install -g c80
+            c80 skill --install
+            ```
+
+      # Prefers npm OIDC Trusted Publishing (id-token: write, zero long-lived
+      # secrets). If `NPM_TOKEN` is set as a repo secret (e.g. for fallback or
+      # initial bootstrap), passes it via an isolated temporary userconfig so
+      # OIDC stays unaffected when `NPM_TOKEN` is unset.
+      - name: Publish to npm
+        if: startsWith(github.ref, 'refs/tags/c80-v') && !inputs.dry_run
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          TGZ="$(ls dist/c80-pkg/*.tgz | head -n 1)"
+          TMP_NPMRC=""
+          cleanup() { [ -n "$TMP_NPMRC" ] && rm -f "$TMP_NPMRC"; }
+          trap cleanup EXIT
+
+          PUBLISH_ARGS=("$TGZ" --access public --provenance)
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            echo "Publishing with NPM_TOKEN secret + provenance"
+            TMP_NPMRC="$(mktemp)"
+            chmod 600 "$TMP_NPMRC"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$TMP_NPMRC"
+            PUBLISH_ARGS+=(--userconfig "$TMP_NPMRC")
+          else
+            echo "Publishing via npm OIDC Trusted Publishing (no NPM_TOKEN set)"
+          fi
+
+          ok=0
+          for attempt in 1 2 3; do
+            if out=$(npm publish "${PUBLISH_ARGS[@]}" 2>&1); then
+              echo "$out"; ok=1; break
+            fi
+            echo "$out"
+            if echo "$out" | grep -qiE "cannot publish over the previously published|previously published version|EPUBLISHCONFLICT"; then
+              echo "$TGZ: this version is already on npm - skipping"
+              ok=1; break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "npm publish attempt $attempt failed - retrying in $((attempt * 15))s"
+              sleep $((attempt * 15))
+            fi
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "npm publish failed after 3 attempts" >&2
+            exit 1
+          fi

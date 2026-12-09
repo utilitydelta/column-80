@@ -1,6 +1,8 @@
 # Technical Implementation Plan: VS-Code-Free `c80` CLI, Daemon, and MCP
 
-Concept, rationale, measured baselines, and crossovers live in [agent-cli-mcp.md](agent-cli-mcp.md). This document is the concrete engineering plan to build the standalone `c80` CLI, workspace daemon (`c80d`), and optional thin MCP adapter (`c80 mcp`) with zero runtime or build-time dependency on VS Code.
+Concept, rationale, measured baselines, and crossovers live in [agent-cli-mcp.md](agent-cli-mcp.md). Delivery status and session exit bars live in [cli-roadmap.md](cli-roadmap.md). Empirical falsification results live in [cli-benchmark-results.md](cli-benchmark-results.md). This document is the concrete engineering plan to build the standalone `c80` CLI, workspace daemon (`c80d`), and optional thin MCP adapter (`c80 mcp`) with zero runtime or build-time dependency on VS Code.
+
+**Current status (`feat/c80-cli`):** Phases 1, 2, the `c80 callers` half of Phase 3, and the Phase 4 falsification gate (109 runs) are shipped and verified across Rust, Go, TypeScript/JS, and Python (`15,886` unit tests, `370` CLI tests, `21/21` real-repo dogfooding across `column-80`, `arrow-rs-object-store`, and `badger`). `c80 tests` was deferred to optional Phase 5/Session 4 scope after the benchmark showed agents prefer repo-native test runners. Standalone CLI release packaging, standalone C# Roslyn, and thin `c80 mcp` remain for Session 4.
 
 ## Invariants and hard boundaries
 
@@ -124,10 +126,10 @@ Four focused commands in v1 (plus operational CLI-only `c80 warm`, `c80 status`,
 
 | CLI command | Phase 5 MCP tool (`c80 mcp`) | Core modules exercised |
 |---|---|---|
-| `c80 shape <TypeName> [--file <f> \| --lang <l>] [--budget <tok>]` | `inspect_type` | `crossFileShape.ts`, `dataShape.ts`, `macroMembers.ts`, `rustHoverRecovery.ts`, `memberVisibility.ts`, `tightenRatify.ts`, `rustReach.ts` |
-| `c80 callers <file::fn> [--reach] [--usages]` | `inspect_callers` | `callHierarchyLsp.ts`, `criticizeBlast.ts`, `usageWindows.ts` (**workspace-only filter enforced**), opt-in `reachResolver.ts` |
+| `c80 shape <TypeName...> [--file <f> \| --lang <l>] [--budget <tok>]` | `inspect_type` | `crossFileShape.ts`, `dataShape.ts`, `macroMembers.ts`, `rustHoverRecovery.ts`, `memberVisibility.ts`, `tightenRatify.ts`, `rustReach.ts` (plus `definedLine`, Rust `#[derive]`, Go `pkg.Type`/exported-first/`const` enums, TS literal unions, `--file` disambiguation, batch mode) |
+| `c80 callers <file::fn> [--reach] [--usages] [--max-callers <n>]` | `inspect_callers` | `callHierarchyLsp.ts`, `criticizeBlast.ts`, `usageWindows.ts` (**workspace-only filter enforced**), opt-in `reachResolver.ts` |
 | `c80 verify <file> [--remediate]` | `verify_and_diagnose` | 5 `CompilerOracle`s, `compilerDirected.ts`, `catalog.ts`, `cfgScan.ts`, `crateResolution.ts`, per-file grouped surface injection |
-| `c80 tests <file::fn> [--discover-only]` | `covering_tests` | `callWalk.ts`, `testDiscovery.ts`, `testClassify.ts`, `testExclusion.ts`, `coveringTestRun.ts`, `tddLang.ts`, `failureDigest.ts` |
+| `c80 tests <file::fn> [--discover-only]` *(deferred to optional Session 4)* | `covering_tests` | `callWalk.ts`, `testDiscovery.ts`, `testClassify.ts`, `testExclusion.ts`, `coveringTestRun.ts`, `tddLang.ts`, `failureDigest.ts` |
 
 `usageWindows` in `c80 callers` **must enforce a workspace-only URI filter** before cutting windows; [compiler-oracle.md](architecture/compiler-oracle.md) already proved unfiltered windows leak 51% outside the workspace and hurt accuracy.
 

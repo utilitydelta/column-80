@@ -884,7 +884,7 @@ function variantPayloadCursor(
 // clicked. undefined when the cursor sits off any word.
 function identifierAt(text: string, cursor: SourceCursor): string | undefined {
   const line = text.split("\n")[cursor.line] ?? "";
-  const isWord = (c: string) => /[A-Za-z0-9_]/.test(c);
+  const isWord = (c: string) => /[\p{L}\p{Nd}_]/u.test(c);
   let s = Math.min(cursor.character, line.length);
   let e = s;
   while (s > 0 && isWord(line[s - 1])) {

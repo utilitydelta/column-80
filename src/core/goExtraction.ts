@@ -76,6 +76,43 @@ export function isPlainGoIdentifier(label: string): boolean {
   return /^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(label);
 }
 
+/** Extract the file's real Go `package <name>` clause, skipping leading BOM,
+ *  whitespace, `//` line comments, and `/* ... *\/` block comments so package
+ *  names mentioned inside header doc comments are never mistaken for the clause. */
+export function parseGoPackageClause(text: string | undefined): string | undefined {
+  if (text === undefined) {
+    return undefined;
+  }
+  const src = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      if (nl < 0) {
+        return undefined;
+      }
+      i = nl + 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      const close = src.indexOf("*/", i + 2);
+      if (close < 0) {
+        return undefined;
+      }
+      i = close + 2;
+      continue;
+    }
+    break;
+  }
+  const m = /^package[ \t]+([\p{L}_][\p{L}\p{Nd}_]*)(?![\p{L}\p{Nd}_])/u.exec(src.slice(i));
+  return m?.[1];
+}
+
 function mapGoCompletionKind(kind: number | undefined): MemberKind {
   switch (kind) {
     case COMPLETION_KIND_METHOD:
@@ -214,6 +251,27 @@ export function goVscodeSymbolRole(kind: unknown): GoSymbolRole {
   }
 }
 
+/** True when a Go identifier is exported (leading Unicode uppercase rune). */
+export function isGoExportedName(name: string): boolean {
+  return /^\p{Lu}/u.test(name);
+}
+
+/** Partition Go members so exported names precede unexported ones while
+ *  preserving relative order inside each partition. Prevents unexported helpers
+ *  from filling `MEMBER_CAP` or token budgets ahead of the public API. */
+export function orderGoMembersExportedFirst<T extends { name: string }>(members: readonly T[]): T[] {
+  const exported: T[] = [];
+  const unexported: T[] = [];
+  for (const member of members) {
+    if (isGoExportedName(member.name)) {
+      exported.push(member);
+    } else {
+      unexported.push(member);
+    }
+  }
+  return [...exported, ...unexported];
+}
+
 /** The receiver-sibling join over a gopls documentSymbol response: the
  *  members of the type whose definition encloses `cursor`. Fields (and an
  *  interface's method set) are the container's children; methods are
@@ -235,18 +293,24 @@ export function goMembersFromDocumentSymbols(
     return [];
   }
   const typeName = container.name;
-  const out: CompletionMember[] = [];
+  const fields: CompletionMember[] = [];
+  const methods: CompletionMember[] = [];
   for (const child of container.children ?? []) {
     if (!child || typeof child.name !== "string") {
       continue;
     }
     const childRole = role(child.kind);
     const detail = typeof child.detail === "string" ? child.detail : undefined;
-    out.push({
+    const member: CompletionMember = {
       name: child.name,
       signature: renderGoSignature(child.name, detail),
       kind: childRole === "method" ? "method" : childRole === "field" ? "field" : "other",
-    });
+    };
+    if (member.kind === "method") {
+      methods.push(member);
+    } else {
+      fields.push(member);
+    }
   }
   for (const s of top) {
     if (!s || typeof s.name !== "string" || role(s.kind) !== "method") {
@@ -257,13 +321,13 @@ export function goMembersFromDocumentSymbols(
       continue;
     }
     const detail = typeof s.detail === "string" ? s.detail : undefined;
-    out.push({
+    methods.push({
       name: parsed.member,
       signature: renderGoSignature(parsed.member, detail),
       kind: "method",
     });
   }
-  return out;
+  return [...fields, ...orderGoMembersExportedFirst(methods)];
 }
 
 function rangeContains(
@@ -780,7 +844,7 @@ export function goElisionLogLine(typeName: string, e: GoDefElision): string {
  *  because there are no fences at all. */
 function goStructDeclBlock(signature: string): string | undefined {
   const fences = [...signature.matchAll(/```[a-zA-Z]*\n([\s\S]*?)```/g)].map((m) => m[1]);
-  const isDecl = (s: string) => /(^|\n)\s*type\s+[A-Za-z_]\w*(\[[^\]]*\])?\s+struct\s*\{/.test(s);
+  const isDecl = (s: string) => /(^|\n)\s*type\s+[\p{L}_][\p{L}\p{Nd}_]*(\[[^\]]*\])?\s+struct\s*\{/u.test(s);
   const found = fences.find(isDecl);
   if (found !== undefined) {
     return found;
@@ -831,7 +895,7 @@ export function parseGoHoverFields(signature: string | undefined): Array<{ name:
     return [];
   }
   const lines = block.split("\n");
-  const headIdx = lines.findIndex((l) => /(^|\s)type\s+[A-Za-z_]\w*(\[[^\]]*\])?\s+struct\s*\{/.test(l));
+  const headIdx = lines.findIndex((l) => /(^|\s)type\s+[\p{L}_][\p{L}\p{Nd}_]*(\[[^\]]*\])?\s+struct\s*\{/u.test(l));
   if (headIdx < 0) {
     return [];
   }
@@ -885,12 +949,12 @@ function goFieldFromBodyLine(text: string): { name: string; typeName: string } |
     return undefined;
   }
   // Name Type - the name, then everything after the run of spaces.
-  const named = /^([A-Za-z_]\w*)\s+(\S[\s\S]*)$/.exec(t);
+  const named = /^([\p{L}_][\p{L}\p{Nd}_]*)\s+(\S[\s\S]*)$/u.exec(t);
   if (named) {
     return { name: named[1], typeName: named[2].trim() };
   }
   // An EMBEDDED field: a lone type, qualified or not, with no name of its own.
-  const embedded = /^(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)$/.exec(t);
+  const embedded = /^(?:([\p{L}_][\p{L}\p{Nd}_]*)\.)?([\p{L}_][\p{L}\p{Nd}_]*)$/u.exec(t);
   return embedded ? { name: embedded[2], typeName: t } : undefined;
 }
 

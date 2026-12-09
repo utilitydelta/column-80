@@ -18,6 +18,15 @@ import * as fs from "fs";
 import { fileURLToPath, pathToFileURL } from "url";
 import { signalChild } from "./signalChild";
 import {
+  type CallHierarchyCapable,
+  type CallHierarchyIncomingCall,
+  type CallHierarchyItem,
+  callHierarchyClientCapabilities,
+  hasCallHierarchyCapability,
+  parseCallHierarchyItems,
+  parseIncomingCalls,
+} from "./callHierarchyLsp";
+import {
   CompleteMembersOptions,
   CompletionMember,
   DefinitionLocation,
@@ -128,7 +137,7 @@ const REQUEST_TIMEOUT_MS = 60_000;
 const READY_QUIET_FALLBACK_MS = 2_000;
 const READY_PROBE_TIMEOUT_MS = 2_000;
 
-export class RaLspExtractor implements SurfaceExtractor {
+export class RaLspExtractor implements SurfaceExtractor, CallHierarchyCapable {
   private nextId = 0;
   private readonly pending = new Map<number, PendingRequest>();
   private buffer = Buffer.alloc(0);
@@ -136,6 +145,7 @@ export class RaLspExtractor implements SurfaceExtractor {
   // Last text sent for each uri, so example() can inspect the line under a
   // cursor and re-target a `crate::` path when the cursor sits at the crate name.
   private readonly texts = new Map<string, string>();
+  private callHierarchySupported = false;
 
   // Readiness: rust-analyzer serves empty completions until its semantic index
   // primes. We track work-done progress tokens; the workspace is ready once the
@@ -188,7 +198,7 @@ export class RaLspExtractor implements SurfaceExtractor {
     });
     const client = new RaLspExtractor(proc);
     const rootUri = pathToUri(opts.workspaceRoot);
-    await client.request("initialize", {
+    const initResult = await client.request("initialize", {
       processId: process.pid,
       rootUri,
       workspaceFolders: [{ uri: rootUri, name: "extraction" }],
@@ -221,6 +231,7 @@ export class RaLspExtractor implements SurfaceExtractor {
           // product path would break. A separate capability key; it does not
           // touch completion/hover/codeAction.
           documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+          callHierarchy: callHierarchyClientCapabilities(),
           codeAction: {
             codeActionLiteralSupport: { codeActionKind: { valueSet: ["quickfix"] } },
             resolveSupport: { properties: ["edit"] },
@@ -235,6 +246,9 @@ export class RaLspExtractor implements SurfaceExtractor {
           procMacro: { enable: true },
         },
     });
+    client.callHierarchySupported = hasCallHierarchyCapability(
+      (initResult as { capabilities?: unknown } | null)?.capabilities,
+    );
     client.notify("initialized", {});
     return client;
   }
@@ -606,6 +620,24 @@ export class RaLspExtractor implements SurfaceExtractor {
    *  in parity with `RaCommandExtractor` on all product/live paths. */
   async workspaceSymbols(query: string): Promise<unknown> {
     return this.request("workspace/symbol", { query });
+  }
+
+  supportsCallHierarchy(): boolean {
+    return this.callHierarchySupported;
+  }
+
+  async prepareCallHierarchy(cursor: SourceCursor): Promise<CallHierarchyItem[]> {
+    this.ensureOpen(cursor.uri);
+    const raw = await this.request("textDocument/prepareCallHierarchy", {
+      textDocument: { uri: cursor.uri },
+      position: { line: cursor.line, character: cursor.character },
+    });
+    return parseCallHierarchyItems(raw);
+  }
+
+  async incomingCalls(item: CallHierarchyItem): Promise<CallHierarchyIncomingCall[]> {
+    const raw = await this.request("callHierarchy/incomingCalls", { item });
+    return parseIncomingCalls(raw);
   }
 
   /** False once the rust-analyzer child has exited, errored, or been disposed. */

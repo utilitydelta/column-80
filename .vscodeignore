@@ -16,6 +16,7 @@ esbuild.cli.mjs
 tsconfig.json
 tsconfig.cli.json
 dist/c80*.cjs
+dist/c80-pkg/**
 dist/tsWorker.cjs
 scripts/**
 package-lock.json

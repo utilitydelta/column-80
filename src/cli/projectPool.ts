@@ -16,13 +16,21 @@ import { RaLspExtractor } from "../core/raLspClient";
 import { GoLspExtractor } from "../core/goLspExtractor";
 import { PyLspExtractor } from "../core/pyLspExtractor";
 import { invalidateCoverageCache } from "../core/compilerOracle";
+import type { CallHierarchyCapable } from "../core/callHierarchyLsp";
 import type { SourceCursor, SurfaceExtractor, QualifyEdit } from "../core/extraction";
 import type { ExtractorState, ExtractorStatus } from "./protocol";
 import { TsWorkerClient } from "./tsWorkerClient";
+import { tsconfigReferencesLeaf } from "./tsConfigRefs";
 import { canonicalRoot } from "./paths";
 import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
 import { shapeWithExtractor } from "./shapeCore";
-import { resolveRustTypeByName, type WorkspaceSymbolCapable } from "./addressing";
+import { callersWithExtractor, type CallersOutcomeData, type CallersParams } from "./callersCore";
+import {
+  disambiguateCandidatesByFile,
+  resolveGoTypeByName,
+  resolveRustTypeByName,
+  type WorkspaceSymbolCapable,
+} from "./addressing";
 import { remediateWithExtractor, type RemediateParams, type RemediateReply } from "./remediateCore";
 
 export type LanguageId = "rust" | "typescript" | "javascript" | "go" | "python";
@@ -42,12 +50,14 @@ export interface WarmExtractor {
   ensureOpen(uri: string, text?: string): Promise<void>;
   applyEdit(uri: string, text: string): Promise<void>;
   closeDocument(uri: string): Promise<void>;
+  notifyWatchedFiles?(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): Promise<void>;
   invalidateDiskVersions?(): Promise<void>;
   documentSymbols(uri: string): Promise<unknown>;
   resolveType(name: string): Promise<SourceCursor | undefined>;
-  /** Bounded shape by type name, compiler-directed remediation surface, and
-   *  deterministic import fix at a diagnostic cursor. */
+  /** Bounded shape by type name, call hierarchy callers, compiler-directed
+   *  remediation surface, and deterministic import fix at a diagnostic cursor. */
   shape?(params: ShapeParams): Promise<ShapeOutcomeData>;
+  callers?(params: CallersParams): Promise<CallersOutcomeData>;
   remediate?(params: RemediateParams): Promise<RemediateReply>;
   qualifyImport?(cursor: SourceCursor): Promise<QualifyEdit | undefined>;
   dispose(): Promise<void>;
@@ -149,6 +159,7 @@ class StdioHandle implements WarmExtractor {
   readonly languageId: LanguageId;
   readonly projectRoot: string;
   private readonly ex: SurfaceExtractor &
+    CallHierarchyCapable &
     Partial<WorkspaceSymbolCapable> & {
       whenReady(timeoutMs?: number): Promise<void>;
       isAlive(): boolean;
@@ -156,8 +167,11 @@ class StdioHandle implements WarmExtractor {
       ensureOpen(uri: string, text?: string): void;
       applyEdit(uri: string, text: string): void;
       closeDocument(uri: string): void;
+      notifyWatchedFiles?(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): void;
+      notifyWatchedFilesAndSettle?(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): Promise<void>;
       documentSymbols(uri: string): Promise<unknown>;
       resolveTypeCursorByName?(name: string): Promise<SourceCursor | undefined>;
+      resolveTypeCandidatesByName?(name: string): Promise<SourceCursor[]>;
       qualifyImport?(cursor: SourceCursor): Promise<QualifyEdit | undefined>;
       dispose(): void;
     };
@@ -186,6 +200,18 @@ class StdioHandle implements WarmExtractor {
   async closeDocument(uri: string): Promise<void> {
     this.ex.closeDocument(uri);
   }
+  async notifyWatchedFiles(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): Promise<void> {
+    if (changes.length === 0) {
+      return;
+    }
+    if (typeof this.ex.notifyWatchedFilesAndSettle === "function") {
+      await this.ex.notifyWatchedFilesAndSettle(changes);
+      return;
+    }
+    if (typeof this.ex.notifyWatchedFiles === "function") {
+      this.ex.notifyWatchedFiles(changes);
+    }
+  }
   async documentSymbols(uri: string): Promise<unknown> {
     return await this.ex.documentSymbols(uri);
   }
@@ -194,22 +220,33 @@ class StdioHandle implements WarmExtractor {
       const resolved = await resolveRustTypeByName(this.ex as WorkspaceSymbolCapable, name);
       return resolved.status === "ok" ? resolved.cursor : undefined;
     }
+    if (this.languageId === "go" && typeof this.ex.workspaceSymbols === "function") {
+      const resolved = await resolveGoTypeByName(this.ex as WorkspaceSymbolCapable, name, undefined, this.projectRoot);
+      return resolved.status === "ok" ? resolved.cursor : undefined;
+    }
     if (this.ex.resolveTypeCursorByName === undefined) {
       return undefined;
     }
     return await this.ex.resolveTypeCursorByName(name);
   }
   async shape(params: ShapeParams): Promise<ShapeOutcomeData> {
-    const customResolve =
-      this.languageId === "rust" && typeof this.ex.workspaceSymbols === "function"
-        ? (name: string) => resolveRustTypeByName(this.ex as WorkspaceSymbolCapable, name)
-        : undefined;
+    const effectiveProjectRoot = params.projectRoot ?? this.projectRoot;
+    let customResolve: ((name: string) => Promise<ReturnType<typeof disambiguateCandidatesByFile>>) | undefined;
+    if (this.languageId === "rust" && typeof this.ex.workspaceSymbols === "function") {
+      customResolve = (name: string) => resolveRustTypeByName(this.ex as WorkspaceSymbolCapable, name, params.targetFile);
+    } else if (this.languageId === "go" && typeof this.ex.workspaceSymbols === "function") {
+      customResolve = (name: string) =>
+        resolveGoTypeByName(this.ex as WorkspaceSymbolCapable, name, params.targetFile, effectiveProjectRoot);
+    } else if (this.languageId === "python" && typeof this.ex.resolveTypeCandidatesByName === "function") {
+      customResolve = async (name: string) =>
+        disambiguateCandidatesByFile(await this.ex.resolveTypeCandidatesByName!(name), params.targetFile);
+    }
     return await shapeWithExtractor(
       this.ex,
       this.languageId,
       {
         ...params,
-        projectRoot: params.projectRoot ?? this.projectRoot,
+        projectRoot: effectiveProjectRoot,
       },
       customResolve,
     );
@@ -219,6 +256,9 @@ class StdioHandle implements WarmExtractor {
   }
   async qualifyImport(cursor: SourceCursor): Promise<QualifyEdit | undefined> {
     return this.ex.qualifyImport !== undefined ? await this.ex.qualifyImport(cursor) : undefined;
+  }
+  async callers(params: CallersParams): Promise<CallersOutcomeData> {
+    return await callersWithExtractor(this.ex, params);
   }
   async dispose(): Promise<void> {
     this.ex.dispose();
@@ -269,6 +309,9 @@ class TsHandle implements WarmExtractor {
   async qualifyImport(cursor: SourceCursor): Promise<QualifyEdit | undefined> {
     return await this.client.qualifyImport(cursor);
   }
+  async callers(params: CallersParams): Promise<CallersOutcomeData> {
+    return await this.client.callers(params);
+  }
   async dispose(): Promise<void> {
     await this.client.dispose();
   }
@@ -285,7 +328,6 @@ interface Entry {
   /** Resolves `{ ok: true }` when indexing finishes, or `{ ok: false, error }`
    *  on failure so a dead/broken server is never reported as perpetually warming. */
   readyPromise?: Promise<ReadyOutcome>;
-  lock: RWLock;
 }
 
 function readIfExists(p: string): string | undefined {
@@ -335,6 +377,33 @@ function nearestNamed(startDir: string, names: string[]): string | undefined {
   }
 }
 
+/** Nearest `tsconfig.json`, promoted to the outermost ancestor `tsconfig.json`
+ *  whose `references` transitively include that leaf config (mirroring
+ *  `rustProjectRoot` for Cargo workspaces). An unrelated outer `tsconfig.json`
+ *  that does NOT reference the leaf project is never promoted to. Falls back to
+ *  `jsconfig.json` when no `tsconfig.json` exists above `startDir`. */
+export function tsProjectRoot(startDir: string): string | undefined {
+  const leafDir = nearestNamed(startDir, ["tsconfig.json"]);
+  if (leafDir === undefined) {
+    return nearestNamed(startDir, ["jsconfig.json"]);
+  }
+  const leafConfig = canonicalRoot(path.join(leafDir, "tsconfig.json"));
+  let best = leafDir;
+  let dir = path.dirname(leafDir);
+  while (dir !== path.dirname(dir) || fs.existsSync(path.join(dir, "tsconfig.json"))) {
+    const candidateConfig = path.join(dir, "tsconfig.json");
+    if (fs.existsSync(candidateConfig) && tsconfigReferencesLeaf(candidateConfig, leafConfig)) {
+      best = dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      break;
+    }
+    dir = parent;
+  }
+  return best;
+}
+
 export function projectRootForFile(filePath: string, languageId: string): string | undefined {
   const dir = path.dirname(filePath);
   switch (languageId) {
@@ -344,7 +413,7 @@ export function projectRootForFile(filePath: string, languageId: string): string
     case "typescriptreact":
     case "javascript":
     case "javascriptreact":
-      return nearestNamed(dir, ["tsconfig.json"]);
+      return tsProjectRoot(dir);
     case "go":
       return nearestNamed(dir, ["go.mod"]);
     case "python":
@@ -363,7 +432,7 @@ export function projectRootForLanguage(startDir: string, languageId: string): st
     case "typescriptreact":
     case "javascript":
     case "javascriptreact":
-      return nearestNamed(startDir, ["tsconfig.json"]);
+      return tsProjectRoot(startDir);
     case "go":
       return nearestNamed(startDir, ["go.mod"]);
     case "python":
@@ -468,6 +537,9 @@ function languageKind(languageId: string): LanguageId | undefined {
 
 export class ProjectPool {
   private readonly entries = new Map<string, Entry>();
+  // Decoupled from `Entry` so `waitReady(..., 0)` error eviction never splits
+  // an active RWLock across concurrent `withWrite` and `withRead` callers.
+  private readonly locks = new Map<string, RWLock>();
   private readonly buildLocks = new Map<string, Mutex>();
   private readonly log: (line: string) => void;
   private onBeforeStart?: (projectRoot: string, languageId: LanguageId) => void;
@@ -503,7 +575,7 @@ export class ProjectPool {
     const root = canonicalRoot(projectRoot);
     let entry = this.entries.get(key);
     if (entry === undefined) {
-      entry = { state: "warming", invalidations: 0, lock: new RWLock() };
+      entry = { state: "warming", invalidations: 0 };
       this.entries.set(key, entry);
     }
     if (entry.handle !== undefined) {
@@ -703,26 +775,47 @@ export class ProjectPool {
     return true;
   }
 
-  /** Shared read: a query cannot race a disk-sync write. */
+  /** Return the persistent per-`(projectRoot, kind)` RWLock synchronously so
+   *  `withRead`/`withWrite` acquire the same lock even if `waitReady(..., 0)`
+   *  evicts an errored `Entry` mid-flight. */
+  private lockFor(projectRoot: string, languageId: string): RWLock {
+    if (this.disposed) {
+      throw new Error("project pool has been disposed");
+    }
+    const kind = languageKind(languageId);
+    if (kind === undefined) {
+      throw new Error(`unsupported language ${languageId}`);
+    }
+    const key = this.key(projectRoot, kind);
+    let lock = this.locks.get(key);
+    if (lock === undefined) {
+      lock = new RWLock();
+      this.locks.set(key, lock);
+    }
+    return lock;
+  }
+
+  /** Shared read: acquire the read lock BEFORE resolving `handle`, so a reader
+   *  queued behind `withWrite` + `restart()` always observes the post-restart
+   *  handle rather than a disposed pre-restart one. */
   async withRead<T>(projectRoot: string, languageId: string, fn: (handle: WarmExtractor) => Promise<T>): Promise<T> {
-    const handle = await this.get(projectRoot, languageId);
-    const kind = languageKind(languageId) ?? (languageId as LanguageId);
-    const entry = this.entries.get(this.key(projectRoot, kind));
-    const release = entry !== undefined ? await entry.lock.acquireRead() : () => {};
+    const lock = this.lockFor(projectRoot, languageId);
+    const release = await lock.acquireRead();
     try {
+      const handle = await this.get(projectRoot, languageId);
       return await fn(handle);
     } finally {
       release();
     }
   }
 
-  /** Exclusive write while disk sync mutates overlays/handles. */
+  /** Exclusive write while disk sync mutates overlays/handles. Acquires the
+   *  write lock BEFORE resolving `handle` for the same post-restart invariant. */
   async withWrite<T>(projectRoot: string, languageId: string, fn: (handle: WarmExtractor) => Promise<T>): Promise<T> {
-    const handle = await this.get(projectRoot, languageId);
-    const kind = languageKind(languageId) ?? (languageId as LanguageId);
-    const entry = this.entries.get(this.key(projectRoot, kind));
-    const release = entry !== undefined ? await entry.lock.acquireWrite() : () => {};
+    const lock = this.lockFor(projectRoot, languageId);
+    const release = await lock.acquireWrite();
     try {
+      const handle = await this.get(projectRoot, languageId);
       return await fn(handle);
     } finally {
       release();

@@ -20,14 +20,21 @@ import { walkDataShape } from "../core/dataShape";
 import { importLineFor } from "../core/tightenRatify";
 import { walkTokMaxFor } from "../core/budgetProfile";
 import { isPrimitiveAliasHover } from "../core/tsExtraction";
-import type { CompletionMember, SourceCursor, SurfaceExtractor } from "../core/extraction";
+import { isGoExportedName, parseGoPackageClause } from "../core/goExtraction";
+import { MEMBER_CAP, type CompletionMember, type SourceCursor, type SurfaceExtractor } from "../core/extraction";
 import { canonicalRoot } from "./paths";
-import type { AmbiguousCandidate, TypeResolveResult } from "./addressing";
+import {
+  narrowRustIdentifierCursor,
+  parseGoQualifiedTypeName,
+  type AmbiguousCandidate,
+  type TypeResolveResult,
+} from "./addressing";
 
 export interface ShapeResult {
   typeName: string;
   languageId: string;
   definedIn?: string;
+  definedLine?: number;
   importLine?: string;
   defs: Array<{ name: string; def: string }>;
   block: string;
@@ -42,11 +49,14 @@ export type ShapeOutcomeData =
   | { status: "ambiguous"; candidates: AmbiguousCandidate[] };
 
 /** The transports expose these document methods (and TS exposes checker-backed
- *  field modifiers) outside the `SurfaceExtractor` interface. */
+ *  field modifiers and primitive-alias classification) outside the
+ *  `SurfaceExtractor` interface. */
 interface Openable {
   ensureOpen?(uri: string, text?: string): void | Promise<void>;
   openDocument?(uri: string, text: string): void;
   fieldModifiersOfType?(defCursor: SourceCursor): Map<string, FieldModifier>;
+  isPrimitiveAliasType?(defCursor: SourceCursor): boolean;
+  primitivePrototypeMemberNames?(defCursor: SourceCursor): Set<string>;
 }
 
 export interface ShapeParams {
@@ -237,7 +247,7 @@ function isCallableMethodLine(line: string): boolean {
 
 function leadingMemberIdent(line: string): string | undefined {
   const m =
-    /^(?:(?:pub(?:\s*\([^)]*\))?|public|protected|private|static|readonly|async|unsafe|override|abstract)\s+)*(?:(?:fn|func|def)\s+)?([A-Za-z_$][\w$]*)/.exec(
+    /^(?:(?:pub(?:\s*\([^)]*\))?|public|protected|private|static|readonly|async|unsafe|override|abstract)\s+)*(?:(?:fn|func|def)\s+)?([\p{L}_$][\p{L}\p{Nd}_$]*)/u.exec(
       line.trim(),
     );
   return m?.[1];
@@ -258,6 +268,9 @@ function shapeHooksForCli(
     ...base,
     parseFields: (signature, members, defLines) => {
       const pendingMods = consumePendingModifiers();
+      if (isPrimitiveAliasHover(signature)) {
+        return [];
+      }
       const fromHover = base.parseFields(signature, members, defLines);
       const fields = fromHover.length > 0 ? fromHover : tsFieldsFromMembers(members);
       const typeMatch =
@@ -330,6 +343,873 @@ function renderBudgetedMethods(typeName: string, methods: readonly string[], rem
   return kept.length > 0 ? `${header}\n${kept.join("\n")}` : "";
 }
 
+// ---------------------------------------------------------------------------
+// Rust `#[derive(...)]` preservation (pure helpers)
+// ---------------------------------------------------------------------------
+
+const RUST_CHAR_LIT_RE = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'/;
+
+function skipRustRawString(src: string, start: number): number {
+  const prev = start > 0 ? src[start - 1] : "";
+  const prevPrev = start > 1 ? src[start - 2] : "";
+  const validStart =
+    !/[A-Za-z0-9_]/.test(prev) || ((prev === "b" || prev === "c") && !/[A-Za-z0-9_]/.test(prevPrev));
+  if (!validStart || src[start] !== "r") {
+    return -1;
+  }
+  let k = start + 1;
+  while (k < src.length && src[k] === "#") {
+    k += 1;
+  }
+  if (src[k] !== '"') {
+    return -1;
+  }
+  const hashes = k - (start + 1);
+  let i = k + 1;
+  while (i < src.length) {
+    if (src[i] === '"') {
+      let matched = true;
+      for (let h = 1; h <= hashes; h++) {
+        if (src[i + h] !== "#") {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        return i + hashes + 1;
+      }
+    }
+    i += 1;
+  }
+  return src.length;
+}
+
+function skipRustString(src: string, start: number): number {
+  let i = start + 1;
+  while (i < src.length) {
+    if (src[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (src[i] === '"') {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return src.length;
+}
+
+function skipRustBlockComment(src: string, start: number): number {
+  let depth = 1;
+  let i = start + 2;
+  while (i < src.length && depth > 0) {
+    if (src[i] === "/" && src[i + 1] === "*") {
+      depth += 1;
+      i += 2;
+    } else if (src[i] === "*" && src[i + 1] === "/") {
+      depth -= 1;
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return i;
+}
+
+/** Advance past a Rust attribute opening at `openBracket` (`[`). Returns the
+ *  index immediately after the matching `]`, or -1 when unbalanced. */
+function skipRustAttrBrackets(src: string, openBracket: number): number {
+  let depth = 1;
+  let i = openBracket + 1;
+  while (i < src.length && depth > 0) {
+    const ch = src[i];
+    const next = src[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      const nl = src.indexOf("\n", i);
+      i = nl < 0 ? src.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i = skipRustBlockComment(src, i);
+      continue;
+    }
+    if (ch === "r") {
+      const endRaw = skipRustRawString(src, i);
+      if (endRaw >= 0) {
+        i = endRaw;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      i = skipRustString(src, i);
+      continue;
+    }
+    if (ch === "'") {
+      const m = RUST_CHAR_LIT_RE.exec(src.slice(i, i + 16));
+      if (m !== null) {
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return depth === 0 ? i : -1;
+}
+
+function dedentRustAttr(raw: string, leadIndent: string): string {
+  const normalized = raw.replace(/\r\n/g, "\n");
+  if (leadIndent.length === 0 || !normalized.includes("\n")) {
+    return normalized;
+  }
+  const lines = normalized.split("\n");
+  return lines
+    .map((line, idx) => (idx > 0 && line.startsWith(leadIndent) ? line.slice(leadIndent.length) : line))
+    .join("\n");
+}
+
+/** Scan `source` forward through 0-based `declLine0` and return the contiguous
+ *  outer `#[derive(...)]` attributes attached to the declaration at `declLine0`
+ *  (preserving multi-line derives and traversing interspersed `///`/`//`/`/*`
+ *  comments and `#[allow(...)]`/`#[cfg(...)]`/`#[doc = ...]` attributes, while
+ *  resetting across blank lines, inner attributes `#![...]`, and code tokens). */
+export function extractRustDerivesAbove(source: string, declLine0: number): string[] {
+  const normalized = source.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  if (declLine0 < 0 || declLine0 >= lines.length) {
+    return [];
+  }
+  let declLineStart = 0;
+  for (let l = 0; l < declLine0; l++) {
+    declLineStart += lines[l].length + 1;
+  }
+  const declLineEnd = declLineStart + lines[declLine0].length;
+
+  let pendingDerives: string[] = [];
+  let sawNonWsOnLine = false;
+  let lineStart = 0;
+  let i = 0;
+
+  while (i < declLineEnd) {
+    const ch = normalized[i];
+    if (ch === "\n") {
+      if (!sawNonWsOnLine) {
+        pendingDerives = [];
+      }
+      sawNonWsOnLine = false;
+      i += 1;
+      lineStart = i;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      i += 1;
+      continue;
+    }
+    const next = normalized[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      sawNonWsOnLine = true;
+      const nl = normalized.indexOf("\n", i);
+      i = nl < 0 || nl > declLineEnd ? declLineEnd : nl;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      sawNonWsOnLine = true;
+      i = skipRustBlockComment(normalized, i);
+      const lastNl = normalized.lastIndexOf("\n", i - 1);
+      if (lastNl >= lineStart) {
+        lineStart = lastNl + 1;
+      }
+      continue;
+    }
+    if (ch === "#" && next === "[" ) {
+      const before = normalized.slice(lineStart, i);
+      const leadIndent = /^[ \t]*$/.test(before) ? before : "";
+      const attrEnd = skipRustAttrBrackets(normalized, i + 1);
+      if (attrEnd < 0) {
+        return [];
+      }
+      const rawAttr = normalized.slice(i, attrEnd);
+      if (/^#\[\s*derive\s*\(/.test(rawAttr)) {
+        pendingDerives.push(dedentRustAttr(rawAttr, leadIndent));
+      }
+      sawNonWsOnLine = true;
+      i = attrEnd;
+      const lastNl = normalized.lastIndexOf("\n", i - 1);
+      if (lastNl >= lineStart) {
+        lineStart = lastNl + 1;
+      }
+      continue;
+    }
+    if (ch === "#" && next === "!" && normalized[i + 2] === "[") {
+      const attrEnd = skipRustAttrBrackets(normalized, i + 2);
+      pendingDerives = [];
+      sawNonWsOnLine = true;
+      if (attrEnd < 0) {
+        return [];
+      }
+      i = attrEnd;
+      const lastNl = normalized.lastIndexOf("\n", i - 1);
+      if (lastNl >= lineStart) {
+        lineStart = lastNl + 1;
+      }
+      continue;
+    }
+    if (i >= declLineStart) {
+      break;
+    }
+    if (ch === "r") {
+      const endRaw = skipRustRawString(normalized, i);
+      if (endRaw >= 0) {
+        pendingDerives = [];
+        sawNonWsOnLine = true;
+        i = endRaw;
+        const lastNl = normalized.lastIndexOf("\n", i - 1);
+        if (lastNl >= lineStart) {
+          lineStart = lastNl + 1;
+        }
+        continue;
+      }
+    }
+    if (ch === '"') {
+      pendingDerives = [];
+      sawNonWsOnLine = true;
+      i = skipRustString(normalized, i);
+      const lastNl = normalized.lastIndexOf("\n", i - 1);
+      if (lastNl >= lineStart) {
+        lineStart = lastNl + 1;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      const m = RUST_CHAR_LIT_RE.exec(normalized.slice(i, i + 16));
+      if (m !== null) {
+        pendingDerives = [];
+        sawNonWsOnLine = true;
+        i += m[0].length;
+        continue;
+      }
+    }
+    pendingDerives = [];
+    sawNonWsOnLine = true;
+    i += 1;
+  }
+
+  return pendingDerives;
+}
+
+/** Prepend `#[derive(...)]` attributes immediately above a Rust `struct`/`enum`
+ *  definition unless `def` already carries a `#[derive(` header. Traverses
+ *  leading non-derive attributes (e.g. `#[non_exhaustive]`, `#[repr(C)]`). */
+export function prependRustDerives(def: string, derives: readonly string[]): string {
+  if (derives.length === 0) {
+    return def;
+  }
+  let rest = def.trimStart();
+  while (rest.startsWith("#[")) {
+    if (/^#\[\s*derive\s*\(/.test(rest)) {
+      return def;
+    }
+    const end = skipRustAttrBrackets(rest, 1);
+    if (end < 0) {
+      return def;
+    }
+    rest = rest.slice(end).trimStart();
+  }
+  if (!/^(?:pub(?:\s*\([^)]*\))?\s+)?(?:struct|enum)\b/.test(rest)) {
+    return def;
+  }
+  return `${derives.join("\n")}\n${def}`;
+}
+
+// ---------------------------------------------------------------------------
+// Go `const` enum variants & exported-first method priority (pure helpers)
+// ---------------------------------------------------------------------------
+
+const GO_NON_SCALAR_RHS = new Set(["struct", "interface", "func", "map", "chan", "any"]);
+
+/** Return the declared type name when `def` is a single-line Go named scalar
+ *  type (`type Mode int`, `type CompressionType uint32`, `type Kind string`). */
+export function isGoScalarTypeDef(def: string): string | undefined {
+  const trimmed = def.trim();
+  if (trimmed.includes("\n")) {
+    return undefined;
+  }
+  const m = /^type\s+([\p{L}_][\p{L}\p{Nd}_]*)\s+(?:=\s*)?([\p{L}_][\p{L}\p{Nd}_.]*)\s*$/u.exec(trimmed);
+  if (m === null || GO_NON_SCALAR_RHS.has(m[2])) {
+    return undefined;
+  }
+  return m[1];
+}
+
+interface GoScanState {
+  raw: boolean;
+  block: boolean;
+}
+
+/** Single-pass Go line scanner: strips `//` and `/* ... *\/` comments while
+ *  preserving string/rune/raw-string literals and computing top-level `{`/`}`
+ *  brace delta outside comments and quotes. */
+function scanGoLine(line: string, state: GoScanState): { cleaned: string; braceDelta: number } {
+  const out: string[] = [];
+  let braceDelta = 0;
+  let i = 0;
+  while (i < line.length) {
+    if (state.block) {
+      const end = line.indexOf("*/", i);
+      if (end < 0) {
+        break;
+      }
+      state.block = false;
+      out.push(" ");
+      i = end + 2;
+      continue;
+    }
+    if (state.raw) {
+      const end = line.indexOf("`", i);
+      if (end < 0) {
+        out.push(line.slice(i));
+        break;
+      }
+      out.push(line.slice(i, end + 1));
+      state.raw = false;
+      i = end + 1;
+      continue;
+    }
+    const ch = line[i];
+    const next = line[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      break;
+    }
+    if (ch === "/" && next === "*") {
+      state.block = true;
+      out.push(" ");
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      state.raw = true;
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out.push(ch);
+      i += 1;
+      while (i < line.length) {
+        if (line[i] === "\\" && i + 1 < line.length) {
+          out.push(line[i], line[i + 1]);
+          i += 2;
+          continue;
+        }
+        out.push(line[i]);
+        if (line[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "{") {
+      braceDelta += 1;
+    } else if (ch === "}") {
+      braceDelta -= 1;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return { cleaned: out.join(""), braceDelta };
+}
+
+function splitGoTopLevelSemicolons(text: string): string[] {
+  const parts: string[] = [];
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let quote: string | undefined;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote !== undefined) {
+      if (ch === "\\" && quote !== "`") {
+        i += 1;
+      } else if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (ch === "{") brace += 1;
+    else if (ch === "}" && brace > 0) brace -= 1;
+    else if (ch === ";" && paren === 0 && bracket === 0 && brace === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+const GO_CONTINUATION_TAIL_RE = /(?:<<|>>|&\^|&&|\|\||==|!=|<=|>=|[|&^+\-*/%<>=,])$/;
+
+interface GoDelimState {
+  paren: number;
+  bracket: number;
+  brace: number;
+  unmatchedCloseParen: number;
+}
+
+/** Scan delimiter depths outside string/rune/raw-string literals. Records the
+ *  first `)` that would drop `paren` below 0 (closing an enclosing `const (...)`
+ *  block) while leaving expression-local `(...)` balanced. */
+function scanGoDelimState(text: string): GoDelimState {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let quote: string | undefined;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote !== undefined) {
+      if (ch === "\\" && quote !== "`") {
+        i += 1;
+      } else if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      paren += 1;
+    } else if (ch === ")") {
+      if (paren === 0) {
+        return { paren, bracket, brace, unmatchedCloseParen: i };
+      }
+      paren -= 1;
+    } else if (ch === "[") {
+      bracket += 1;
+    } else if (ch === "]" && bracket > 0) {
+      bracket -= 1;
+    } else if (ch === "{") {
+      brace += 1;
+    } else if (ch === "}" && brace > 0) {
+      brace -= 1;
+    }
+  }
+  return { paren, bracket, brace, unmatchedCloseParen: -1 };
+}
+
+function joinGoContinuationLine(
+  prev: string,
+  nextLine: string,
+  wasInsideRaw: boolean,
+  endsInsideRaw: boolean,
+): string {
+  if (wasInsideRaw) {
+    return `${prev}\n${nextLine}`;
+  }
+  const piece = endsInsideRaw ? nextLine.trimStart() : nextLine.trim();
+  if (piece.length === 0) {
+    return prev;
+  }
+  const prevTrimmed = prev.trimEnd();
+  if (
+    prevTrimmed.length === 0 ||
+    prevTrimmed.endsWith("(") ||
+    prevTrimmed.endsWith("[") ||
+    piece.startsWith(")") ||
+    piece.startsWith("]") ||
+    piece.startsWith(",")
+  ) {
+    return `${prevTrimmed}${piece}`;
+  }
+  return `${prevTrimmed} ${piece}`;
+}
+
+function isGoConstSpecIncomplete(text: string, rawOpen: boolean, singleConst: boolean): boolean {
+  if (rawOpen) {
+    return true;
+  }
+  const delim = scanGoDelimState(text);
+  if (!singleConst && delim.unmatchedCloseParen >= 0) {
+    return false;
+  }
+  if (delim.paren > 0 || delim.bracket > 0 || delim.brace > 0) {
+    return true;
+  }
+  return GO_CONTINUATION_TAIL_RE.test(text.trimEnd());
+}
+
+function findGoTopLevelAssign(spec: string): number {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let quote: string | undefined;
+  for (let i = 0; i < spec.length; i++) {
+    const ch = spec[i];
+    if (quote !== undefined) {
+      if (ch === "\\" && quote !== "`") {
+        i += 1;
+      } else if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (ch === "{") brace += 1;
+    else if (ch === "}" && brace > 0) brace -= 1;
+    else if (ch === "=" && paren === 0 && bracket === 0 && brace === 0) {
+      const prev = spec[i - 1] ?? "";
+      const next = spec[i + 1] ?? "";
+      if (prev !== "=" && prev !== "!" && prev !== "<" && prev !== ">" && prev !== ":" && next !== "=") {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function goSpecHasNamedIdent(spec: string): boolean {
+  const eq = findGoTopLevelAssign(spec);
+  const lhs = (eq >= 0 ? spec.slice(0, eq) : spec).trim();
+  const typed =
+    /^([\p{L}_][\p{L}\p{Nd}_]*(?:\s*,\s*[\p{L}_][\p{L}\p{Nd}_]*)*)\s+[\p{L}_][\p{L}\p{Nd}_.]*$/u.exec(lhs);
+  const identList = typed ? typed[1] : lhs;
+  return identList
+    .split(",")
+    .map((s) => s.trim())
+    .some((id) => id.length > 0 && id !== "_");
+}
+
+/** Parse package-level Go `const` declarations in `source` and return every
+ *  spec typed as `typeName` (handling single `const`, grouped `const (...)`,
+ *  leading block comments, inline semicolons, multi-line raw backtick strings,
+ *  multi-line parenthesized and binary-operator expressions, explicit type
+ *  annotations, direct `TypeName(...)` conversions, and Go's `iota`/untyped
+ *  continuation inheritance without leaking unrelated consts). */
+export function extractGoConstSpecsForType(source: string, typeName: string): string[] {
+  const out: string[] = [];
+  const state: GoScanState = { raw: false, block: false };
+  const lines = source.replace(/\r\n/g, "\n").split("\n");
+  const escapedType = typeName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const convRe = new RegExp(`^${escapedType}\\s*\\(`);
+  const identListRe = /^[\p{L}_][\p{L}\p{Nd}_]*(?:\s*,\s*[\p{L}_][\p{L}\p{Nd}_]*)*$/u;
+
+  let braceDepth = 0;
+  let inConstBlock = false;
+  let inheritedType: string | undefined;
+  let pendingSpec: { text: string; singleConst: boolean } | undefined;
+
+  const evalSpec = (rawSpec: string): void => {
+    const spec = rawSpec.trim();
+    if (spec.length === 0) {
+      return;
+    }
+    const eq = findGoTopLevelAssign(spec);
+    if (eq >= 0) {
+      const lhs = spec.slice(0, eq).trim();
+      const rhs = spec.slice(eq + 1).trim();
+      const typed =
+        /^([\p{L}_][\p{L}\p{Nd}_]*(?:\s*,\s*[\p{L}_][\p{L}\p{Nd}_]*)*)\s+([\p{L}_][\p{L}\p{Nd}_.]*)$/u.exec(
+          lhs,
+        );
+      if (typed !== null) {
+        inheritedType = typed[2];
+        if (inheritedType === typeName) {
+          out.push(spec);
+        }
+      } else if (identListRe.test(lhs) && convRe.test(rhs)) {
+        inheritedType = typeName;
+        out.push(spec);
+      } else {
+        inheritedType = undefined;
+      }
+      return;
+    }
+    if (identListRe.test(spec) && inheritedType === typeName) {
+      out.push(spec);
+    }
+  };
+
+  const evalBlockContent = (content: string): void => {
+    const closeIdx = scanGoDelimState(content).unmatchedCloseParen;
+    if (closeIdx >= 0) {
+      const beforeClose = content.slice(0, closeIdx).trim();
+      if (beforeClose.length > 0) {
+        for (const piece of splitGoTopLevelSemicolons(beforeClose)) {
+          evalSpec(piece);
+        }
+      }
+      inConstBlock = false;
+      inheritedType = undefined;
+      return;
+    }
+    for (const piece of splitGoTopLevelSemicolons(content)) {
+      evalSpec(piece);
+    }
+  };
+
+  const dispatchComplete = (text: string, singleConst: boolean): void => {
+    if (singleConst) {
+      evalSpec(text);
+      inheritedType = undefined;
+    } else {
+      evalBlockContent(text);
+    }
+  };
+
+  for (const rawLine of lines) {
+    const wasRaw = state.raw;
+    const { cleaned, braceDelta } = scanGoLine(rawLine, state);
+    const entryBraceDepth = braceDepth;
+    braceDepth = Math.max(0, braceDepth + braceDelta);
+
+    if (pendingSpec !== undefined) {
+      pendingSpec.text = joinGoContinuationLine(pendingSpec.text, cleaned, wasRaw, state.raw);
+      if (!isGoConstSpecIncomplete(pendingSpec.text, state.raw, pendingSpec.singleConst)) {
+        const done = pendingSpec;
+        pendingSpec = undefined;
+        dispatchComplete(done.text, done.singleConst);
+      }
+      continue;
+    }
+
+    if (wasRaw) {
+      // Continuation of a raw backtick string outside any `const` spec.
+      continue;
+    }
+
+    const trimmed = state.raw ? cleaned.trimStart() : cleaned.trim();
+    if (!inConstBlock) {
+      // Package-level `const` declarations live at brace depth 0 (never inside
+      // function/method bodies), allowing leading `/* ... */` block comments.
+      if (entryBraceDepth !== 0 || !/^const(?:\s|\()/.test(trimmed)) {
+        continue;
+      }
+      const openBlock = /^const\s*\(([\s\S]*)$/.exec(trimmed);
+      if (openBlock !== null) {
+        inConstBlock = true;
+        inheritedType = undefined;
+        const afterOpen = state.raw ? openBlock[1].trimStart() : openBlock[1].trim();
+        if (afterOpen.length === 0) {
+          continue;
+        }
+        if (isGoConstSpecIncomplete(afterOpen, state.raw, false)) {
+          pendingSpec = { text: afterOpen, singleConst: false };
+        } else {
+          evalBlockContent(afterOpen);
+        }
+        continue;
+      }
+      const single = /^const\s+([\s\S]+)$/.exec(trimmed);
+      if (single !== null) {
+        inheritedType = undefined;
+        const body = state.raw ? single[1].trimStart() : single[1].trim();
+        if (isGoConstSpecIncomplete(body, state.raw, true)) {
+          pendingSpec = { text: body, singleConst: true };
+        } else {
+          dispatchComplete(body, true);
+        }
+      }
+      continue;
+    }
+
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (isGoConstSpecIncomplete(trimmed, state.raw, false)) {
+      pendingSpec = { text: trimmed, singleConst: false };
+    } else {
+      evalBlockContent(trimmed);
+    }
+  }
+
+  return out.some(goSpecHasNamedIdent) ? out : [];
+}
+
+function collectGoPackageConstSpecs(definedIn: string, typeName: string): string[] {
+  const declaringText = readText(definedIn);
+  if (declaringText === undefined) {
+    return [];
+  }
+  const pkgClause = parseGoPackageClause(declaringText);
+  const declaringIsTest = definedIn.endsWith("_test.go");
+  const specs = [...extractGoConstSpecsForType(declaringText, typeName)];
+  const dir = path.dirname(definedIn);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir).sort();
+  } catch {
+    return specs;
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".go")) {
+      continue;
+    }
+    if (!declaringIsTest && name.endsWith("_test.go")) {
+      continue;
+    }
+    const full = canonicalRoot(path.join(dir, name));
+    if (full === definedIn) {
+      continue;
+    }
+    const text = readText(full);
+    if (text === undefined) {
+      continue;
+    }
+    if (pkgClause !== undefined && parseGoPackageClause(text) !== pkgClause) {
+      continue;
+    }
+    specs.push(...extractGoConstSpecsForType(text, typeName));
+  }
+  return specs;
+}
+
+/** Append a Go `const (...)` enum block onto `def`, strictly respecting
+ *  `maxTotalChars` so a large enum never causes `def` to be dropped atomically. */
+export function appendGoConstBlock(def: string, specs: readonly string[], maxTotalChars: number): string {
+  if (specs.length === 0) {
+    return def;
+  }
+  const full = `${def}\nconst (\n${specs.map((s) => `\t${s}`).join("\n")}\n)`;
+  if (full.length <= maxTotalChars) {
+    return full;
+  }
+  const prefix = `${def}\nconst (\n`;
+  const suffix = "\n)";
+  const kept: string[] = [];
+  let used = prefix.length;
+  for (let i = 0; i < specs.length; i++) {
+    const line = `\t${specs[i]}`;
+    const remaining = specs.length - (i + 1);
+    const marker = remaining > 0 ? `\n\t// ... ${remaining} more` : "";
+    const add = (kept.length > 0 ? 1 : 0) + line.length;
+    if (used + add + marker.length + suffix.length > maxTotalChars) {
+      break;
+    }
+    kept.push(line);
+    used += add;
+  }
+  if (kept.length === 0) {
+    return def;
+  }
+  const omitted = specs.length - kept.length;
+  const tail = omitted > 0 ? `\n\t// ... ${omitted} more` : "";
+  return `${prefix}${kept.join("\n")}${tail}${suffix}`;
+}
+
+/** Partition Go method signatures with exported names (leading uppercase rune)
+ *  ahead of unexported methods, preserving relative order inside each partition,
+ *  and cap at `cap` (defaults to `MEMBER_CAP`). */
+export function prioritizeGoMethods(methods: readonly string[], cap = MEMBER_CAP): string[] {
+  const exported: string[] = [];
+  const unexported: string[] = [];
+  for (const line of methods) {
+    const ident = leadingMemberIdent(line);
+    if (ident !== undefined && isGoExportedName(ident)) {
+      exported.push(line);
+    } else {
+      unexported.push(line);
+    }
+  }
+  return [...exported, ...unexported].slice(0, Math.max(0, cap));
+}
+
+function readLinesCached(filePath: string, cache: Map<string, string[] | undefined>): string[] | undefined {
+  if (cache.has(filePath)) {
+    return cache.get(filePath);
+  }
+  const text = readText(filePath);
+  const lines = text !== undefined ? text.split("\n") : undefined;
+  cache.set(filePath, lines);
+  return lines;
+}
+
+function identifierAtCursor(cursor: SourceCursor, cache: Map<string, string[] | undefined>): string | undefined {
+  let fsPath: string;
+  try {
+    fsPath = canonicalRoot(fileURLToPath(cursor.uri));
+  } catch {
+    return undefined;
+  }
+  const lines = readLinesCached(fsPath, cache);
+  const line = lines?.[cursor.line];
+  if (line === undefined) {
+    return undefined;
+  }
+  const isWord = (c: string) => /[A-Za-z0-9_]/.test(c);
+  let s = Math.min(Math.max(0, cursor.character), line.length);
+  let e = s;
+  while (s > 0 && isWord(line[s - 1])) s -= 1;
+  while (e < line.length && isWord(line[e])) e += 1;
+  const word = line.slice(s, e);
+  return word.length > 0 ? word : undefined;
+}
+
+function narrowRustDeclLine(
+  uri: string,
+  startLine: number,
+  startChar: number,
+  endLine: number,
+  name: string | undefined,
+  cache: Map<string, string[] | undefined>,
+): number {
+  if (name !== undefined) {
+    const narrowed = narrowRustIdentifierCursor(uri, startLine, startChar, endLine, name, cache);
+    if (narrowed.line >= startLine && narrowed.line <= Math.max(startLine, endLine)) {
+      let fsPath: string | undefined;
+      try {
+        fsPath = canonicalRoot(fileURLToPath(uri));
+      } catch {
+        fsPath = undefined;
+      }
+      const lineText = fsPath !== undefined ? readLinesCached(fsPath, cache)?.[narrowed.line] : undefined;
+      if (lineText !== undefined && /\b(?:struct|enum)\b/.test(lineText)) {
+        return narrowed.line;
+      }
+    }
+  }
+  let fsPath: string;
+  try {
+    fsPath = canonicalRoot(fileURLToPath(uri));
+  } catch {
+    return startLine;
+  }
+  const lines = readLinesCached(fsPath, cache);
+  if (lines === undefined) {
+    return startLine;
+  }
+  const first = Math.max(0, startLine);
+  const last = Math.min(lines.length - 1, Math.max(first, endLine));
+  for (let l = first; l <= last; l++) {
+    if (/^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:struct|enum)\s+[A-Za-z_]\w*\b/.test(lines[l])) {
+      return l;
+    }
+  }
+  return startLine;
+}
+
 export async function shapeWithExtractor(
   extractor: SurfaceExtractor & Openable,
   languageId: string,
@@ -350,6 +1230,11 @@ export async function shapeWithExtractor(
     return resolved;
   }
   const cursor = resolved.cursor;
+  const walkRootName = languageId === "go" ? parseGoQualifiedTypeName(params.typeName).bareName : params.typeName;
+  const fileLineCache = new Map<string, string[] | undefined>();
+  const defPosByType = new Map<string, { uri: string; line: number }>();
+  defPosByType.set(walkRootName, { uri: cursor.uri, line: cursor.line });
+
   let pendingModifiers: Map<string, FieldModifier> | undefined;
   let rootDefCursorKey: string | undefined;
   let rootMembers: CompletionMember[] | undefined;
@@ -365,7 +1250,24 @@ export async function shapeWithExtractor(
       return extractor.hoverSurface(c);
     },
     example: (c, prefer) => extractor.example(c, prefer),
-    definition: (c) => extractor.definition(c),
+    definition: async (c) => {
+      const def = await extractor.definition(c);
+      if (def !== undefined && languageId === "rust") {
+        const refIdent = identifierAtCursor(c, fileLineCache);
+        const declLine = narrowRustDeclLine(
+          def.uri,
+          def.range.startLine,
+          def.range.startCharacter,
+          def.range.endLine,
+          refIdent,
+          fileLineCache,
+        );
+        if (refIdent !== undefined) {
+          defPosByType.set(refIdent, { uri: def.uri, line: declLine });
+        }
+      }
+      return def;
+    },
     qualifyImport: (c) => extractor.qualifyImport(c),
     ...(typeof extractor.references === "function"
       ? { references: (c, q) => extractor.references!(c, q) }
@@ -413,16 +1315,87 @@ export async function shapeWithExtractor(
     bound,
     openFile,
     hooks,
-    params.typeName,
+    walkRootName,
   );
-  const walk = walkDataShape(params.typeName, toResolveStruct(shape, hooks), {
+  const walkTokMax = walkTokMaxFor(params.budget);
+  const walkCharBudget = walkTokMax * 4;
+  const WALK_N_MAX = 6;
+  const baseResolveStruct = toResolveStruct(shape, hooks);
+  const resolveStruct = (typeName: string) => {
+    const res = baseResolveStruct(typeName);
+    if (res === undefined) {
+      return undefined;
+    }
+    if (languageId !== "rust") {
+      return res;
+    }
+    const pos = defPosByType.get(typeName);
+    if (pos === undefined) {
+      return res;
+    }
+    try {
+      const src = readText(canonicalRoot(fileURLToPath(pos.uri)));
+      if (src !== undefined) {
+        const derives = extractRustDerivesAbove(src, pos.line);
+        const def = prependRustDerives(res.def, derives);
+        if (def !== res.def) {
+          return { ...res, def };
+        }
+      }
+    } catch {
+      // keep original def when URI is not a readable file
+    }
+    return res;
+  };
+
+  const walk = walkDataShape(walkRootName, resolveStruct, {
     D_MAX: 2,
     B_MAX: 4,
-    N_MAX: 6,
-    TOK_MAX: walkTokMaxFor(params.budget),
+    N_MAX: WALK_N_MAX,
+    TOK_MAX: walkTokMax,
   });
 
+  // Expand Go named scalar defs with package `const (...)` variants AFTER
+  // `walkDataShape` lays out and truncates structs, so const blocks spend the
+  // exact leftover walk budget without dropping root enums or starving sibling
+  // structs.
+  let finalDefs = walk.defs;
+  let finalWalkBlock = walk.block;
+  if (languageId === "go" && finalDefs.length > 0) {
+    const expandedDefs = finalDefs.map((d) => ({ ...d }));
+    let currentBlockLen = finalWalkBlock.length;
+    let changed = false;
+    for (const entry of expandedDefs) {
+      const scalarName = isGoScalarTypeDef(entry.def);
+      const defUri = shape.types.get(entry.name)?.defUri ?? (entry.name === walkRootName ? cursor.uri : undefined);
+      if (scalarName === undefined || defUri === undefined) {
+        continue;
+      }
+      try {
+        const defFile = canonicalRoot(fileURLToPath(defUri));
+        const specs = collectGoPackageConstSpecs(defFile, scalarName);
+        if (specs.length === 0) {
+          continue;
+        }
+        const remaining = Math.max(0, walkCharBudget - currentBlockLen);
+        const expanded = appendGoConstBlock(entry.def, specs, entry.def.length + remaining);
+        if (expanded !== entry.def) {
+          currentBlockLen += expanded.length - entry.def.length;
+          entry.def = expanded;
+          changed = true;
+        }
+      } catch {
+        // keep base def when URI is unreadable
+      }
+    }
+    if (changed) {
+      finalDefs = expandedDefs;
+      finalWalkBlock = finalDefs.map((d) => d.def).join("\n\n");
+    }
+  }
+
   const definedIn = canonicalRoot(fileURLToPath(cursor.uri));
+  const definedLine = cursor.line + 1;
   const explicitTarget = params.targetFile !== undefined ? canonicalRoot(params.targetFile) : undefined;
 
   let imported: { importLine: string; qualifier?: string } | undefined;
@@ -430,7 +1403,7 @@ export async function shapeWithExtractor(
     if (definedIn !== explicitTarget) {
       imported = importLineFor(
         languageId,
-        { name: params.typeName, kind: 5, kindScheme: "lsp", path: definedIn },
+        { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedIn },
         explicitTarget,
         {
           fileExists: (p) => fs.existsSync(p),
@@ -444,7 +1417,7 @@ export async function shapeWithExtractor(
     if (consumer !== definedIn) {
       imported = importLineFor(
         languageId,
-        { name: params.typeName, kind: 5, kindScheme: "lsp", path: definedIn },
+        { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedIn },
         consumer,
         {
           fileExists: (p) => fs.existsSync(p),
@@ -461,7 +1434,7 @@ export async function shapeWithExtractor(
     if (path.dirname(definedIn) !== root) {
       imported = importLineFor(
         languageId,
-        { name: params.typeName, kind: 5, kindScheme: "lsp", path: definedIn },
+        { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedIn },
         virtualConsumer,
         {
           fileExists: (p) => fs.existsSync(p),
@@ -474,7 +1447,7 @@ export async function shapeWithExtractor(
     const root = canonicalRoot(params.projectRoot);
     imported = importLineFor(
       languageId,
-      { name: params.typeName, kind: 5, kindScheme: "lsp", path: definedIn },
+      { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedIn },
       path.join(root, "__c80_root__.py"),
       {
         fileExists: (p) => fs.existsSync(p),
@@ -486,7 +1459,7 @@ export async function shapeWithExtractor(
     const root = canonicalRoot(params.projectRoot);
     imported = importLineFor(
       languageId,
-      { name: params.typeName, kind: 5, kindScheme: "lsp", path: definedIn },
+      { name: walkRootName, kind: 5, kindScheme: "lsp", path: definedIn },
       "",
       {
         fileExists: (p) => fs.existsSync(p),
@@ -497,8 +1470,21 @@ export async function shapeWithExtractor(
   }
 
   // Only genuine callable methods belong under `Methods of ...`, never
-  // function-typed property/struct fields (already rendered inside the def body).
-  const rootType = shape.types.get(params.typeName);
+  // function-typed property/struct fields (already rendered inside the def body),
+  // and never `String.prototype`/`Number.prototype`/`Boolean.prototype` noise
+  // on TypeScript primitive/literal-union type aliases.
+  const rootType = shape.types.get(walkRootName);
+  const suppressTsPrimitiveMethods =
+    TS_LANGUAGES.has(languageId) &&
+    (isPrimitiveAliasHover(rootType?.signature) ||
+      (typeof extractor.isPrimitiveAliasType === "function" && extractor.isPrimitiveAliasType(cursor)));
+  const tsPrimitiveProtoNames =
+    !suppressTsPrimitiveMethods &&
+    TS_LANGUAGES.has(languageId) &&
+    typeof extractor.primitivePrototypeMemberNames === "function"
+      ? extractor.primitivePrototypeMemberNames(cursor)
+      : undefined;
+
   const rootFieldNames = new Set<string>([
     ...(rootMembers ?? []).filter((m) => m.kind === "field").map((m) => m.name),
     ...(rootType?.fields ?? []).map((f) => f.name),
@@ -506,21 +1492,29 @@ export async function shapeWithExtractor(
   const rootCallableNames = new Set<string>(
     (rootMembers ?? []).filter((m) => m.kind === "method" || m.kind === "function").map((m) => m.name),
   );
-  const rootMethods = (rootType?.methods ?? []).filter((line) => {
-    if (!isCallableMethodLine(line)) {
-      return false;
-    }
-    const ident = leadingMemberIdent(line);
-    return ident === undefined || !rootFieldNames.has(ident) || rootCallableNames.has(ident);
-  });
-  const rootRendered = walk.defs.length > 0 || walk.block.length > 0;
+  let rootMethods = suppressTsPrimitiveMethods
+    ? []
+    : (rootType?.methods ?? []).filter((line) => {
+        if (!isCallableMethodLine(line)) {
+          return false;
+        }
+        const ident = leadingMemberIdent(line);
+        if (ident !== undefined && tsPrimitiveProtoNames !== undefined && tsPrimitiveProtoNames.has(ident)) {
+          return false;
+        }
+        return ident === undefined || !rootFieldNames.has(ident) || rootCallableNames.has(ident);
+      });
+  if (languageId === "go" && rootMethods.length > 0) {
+    rootMethods = prioritizeGoMethods(rootMethods, MEMBER_CAP);
+  }
+  const rootRendered = finalDefs.length > 0 || finalWalkBlock.length > 0;
   // Honor `--budget` across both data defs and root methods (~4 chars/token).
   const totalCharBudget = Math.max(0, params.budget * 4);
   const remainingForMethods = rootRendered
-    ? Math.max(0, totalCharBudget - walk.block.length - (walk.block.length > 0 ? 2 : 0))
+    ? Math.max(0, totalCharBudget - finalWalkBlock.length - (finalWalkBlock.length > 0 ? 2 : 0))
     : 0;
-  const methodBlock = renderBudgetedMethods(params.typeName, rootMethods, remainingForMethods);
-  const block = [methodBlock, walk.block].filter((part) => part.length > 0).join("\n\n");
+  const methodBlock = renderBudgetedMethods(walkRootName, rootMethods, remainingForMethods);
+  const block = [methodBlock, finalWalkBlock].filter((part) => part.length > 0).join("\n\n");
 
   return {
     status: "ok",
@@ -528,8 +1522,9 @@ export async function shapeWithExtractor(
       typeName: params.typeName,
       languageId,
       definedIn,
+      definedLine,
       ...(imported !== undefined ? { importLine: imported.importLine } : {}),
-      defs: walk.defs,
+      defs: finalDefs,
       block,
       dropped: walk.dropped,
       droppedBy: walk.droppedBy,

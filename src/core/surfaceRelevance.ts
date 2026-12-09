@@ -84,24 +84,24 @@ export function orderByRelevance(lines: readonly string[], context: RelevanceCon
     .map((entry) => entry.line);
 }
 
-/** The header `assembleSurfacePayload` writes over a member-signature fence, and
- *  the ONE place any member surface is rendered. Matching the header rather than
- *  guessing at line shape is why this reorder cannot scramble a block: a data
- *  shape, a usage example, an import hint and the firm instruction all carry
- *  different headers or no header at all, and none of them is touched. */
-const API_SURFACE_HEADER = /^API surface for `[^`]+` \(real signatures, use these exact names, do not invent\):$/;
+/** Headers emitted over fenced member-signature lists across Rust (`API surface
+ *  for \`T\``), TypeScript/Go/Python/C# (`Members of \`T\`` / `Methods of \`T\``),
+ *  including subset notices (`Members of \`T\` (a subset — ...)`). Matching only
+ *  these headers ensures data-shape blocks, usage examples, and prose instructions
+ *  are never scrambled. */
+const SURFACE_MEMBER_HEADER = /^(?:API surface for|Members of|Methods of) `[^`]+`(?: \([^)]+\))?:$/;
 
-/** A bare fence opener. `fenceFor` lengthens the run or switches to tildes when
- *  the content itself carries fences, so the token is captured rather than
- *  assumed, and the run closes only on the same token. The signatures branch
- *  emits no language tag, so a tagged opener is not this block. */
-const FENCE_LINE = /^(`{3,}|~{3,})$/;
+/** A fence opener, optionally carrying a language info string (`ts`, `go`,
+ *  `python`, `cs`, `rust`, etc.). `fenceFor` lengthens the delimiter run or
+ *  switches to tildes when content contains backticks, so the delimiter run is
+ *  captured and closed only on a line matching that exact delimiter. */
+const FENCE_OPEN = /^(`{3,}|~{3,})([a-zA-Z0-9_+#.-]*)$/;
 
 /**
  * Order the member signatures inside a RENDERED surface string, leaving every
  * other line exactly where it was.
  *
- * Each API-surface block is ordered on its own. Ordering across blocks would
+ * Each member-surface block is ordered on its own. Ordering across blocks would
  * move a signature out from under the header naming the type that owns it, which
  * is a worse lie than source order.
  *
@@ -109,21 +109,37 @@ const FENCE_LINE = /^(`{3,}|~{3,})$/;
  * A malformed block is not worth guessing at when the cost of guessing wrong is
  * a scrambled prompt.
  */
+function stripCr(line: string): string {
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
 export function orderSurfaceByRelevance(surface: string, context: RelevanceContext): string {
-  if (!API_SURFACE_HEADER.test(surface) && !surface.includes("API surface for ")) {
+  if (
+    !surface.includes("API surface for `") &&
+    !surface.includes("Members of `") &&
+    !surface.includes("Methods of `")
+  ) {
     return surface;
   }
   const lines = surface.split("\n");
   const out = [...lines];
   for (let i = 0; i < lines.length; i++) {
-    if (!API_SURFACE_HEADER.test(lines[i])) {
+    if (!SURFACE_MEMBER_HEADER.test(stripCr(lines[i]))) {
       continue;
     }
     const opener = lines[i + 1];
-    if (opener === undefined || !FENCE_LINE.test(opener)) {
+    const openerMatch = opener === undefined ? null : FENCE_OPEN.exec(stripCr(opener));
+    if (openerMatch === null) {
       continue;
     }
-    const close = lines.indexOf(opener, i + 2);
+    const delimiter = openerMatch[1];
+    let close = -1;
+    for (let k = i + 2; k < lines.length; k++) {
+      if (stripCr(lines[k]) === delimiter) {
+        close = k;
+        break;
+      }
+    }
     if (close < 0) {
       continue;
     }
