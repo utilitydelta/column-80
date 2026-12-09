@@ -160,6 +160,9 @@ function main() {
     bin: {
       c80: "./dist/c80.cjs",
     },
+    publishConfig: {
+      access: "public",
+    },
     files: [
       "dist/c80.cjs",
       "dist/c80d.cjs",

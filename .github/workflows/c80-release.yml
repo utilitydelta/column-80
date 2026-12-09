@@ -118,48 +118,52 @@ jobs:
             c80 skill --install
             ```
 
-      # Prefers npm OIDC Trusted Publishing (id-token: write, zero long-lived
-      # secrets). If `NPM_TOKEN` is set as a repo secret (e.g. for fallback or
-      # initial bootstrap), passes it via an isolated temporary userconfig so
-      # OIDC stays unaffected when `NPM_TOKEN` is unset.
-      - name: Publish to npm
+      # Uses npm OIDC Trusted Publishing with `npm stage publish` (id-token: write,
+      # zero long-lived secrets, 2FA human approval gate on npmjs.com -> Staged
+      # Packages). If `NPM_TOKEN` is set as a fallback secret, passes it via an
+      # isolated temporary userconfig so OIDC stays unaffected when unset.
+      - name: Stage release on npm (OIDC Trusted Publishing)
         if: startsWith(github.ref, 'refs/tags/c80-v') && !inputs.dry_run
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          TGZ="$(ls dist/c80-pkg/*.tgz | head -n 1)"
           TMP_NPMRC=""
           cleanup() { [ -n "$TMP_NPMRC" ] && rm -f "$TMP_NPMRC"; }
           trap cleanup EXIT
 
-          PUBLISH_ARGS=("$TGZ" --access public --provenance)
+          STAGE_ARGS=(--access public --provenance)
           if [ -n "${NPM_TOKEN:-}" ]; then
-            echo "Publishing with NPM_TOKEN secret + provenance"
+            echo "Staging on npm with NPM_TOKEN secret + provenance"
             TMP_NPMRC="$(mktemp)"
             chmod 600 "$TMP_NPMRC"
             printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$TMP_NPMRC"
-            PUBLISH_ARGS+=(--userconfig "$TMP_NPMRC")
+            STAGE_ARGS+=(--userconfig "$TMP_NPMRC")
           else
-            echo "Publishing via npm OIDC Trusted Publishing (no NPM_TOKEN set)"
+            echo "Staging on npm via OIDC Trusted Publishing (no NPM_TOKEN set)"
           fi
+
+          # Remove the pre-packed .tgz before running `npm stage publish` from
+          # the staged package directory (GitHub Release already uploaded it).
+          rm -f dist/c80-pkg/*.tgz
+          cd dist/c80-pkg
 
           ok=0
           for attempt in 1 2 3; do
-            if out=$(npm publish "${PUBLISH_ARGS[@]}" 2>&1); then
+            if out=$(npm stage publish "${STAGE_ARGS[@]}" 2>&1); then
               echo "$out"; ok=1; break
             fi
             echo "$out"
             if echo "$out" | grep -qiE "cannot publish over the previously published|previously published version|EPUBLISHCONFLICT"; then
-              echo "$TGZ: this version is already on npm - skipping"
+              echo "this version is already on npm - skipping"
               ok=1; break
             fi
             if [ "$attempt" -lt 3 ]; then
-              echo "npm publish attempt $attempt failed - retrying in $((attempt * 15))s"
+              echo "npm stage publish attempt $attempt failed - retrying in $((attempt * 15))s"
               sleep $((attempt * 15))
             fi
           done
           if [ "$ok" -ne 1 ]; then
-            echo "npm publish failed after 3 attempts" >&2
+            echo "npm stage publish failed after 3 attempts" >&2
             exit 1
           fi
