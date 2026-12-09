@@ -51,6 +51,10 @@ jobs:
           # believed.
           node-version: 24
           cache: npm
+      - name: Install rust-analyzer component for Rust CLI tests
+        run: |
+          rustup component add rust-analyzer
+          rust-analyzer --version
       - run: npm ci
       - run: npm run typecheck
       - run: npm run typecheck:cli
