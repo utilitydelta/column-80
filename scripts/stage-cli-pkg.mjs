@@ -158,7 +158,7 @@ function main() {
       node: ">=22",
     },
     bin: {
-      c80: "./dist/c80.cjs",
+      c80: "dist/c80.cjs",
     },
     publishConfig: {
       access: "public",

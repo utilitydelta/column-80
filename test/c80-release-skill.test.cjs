@@ -228,7 +228,7 @@ test("stage-cli-pkg.mjs packs a clean standalone npm tarball that runs shape, ca
   const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
   assert.strictEqual(pkgJson.name, "@utilitydelta/c80");
   assert.strictEqual(pkgJson.version, EXPECTED_VERSION);
-  assert.strictEqual(pkgJson.bin.c80, "./dist/c80.cjs");
+  assert.strictEqual(pkgJson.bin.c80, "dist/c80.cjs");
   assert.strictEqual(pkgJson.engines.node, ">=22");
   assert.strictEqual(pkgJson.engines.vscode, undefined);
   assert.strictEqual(pkgJson.contributes, undefined);

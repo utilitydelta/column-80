@@ -129,7 +129,11 @@ jobs:
         run: |
           set -euo pipefail
           TMP_NPMRC=""
-          cleanup() { [ -n "$TMP_NPMRC" ] && rm -f "$TMP_NPMRC"; }
+          cleanup() {
+            if [ -n "$TMP_NPMRC" ]; then
+              rm -f "$TMP_NPMRC"
+            fi
+          }
           trap cleanup EXIT
 
           STAGE_ARGS=(--access public --provenance)
