@@ -9,9 +9,12 @@ Concept and evidence live in [agent-cli-mcp.md](agent-cli-mcp.md). Technical arc
 | Session | Focus | Goal file | Status |
 |---|---|---|---|
 | **1** | Pure-Node build, zero-LSP `verify`, `c80d` daemon + `diskSync` + `tsWorker`, `shape`, per-file `verify --remediate` | [docs/c80-cli/01-daemon-verify-shape/goal.md](c80-cli/01-daemon-verify-shape/goal.md) | **Done** (`a26668c`, `e608148`) |
-| **3 (Early Gate)** | Multi-arm falsification benchmark across Rust, Go, and TypeScript (`qwen3-coder:30b`/OpenCode 65 runs + `gemini-4-hydrogen-medium`/AGY 44 runs + `neon` dogfooding) | [docs/cli-benchmark-results.md](cli-benchmark-results.md) | **Done — Conditional-Go** |
-| **2** | **`c80 shape` hardening** (zero confirmation reads: `file:line`, Rust `#[derive]`, Go fixes, TS literal unions, `--file` disambiguation, batch mode) + **headless call hierarchy & `c80 callers`** | `session-v82/goal.md` | **Done** (`21/21` real-repo pass; Go re-bench pending) |
-| **4** | Release packaging (standalone npm package + tarball), standalone C# Roslyn (`c80 setup csharp`), thin `c80 mcp` (for OpenCode/local models), `AGENTS.md` + `SKILL.md` packs & hooks, optional `c80 tests` (`failureDigest`) | `docs/c80-cli/04-roslyn-mcp-hooks/goal.md` | **Ready** |
+| **Early Gate** | Multi-arm falsification benchmark across Rust, Go, and TypeScript (`qwen3-coder:30b`/OpenCode 65 runs + `gemini-4-hydrogen-medium`/AGY 44 runs + `neon` dogfooding) | [docs/cli-benchmark-results.md](cli-benchmark-results.md) | **Done — Conditional-Go** (`abd8ed6`) |
+| **2** | **`c80 shape` hardening** (`file:line`, Rust `#[derive]`, Go fixes, TS literal unions, `--file` disambiguation, batch mode) + **headless call hierarchy & `c80 callers`** + standalone `@utilitydelta/c80` npm CI/CD (`c80-v0.1.0`) | `session-v82/goal.md` | **Done** (`d84f16b`, `d49f41e`) |
+| **3 (`v0.2.0`)** | Navigation verbs (`c80 outline`, `c80 body`, `c80 pack`), `4000`-token frontier `shape` default, and 48-run controlled benchmark across 4 real repos | `session-v83/goal.md` | **Done** (`0713485`) |
+| **4A** | Standalone **C# Roslyn** LSP navigation across every CLI verb (`shape`, `outline`, `body`, `callers`, `pack`, `verify --remediate`, `warm`, `status`, `stop`), offline discovery, `.slnx`/`.sln`/`.csproj` | `session-v84/goal.md` | **Done** (`173374d`) |
+| **4B (`v0.3.0`)** | Release polish: benchmark fixes (`outline` progressive compaction, Rust `#[cfg]` `body` variants + `shape` dedupe, relative `shape` headers, production-first `callers`/`pack` + `--no-tests`, `pack` shell-safe defaults), 30-min idle timeout, in-memory `c80 stats`, updated docs/skill/pointer | `session-v85/goal.md` | **In Progress (`v0.3.0`)** |
+| **4C (Next)** | Thin `c80 mcp` stdio adapter (for OpenCode/local models), optional `--no-wait` harness hooks, optional `c80 tests` | `docs/c80-cli/04-roslyn-mcp-hooks/goal.md` | Deferred |
 | **5** | High-leverage crossovers (human picks 1-2 after dogfooding: VS Code bridge, `implement`, `dictate`, or `pr-pack`) | `docs/c80-cli/05-crossovers/goal.md` | Gated on S4 |
 
 ---
@@ -73,16 +76,45 @@ Verification snapshot: `npm run typecheck`, `npm run typecheck:cli`, `npm run bu
 
 ---
 
-## Session 4: Release Packaging, Standalone C# Roslyn, Thin `c80 mcp`, Harness Packs & Optional `c80 tests`
+## Session 3 (`v0.2.0`): Navigation Verbs (`outline`, `body`, `pack`) & 48-Run Benchmark — **DONE**
 
-- **Standalone CLI distribution:** Publish `c80` as its own clean npm package (staged from `dist/c80.cjs`, `dist/c80d.cjs`, `dist/tsWorker.cjs`, `SKILL.md`, and `pyright` dependency, decoupled from the VS Code extension's `package.json` and `v*` Marketplace release tags) plus a matching GitHub Release tarball.
+Goal file: `session-v83/goal.md`. Benchmark report: `session-v83/bench/report-v02.md`. Shipped on `main` (`0713485`) after standalone `@utilitydelta/c80` npm CI/CD (`c80-v0.1.0`, `d49f41e`).
 
-- **Standalone Roslyn (`src/cli/roslynSetup.ts`):** `C80_ROSLYN_DLL` -> `~/.cache/c80/roslyn/<version>/Microsoft.CodeAnalysis.LanguageServer.dll` (ratified sha256-pinned `c80 setup csharp`) -> opportunistic VS Code C# extension fallback -> honest refusal. Multi-project `.sln`/`.slnx`/`.csproj` loader + C# `provenZero` / `unverifiedWarm` honesty gate (`dotnet/roslyn` #82865).
-- **Thin `c80 mcp` adapter (`src/cli/mcp.ts`):** Stdio JSON-RPC 2.0 server forwarding over the shared `c80d` socket (never spawns its own LSPs), targeting OpenCode and smaller local models where Session 3 proved MCP beats bash CLI (`-49%` double-reads, `-35%` tokens).
-- **Harness integration packs:** Tested `SKILL.md` + mandatory 2-line `AGENTS.md` pointer packs for AGY, Claude Code, Codex, and OpenCode, plus optional `--no-wait` `PostToolUse` hook.
-- **Optional `c80 tests <file::fn>` (`failureDigest`):** Deferred from Session 2 based on Session 3 evidence; include only if real dogfooding surfaces pain with verbose test output that repo-native runners do not solve.
+- Added `c80 outline <file...>` (file structural skeleton with `--exported`, `--depth`, `--budget`, multi-file batching), `c80 body <target...>` (surgical 1-based symbol extraction across callables and non-callables with `--no-doc`, `--max-lines`, multi-file/multi-language batching), and `c80 pack <target>` (one-shot budgeted working set: `body` + mined `shapes` + `reach` + `callers`).
+- Lifted `c80 shape` default budget to `4000` tokens for frontier coding agents.
+- **48-run controlled benchmark** (`24` Arm A Control vs `24` Arm C `c80 v0.2.0`, 12 tasks across `arrow-rs-object-store`, `badger`, `column-80`, and `celeriant-db-v8-lead`): `24/24` pass, **-23.5% median input tokens**, **-72.7% read lines**, **-21.7% steps**, **-18.2% peak context**, and **-17.8% wall time**.
+- Surfaced four concrete defects explicitly deferred into Session 4B (`v0.3.0`): `outline` overflowing the 10 KB shell cap on 9/16 calls, Rust `#[cfg(...)]` multi-arm `body` refusals and `shape` duplicates, high-test-fan-in callers hitting `N_MAX = 500` and flooding `pack`, and prompt/UX friction (`SKILL.md` read rate `2/24`, confirmation greps after clean `callers`, sequential `body` turns, absolute `shape` text headers).
 
-**Exit bar:** C# `shape`/`verify`/`callers` pass without VS Code installed; three concurrent `c80 mcp` clients share one warm `c80d`; hook smoke test runs under `--no-wait` without stalling an agent on cold start.
+---
+
+## Session 4A: Standalone C# Roslyn LSP Navigation — **DONE**
+
+Goal file: `session-v84/goal.md`. Shipped on `main` (`173374d`).
+
+- Wired standalone **C# Roslyn** LSP navigation across every CLI verb: `shape`, `outline`, `body`, `callers`, `pack`, `verify --remediate`, `warm`, `status`, and `stop` with zero `vscode` module imports (AST-enforced in `scripts/stage-cli-pkg.mjs`).
+- Added cross-platform offline Roslyn and `dotnet` discovery (`src/cli/roslynDiscovery.ts`): `C80_ROSLYN_BIN` / `C80_ROSLYN_DLL` -> `roslyn-language-server` on `PATH` or `~/.dotnet/tools` -> VS Code / Cursor / Antigravity `ms-dotnettools.csharp-*` `.roslyn/` sorted by numeric semver descending -> honest `"toolchain-missing"` refusal (zero runtime network calls).
+- Added `.slnx` / `.sln` / standalone `.csproj` workspace loading, `DiskSync` manifest tracking, unrestored NuGet (`obj/project.assets.json`) detection, C# overload/generic/partial/enum/nested-type support, and conservative C# `provenZero: false` honesty (because Roslyn splits interface vs concrete call-hierarchy dispatch).
+
+---
+
+## Session 4B (`v0.3.0`): Release Polish, Benchmark Fixes, 30-Min Idle Timeout, Docs & `c80 stats` — **IN PROGRESS**
+
+Goal file: `session-v85/goal.md`.
+
+- **Shell-safe `c80 outline`:** lowered default `--budget` to `2000` tokens (`~8 KB`) across single-file and multi-file batches with deterministic progressive compaction (`docs-trimmed` -> `docs-omitted` -> `depth-collapsed` -> `truncated`) and honest `compaction` metadata/footer, while keeping `--budget 0` unlimited and never silently mutating explicit `--budget` or `--depth`.
+- **Rust `#[cfg(...)]` multi-arm `c80 body` & `c80 shape` polish:** multi-arm `#[cfg(...)]` Rust declarations sharing the exact `qualifiedName` emit all arms in `variants[]` with non-contiguous real 1-based line numbers instead of refusing `ambiguous-symbol`; `shape` deduplicates identical Rust method lines and prints workspace-relative paths in text headers (keeping canonical absolute `definedIn` in `--json`).
+- **Production-first `c80 callers` & `c80 pack` + `--no-tests`:** sorts workspace production callers ahead of test callers, raises the CLI direct-caller admission cap to `5000` before slicing, adds `--no-tests` to `callers` and `pack` with strict `provenZero: false` honesty whenever test callers were excluded, and tightens `pack` defaults to `--budget 2000` and `--max-callers 15`.
+- **30-min daemon idle timeout:** raised `c80d` `DEFAULT_IDLE_MS` from `900_000` ms to `1_800_000` ms (30 min, overridable via `C80_IDLE_MS`, exposed as `idleMs` in `c80 status --json`).
+- **Local in-memory session stats (`c80 stats`):** bounded in-memory ring buffer (`50_000` events) + exact monotonic counters inside `c80d` (zero disk writes, zero telemetry, non-spawning), with per-client actor attribution across main agent and subagents, `--actor`, `--since`, `--recent`, and atomic `--reset`.
+- **Docs, skill, pointer & `0.3.0` packaging:** updated `AGENTS_POINTER`, `SKILL.md`, `docs/c80-cli/README.md`, `docs/cli-roadmap.md`, and `scripts/stage-cli-pkg.mjs` for `@utilitydelta/c80@0.3.0` (exact 7 tarball entries, zero `vscode` module imports), followed by the targeted 5-task re-benchmark gate (`CEL-3`, `GO-1`, `GO-3`, `TS-1`, `TS-2`).
+
+---
+
+## Session 4C (Deferred): Thin `c80 mcp`, Harness Hooks & Optional `c80 tests`
+
+- **Thin `c80 mcp` adapter (`src/cli/mcp.ts`):** Stdio JSON-RPC 2.0 server forwarding over the shared `c80d` socket (never spawns its own LSPs), targeting OpenCode and smaller local models where the Early Gate benchmark showed MCP beats bash CLI (`-49%` double-reads, `-35%` tokens).
+- **Harness hooks:** Optional `--no-wait` `PostToolUse` hook alongside the shipped `c80 skill --install` + 2-line `AGENTS.md` pointer workflow.
+- **Optional `c80 tests <file::fn>` (`failureDigest`):** Deferred based on benchmark evidence; include only if real dogfooding surfaces pain with verbose test output that repo-native runners do not solve.
 
 ---
 

@@ -2,15 +2,132 @@
  * The `c80` side of the daemon conversation: one-shot NDJSON requests, the
  * detached spawn behind `c80 warm`, and the wait-for-socket handshake.
  */
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as net from "net";
+import * as os from "os";
 import * as path from "path";
 import { spawn } from "child_process";
-import { canonicalRoot, lockPathFor, runtimeDir, socketPathFor } from "./paths";
+import { StringDecoder } from "string_decoder";
+import { canonicalRoot, lockPathFor, repoKey, runtimeDir, socketPathFor } from "./paths";
 import type { DaemonRequest, DaemonResponse } from "./protocol";
 
 const CONNECT_PROBE_MS = 1000;
 const DEFAULT_TIMEOUT_MS = 60_000;
+const MAX_SOCKET_BYTES = 100;
+
+interface SocketProbe {
+  socketPath: string;
+  exists: boolean;
+  unsafeError?: string;
+}
+
+function uid(): string {
+  return typeof process.getuid === "function" ? String(process.getuid()) : "user";
+}
+
+function readOnlyCanonical(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const trailing: string[] = [];
+    let current = resolved;
+    for (;;) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      trailing.push(path.basename(current));
+      current = parent;
+      try {
+        const realAncestor = fs.realpathSync(current);
+        return path.join(realAncestor, ...trailing.reverse());
+      } catch {
+        // Walk up until an existing ancestor can be canonicalized without creating dirs.
+      }
+    }
+  }
+}
+
+function inspectExistingDir(dir: string): "missing" | "safe" | "unsafe" {
+  if (process.platform === "win32") {
+    return "safe";
+  }
+  const target = path.resolve(dir);
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(target);
+  } catch {
+    return "missing";
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    return "unsafe";
+  }
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+    return "unsafe";
+  }
+  return "safe";
+}
+
+/** Read-only mirror of `src/cli/paths.ts` (`runtimeDir`/`baseDirFor`/`socketPathFor`):
+ *  resolves the daemon socket path and checks directory safety without ever
+ *  creating or modifying directories on disk. */
+function probeSocketPathFor(repoRoot: string): SocketProbe {
+  const key = repoKey(repoRoot);
+  if (process.platform === "win32") {
+    return { socketPath: `\\\\.\\pipe\\c80d-${uid()}-${key}`, exists: true };
+  }
+  const override = process.env.C80_RUNTIME_DIR;
+  const rawBase = override && override.length > 0 ? override : path.join(os.tmpdir(), `c80-${uid()}`);
+  const baseState = inspectExistingDir(rawBase);
+  const base = baseState === "unsafe" ? path.resolve(rawBase) : readOnlyCanonical(rawBase);
+  const candidate = path.join(base, `${key}.sock`);
+  if (Buffer.byteLength(candidate) < MAX_SOCKET_BYTES) {
+    if (baseState === "unsafe") {
+      return {
+        socketPath: candidate,
+        exists: false,
+        unsafeError: `unsafe runtime directory: ${path.resolve(rawBase)}`,
+      };
+    }
+    if (baseState === "missing") {
+      return { socketPath: candidate, exists: false };
+    }
+    return { socketPath: candidate, exists: fs.existsSync(candidate) };
+  }
+  const rawShort = path.join(
+    os.tmpdir(),
+    `c80-${uid()}-${crypto.createHash("sha256").update(base).digest("hex").slice(0, 8)}`,
+  );
+  const shortState = inspectExistingDir(rawShort);
+  const shortBase = shortState === "unsafe" ? path.resolve(rawShort) : readOnlyCanonical(rawShort);
+  const shortSocket = path.join(shortBase, `${key}.sock`);
+  if (baseState === "unsafe") {
+    return {
+      socketPath: shortSocket,
+      exists: false,
+      unsafeError: `unsafe runtime directory: ${path.resolve(rawBase)}`,
+    };
+  }
+  if (shortState === "unsafe") {
+    return {
+      socketPath: shortSocket,
+      exists: false,
+      unsafeError: `unsafe runtime directory: ${path.resolve(rawShort)}`,
+    };
+  }
+  if (baseState === "missing" || shortState === "missing") {
+    return { socketPath: shortSocket, exists: false };
+  }
+  return { socketPath: shortSocket, exists: fs.existsSync(shortSocket) };
+}
+
+/** Return the expected daemon socket path for `repoRoot` without creating
+ *  directories or throwing on unsafe runtime dirs. */
+export function peekSocketPathFor(repoRoot: string): string {
+  return probeSocketPathFor(repoRoot).socketPath;
+}
 
 /** One request over a fresh connection. Rejects when no daemon is listening. */
 export function requestOnce(
@@ -19,12 +136,17 @@ export function requestOnce(
   params?: unknown,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<unknown> {
-  const socketPath = socketPathFor(repoRoot);
-  if (process.platform !== "win32" && !fs.existsSync(socketPath)) {
-    return Promise.reject(new Error(`no daemon socket at ${socketPath}`));
+  const probe = probeSocketPathFor(repoRoot);
+  if (probe.unsafeError !== undefined) {
+    return Promise.reject(new Error(probe.unsafeError));
   }
+  if (process.platform !== "win32" && !probe.exists) {
+    return Promise.reject(new Error(`no daemon socket at ${probe.socketPath}`));
+  }
+  const socketPath = probe.socketPath;
   return new Promise((resolve, reject) => {
     const socket = net.connect({ path: socketPath });
+    const decoder = new StringDecoder("utf8");
     let buffer = "";
     let settled = false;
     const finish = (err: Error | undefined, value?: unknown): void => {
@@ -40,14 +162,7 @@ export function requestOnce(
         resolve(value);
       }
     };
-    const timer = setTimeout(() => finish(new Error(`${method} timed out after ${timeoutMs}ms`)), timeoutMs);
-    timer.unref();
-    socket.on("connect", () => {
-      const request: DaemonRequest = { id: 1, method, ...(params !== undefined ? { params } : {}) };
-      socket.write(`${JSON.stringify(request)}\n`);
-    });
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
+    const tryHandleLine = (): void => {
       const newline = buffer.indexOf("\n");
       if (newline < 0) {
         return;
@@ -66,8 +181,26 @@ export function requestOnce(
       } catch (err) {
         finish(err instanceof Error ? err : new Error(String(err)));
       }
+    };
+    const timer = setTimeout(() => finish(new Error(`${method} timed out after ${timeoutMs}ms`)), timeoutMs);
+    timer.unref();
+    socket.on("connect", () => {
+      const request: DaemonRequest = { id: 1, method, ...(params !== undefined ? { params } : {}) };
+      socket.write(`${JSON.stringify(request)}\n`);
+    });
+    socket.on("data", (chunk) => {
+      buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+      tryHandleLine();
+    });
+    socket.on("end", () => {
+      if (settled) {
+        return;
+      }
+      buffer += decoder.end();
+      tryHandleLine();
     });
     socket.on("error", (err) => finish(err));
+    socket.on("close", () => finish(new Error(`${method} connection closed before reply`)));
   });
 }
 

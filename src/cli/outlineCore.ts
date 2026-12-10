@@ -37,6 +37,14 @@ import { canonicalRoot } from "./paths";
 
 export type { OutlineSymbolKind };
 
+export type OutlineCompactionStage = "docs-trimmed" | "docs-omitted" | "depth-collapsed";
+
+export interface OutlineCompaction {
+  stage: OutlineCompactionStage;
+  budgetTokens: number;
+  collapsedChildren?: number;
+}
+
 export interface OutlineSymbol {
   name: string;
   /** Addressing-ready name usable directly in `c80 body <file>::<qualifiedName>`
@@ -51,6 +59,8 @@ export interface OutlineSymbol {
   exported: boolean;
   /** Optional first non-empty summary line of attached doc comment (trimmed, <= 240 chars). */
   doc?: string;
+  /** Count of collapsed nested members when depth-2 compaction omitted `children`. */
+  childCount?: number;
   children?: OutlineSymbol[];
 }
 
@@ -61,6 +71,7 @@ export interface OutlineResult {
   symbols: OutlineSymbol[];
   truncated: boolean;
   omittedCount: number;
+  compaction?: OutlineCompaction;
 }
 
 export interface OutlineParams {
@@ -70,6 +81,12 @@ export interface OutlineParams {
   depth: number;
   /** Non-negative token budget (0 = unlimited). */
   budget: number;
+  /** True when the caller explicitly passed `--budget` (preserves strict
+   *  top-level truncation without mutating retained docs or children). */
+  budgetSpecified?: boolean;
+  /** True when the caller explicitly passed `--depth` (forbids Tier 2
+   *  depth-2 child collapsing during default compaction). */
+  depthSpecified?: boolean;
 }
 
 export type OutlineOutcomeData =
@@ -77,9 +94,10 @@ export type OutlineOutcomeData =
   | { status: "not-found"; message: string };
 
 export const DEFAULT_OUTLINE_DEPTH = 2;
-export const DEFAULT_OUTLINE_BUDGET = 0;
+export const DEFAULT_OUTLINE_BUDGET = 2000;
 
 const MAX_DOC_SUMMARY_CHARS = 240;
+const COMPACTED_DOC_MAX_CHARS = 60;
 const MAX_HEADER_SCAN_LINES = 16;
 
 const OUTLINE_CONTAINER_KINDS = new Set<OutlineSymbolKind>([
@@ -263,6 +281,18 @@ export function extractTsExplicitExports(lines: readonly string[]): Set<string> 
   return exported;
 }
 
+function sliceUtf16Safe(text: string, maxUnits: number): string {
+  let cut = Math.max(0, Math.min(text.length, maxUnits));
+  if (cut > 0 && cut < text.length) {
+    const prev = text.charCodeAt(cut - 1);
+    const next = text.charCodeAt(cut);
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      cut -= 1;
+    }
+  }
+  return text.slice(0, cut);
+}
+
 function clampDocSummary(raw: string): string | undefined {
   const cleaned = raw.replace(/\s+/g, " ").trim();
   if (cleaned.length === 0) {
@@ -271,7 +301,7 @@ function clampDocSummary(raw: string): string | undefined {
   if (cleaned.length <= MAX_DOC_SUMMARY_CHARS) {
     return cleaned;
   }
-  return `${cleaned.slice(0, MAX_DOC_SUMMARY_CHARS - 3).trimEnd()}...`;
+  return `${sliceUtf16Safe(cleaned, MAX_DOC_SUMMARY_CHARS - 3).trimEnd()}...`;
 }
 
 function findPythonHeaderEndLine(lines: readonly string[], defLine0: number, endLine0: number): number {
@@ -1276,14 +1306,496 @@ function computeExportedFlag(opts: {
  *  text formatting and `--budget` token estimation so both measure identical text. */
 export function renderOutlineSymbolLines(sym: OutlineSymbol, indentLevel = 1): string[] {
   const indent = "  ".repeat(indentLevel);
+  const memberSuffix =
+    sym.childCount !== undefined &&
+    sym.childCount > 0 &&
+    (sym.children === undefined || sym.children.length === 0)
+      ? `  (${sym.childCount} ${sym.childCount === 1 ? "member" : "members"})`
+      : "";
   const docSuffix = sym.doc !== undefined ? `  // ${sym.doc}` : "";
-  const out = [`${indent}L${sym.startLine}-L${sym.endLine}  ${sym.signature}${docSuffix}`];
+  const out = [`${indent}L${sym.startLine}-L${sym.endLine}  ${sym.signature}${memberSuffix}${docSuffix}`];
   if (sym.children !== undefined) {
     for (const child of sym.children) {
       out.push(...renderOutlineSymbolLines(child, indentLevel + 1));
     }
   }
   return out;
+}
+
+export function formatOutlineCompactionFooter(compaction: OutlineCompaction): string {
+  const detail =
+    compaction.stage === "docs-trimmed"
+      ? "doc summaries trimmed"
+      : compaction.stage === "docs-omitted"
+        ? "doc summaries omitted"
+        : compaction.collapsedChildren !== undefined && compaction.collapsedChildren > 0
+          ? `${compaction.collapsedChildren} depth-2 ${compaction.collapsedChildren === 1 ? "member" : "members"} collapsed`
+          : "depth-2 members collapsed";
+  return `... (compacted: ${detail} to fit ${compaction.budgetTokens}-token budget; re-run with --budget 0 or --exported for full detail)`;
+}
+
+function measureOutlineText(text: string, byteAware: boolean): number {
+  return byteAware ? Buffer.byteLength(text, "utf8") : text.length;
+}
+
+function renderedOutlineSize(symbols: readonly OutlineSymbol[], byteAware: boolean): number {
+  let size = 0;
+  for (let i = 0; i < symbols.length; i++) {
+    const rendered = renderOutlineSymbolLines(symbols[i], 1).join("\n");
+    size += measureOutlineText(rendered, byteAware) + (i > 0 ? 1 : 0);
+  }
+  return size;
+}
+
+function estimateOutlineTokens(size: number): number {
+  return size <= 0 ? 0 : Math.ceil(size / 4);
+}
+
+function trimDocToCap(doc: string, maxChars = COMPACTED_DOC_MAX_CHARS): string {
+  if (doc.length <= maxChars) {
+    return doc;
+  }
+  return `${sliceUtf16Safe(doc, Math.max(0, maxChars - 3)).trimEnd()}...`;
+}
+
+function hasAnyOutlineDoc(symbols: readonly OutlineSymbol[]): boolean {
+  for (const sym of symbols) {
+    if (sym.doc !== undefined) {
+      return true;
+    }
+    if (sym.children !== undefined && hasAnyOutlineDoc(sym.children)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasCompactableOutlineContent(
+  symbols: readonly OutlineSymbol[],
+  depth: number,
+  depthSpecified: boolean,
+): boolean {
+  if (hasAnyOutlineDoc(symbols)) {
+    return true;
+  }
+  if (!depthSpecified && depth > 1) {
+    return symbols.some((sym) => sym.children !== undefined && sym.children.length > 0);
+  }
+  return false;
+}
+
+function transformOutlineDocs(
+  symbols: readonly OutlineSymbol[],
+  mode: "trim" | "omit",
+): { symbols: OutlineSymbol[]; changed: boolean } {
+  let changed = false;
+  const out = symbols.map((sym) => {
+    const next: OutlineSymbol = { ...sym };
+    if (next.doc !== undefined) {
+      if (mode === "omit") {
+        delete next.doc;
+        changed = true;
+      } else {
+        const trimmed = trimDocToCap(next.doc);
+        if (trimmed !== next.doc) {
+          next.doc = trimmed;
+          changed = true;
+        }
+      }
+    }
+    if (next.children !== undefined) {
+      const childRes = transformOutlineDocs(next.children, mode);
+      next.children = childRes.symbols;
+      if (childRes.changed) {
+        changed = true;
+      }
+    }
+    return next;
+  });
+  return { symbols: out, changed };
+}
+
+function countOutlineNodes(symbols: readonly OutlineSymbol[]): number {
+  let total = 0;
+  for (const sym of symbols) {
+    total += 1;
+    if (sym.children !== undefined && sym.children.length > 0) {
+      total += countOutlineNodes(sym.children);
+    }
+  }
+  return total;
+}
+
+function collapseOutlineDepth2(symbols: readonly OutlineSymbol[]): {
+  symbols: OutlineSymbol[];
+  collapsedChildren: number;
+} {
+  let collapsedChildren = 0;
+  const out = symbols.map((sym) => {
+    const next: OutlineSymbol = { ...sym };
+    if (next.children !== undefined && next.children.length > 0) {
+      const count = countOutlineNodes(next.children);
+      collapsedChildren += count;
+      delete next.children;
+      next.childCount = count;
+    } else {
+      delete next.children;
+      delete next.childCount;
+    }
+    return next;
+  });
+  return { symbols: out, collapsedChildren };
+}
+
+function truncateOutlineTopLevel(
+  symbols: readonly OutlineSymbol[],
+  budgetTokens: number,
+  byteAware: boolean,
+): { symbols: OutlineSymbol[]; truncated: boolean; omittedCount: number } {
+  if (budgetTokens <= 0) {
+    return {
+      symbols: [],
+      truncated: symbols.length > 0,
+      omittedCount: symbols.length,
+    };
+  }
+  const kept: OutlineSymbol[] = [];
+  let usedSize = 0;
+  for (const sym of symbols) {
+    const rendered = renderOutlineSymbolLines(sym, 1).join("\n");
+    const nextSize = usedSize + measureOutlineText(rendered, byteAware) + (kept.length > 0 ? 1 : 0);
+    if (Math.ceil(nextSize / 4) > budgetTokens) {
+      break;
+    }
+    kept.push(sym);
+    usedSize = nextSize;
+  }
+  if (kept.length < symbols.length) {
+    return {
+      symbols: kept,
+      truncated: true,
+      omittedCount: symbols.length - kept.length,
+    };
+  }
+  return { symbols: [...symbols], truncated: false, omittedCount: 0 };
+}
+
+export interface OutlineBudgetOptions {
+  budget: number;
+  budgetSpecified: boolean;
+  depth: number;
+  depthSpecified: boolean;
+  /** When false, `budget === 0` means zero tokens left (truncate all symbols)
+   *  rather than unlimited output; used by multi-file batch budget allocation. */
+  zeroMeansUnlimited?: boolean;
+  /** Override reported `compaction.budgetTokens` (defaults to `budget`). */
+  reportBudgetTokens?: number;
+  /** When true, explicit `--budget` truncation measures UTF-8 bytes rather
+   *  than UTF-16 code units so batch byte allocation stays unit-consistent. */
+  byteAware?: boolean;
+}
+
+export interface OutlineBudgetOutcome {
+  symbols: OutlineSymbol[];
+  truncated: boolean;
+  omittedCount: number;
+  compaction?: OutlineCompaction;
+}
+
+/** Apply budget sizing and deterministic progressive compaction tiers to an
+ *  outline's top-level symbol list. Explicit `--budget` preserves strict whole-
+ *  symbol truncation with zero mutation; default budget compacts progressively
+ *  (docs-trimmed -> docs-omitted -> depth-collapsed -> truncated). */
+export function applyOutlineBudget(
+  allTopLevel: readonly OutlineSymbol[],
+  opts: OutlineBudgetOptions,
+): OutlineBudgetOutcome {
+  const zeroMeansUnlimited = opts.zeroMeansUnlimited !== false;
+  const budget = Number.isInteger(opts.budget) && opts.budget > 0 ? opts.budget : 0;
+  if ((budget === 0 && zeroMeansUnlimited) || allTopLevel.length === 0) {
+    return { symbols: [...allTopLevel], truncated: false, omittedCount: 0 };
+  }
+
+  if (opts.budgetSpecified) {
+    return truncateOutlineTopLevel(allTopLevel, budget, opts.byteAware === true);
+  }
+
+  const reportBudgetTokens = opts.reportBudgetTokens ?? budget;
+  if (budget > 0 && estimateOutlineTokens(renderedOutlineSize(allTopLevel, true)) <= budget) {
+    return { symbols: [...allTopLevel], truncated: false, omittedCount: 0 };
+  }
+
+  // Tier 1a: trim doc summaries > 60 chars.
+  const trimmed = transformOutlineDocs(allTopLevel, "trim");
+  if (budget > 0 && trimmed.changed && estimateOutlineTokens(renderedOutlineSize(trimmed.symbols, true)) <= budget) {
+    return {
+      symbols: trimmed.symbols,
+      truncated: false,
+      omittedCount: 0,
+      compaction: { stage: "docs-trimmed", budgetTokens: reportBudgetTokens },
+    };
+  }
+
+  // Tier 1b: omit doc summaries completely.
+  const omitted = transformOutlineDocs(allTopLevel, "omit");
+  if (budget > 0 && omitted.changed && estimateOutlineTokens(renderedOutlineSize(omitted.symbols, true)) <= budget) {
+    return {
+      symbols: omitted.symbols,
+      truncated: false,
+      omittedCount: 0,
+      compaction: { stage: "docs-omitted", budgetTokens: reportBudgetTokens },
+    };
+  }
+
+  // Tier 2: collapse depth-2 children only when `--depth` was not explicitly passed.
+  let tier3Input = omitted.symbols;
+  if (!opts.depthSpecified && opts.depth > 1) {
+    const collapsed = collapseOutlineDepth2(omitted.symbols);
+    if (collapsed.collapsedChildren > 0) {
+      tier3Input = collapsed.symbols;
+      if (budget > 0 && estimateOutlineTokens(renderedOutlineSize(collapsed.symbols, true)) <= budget) {
+        return {
+          symbols: collapsed.symbols,
+          truncated: false,
+          omittedCount: 0,
+          compaction: {
+            stage: "depth-collapsed",
+            budgetTokens: reportBudgetTokens,
+            collapsedChildren: collapsed.collapsedChildren,
+          },
+        };
+      }
+    }
+  }
+
+  // Tier 3: drop trailing top-level symbols whole, then derive compaction
+  // strictly from the retained prefix so dropped containers/docs are never
+  // falsely claimed as compacted.
+  const trunc = truncateOutlineTopLevel(tier3Input, budget, true);
+  let finalCompaction: OutlineCompaction | undefined;
+  if (trunc.symbols.length > 0) {
+    const retainedCollapsed = trunc.symbols.reduce((sum, sym) => sum + (sym.childCount ?? 0), 0);
+    if (retainedCollapsed > 0) {
+      finalCompaction = {
+        stage: "depth-collapsed",
+        budgetTokens: reportBudgetTokens,
+        collapsedChildren: retainedCollapsed,
+      };
+    } else if (hasAnyOutlineDoc(allTopLevel.slice(0, trunc.symbols.length))) {
+      finalCompaction = {
+        stage: "docs-omitted",
+        budgetTokens: reportBudgetTokens,
+      };
+    }
+  }
+  return {
+    symbols: trunc.symbols,
+    truncated: trunc.truncated,
+    omittedCount: trunc.omittedCount,
+    ...(finalCompaction !== undefined ? { compaction: finalCompaction } : {}),
+  };
+}
+
+function renderedOutlineResultBytes(result: OutlineResult, headerText: string): number {
+  let bytes = Buffer.byteLength(headerText, "utf8");
+  const symBytes = renderedOutlineSize(result.symbols, true);
+  if (symBytes > 0) {
+    bytes += 1 + symBytes;
+  }
+  if (result.compaction !== undefined) {
+    bytes += 1 + Buffer.byteLength(formatOutlineCompactionFooter(result.compaction), "utf8");
+  }
+  if (result.truncated && result.omittedCount > 0) {
+    bytes += 1 + Buffer.byteLength(`... (+${result.omittedCount} more symbols omitted by --budget)`, "utf8");
+  }
+  return bytes;
+}
+
+/** Enforce a shared token budget across a multi-file `c80 outline` batch via
+ *  water-filling: small files consume only what they need untouched, remaining
+ *  budget rolls forward to larger files, and each oversized file compacts via
+ *  the exact single-file tiers. */
+export function allocateBatchOutlineBudgets(params: {
+  results: readonly OutlineResult[];
+  headerTexts: readonly string[];
+  budget: number;
+  budgetSpecified: boolean;
+  depth: number;
+  depthSpecified: boolean;
+  totalBatchItems: number;
+  extraOverheadBytes?: number;
+}): OutlineResult[] {
+  const { results, headerTexts, budget, budgetSpecified, depth, depthSpecified, totalBatchItems } = params;
+  if (results.length === 0 || !Number.isInteger(budget) || budget <= 0) {
+    return [...results];
+  }
+
+  const sepBytes = Math.max(0, totalBatchItems - 1) * 5; // "\n---\n"
+  const baseOverheadBytes = sepBytes + Math.max(0, params.extraOverheadBytes ?? 0);
+  const headerBytes = headerTexts.map((h) => Buffer.byteLength(h, "utf8"));
+  const fullFileBytes = results.map((res, i) => renderedOutlineResultBytes(res, headerTexts[i] ?? ""));
+  const totalFullBytes = baseOverheadBytes + fullFileBytes.reduce((a, b) => a + b, 0);
+
+  if (estimateOutlineTokens(totalFullBytes) <= budget) {
+    return [...results];
+  }
+
+  const totalBudgetBytes = budget * 4;
+  // Reserve every file's irreducible floor (header + 0-symbol truncation footer,
+  // capped by its full untouched size) so settling short-path files never starves
+  // long-path files' mandatory headers past the shared batch ceiling.
+  const minFileBytes = results.map((res, i) => {
+    if (res.symbols.length === 0) {
+      return fullFileBytes[i];
+    }
+    const zeroSymBytes =
+      (headerBytes[i] ?? 0) +
+      1 +
+      Buffer.byteLength(`... (+${res.symbols.length} more symbols omitted by --budget)`, "utf8");
+    return Math.min(fullFileBytes[i], zeroSymBytes);
+  });
+  const extraDemand = results.map((_, i) => Math.max(0, fullFileBytes[i] - minFileBytes[i]));
+  let remainingBytes = totalBudgetBytes - baseOverheadBytes;
+  let remainingFloorBytes = minFileBytes.reduce((a, b) => a + b, 0);
+  let unsettled = results.map((_, i) => i);
+  const output: OutlineResult[] = [...results];
+
+  // Water-filling: settle files whose extra demand above their mandatory floor
+  // fits inside their fair share of the batch surplus, rolling leftover budget forward.
+  while (unsettled.length > 0) {
+    const fairExtra = Math.floor(Math.max(0, remainingBytes - remainingFloorBytes) / unsettled.length);
+    const settled = unsettled.filter((i) => extraDemand[i] <= fairExtra);
+    if (settled.length === 0) {
+      break;
+    }
+    for (const i of settled) {
+      remainingBytes -= fullFileBytes[i];
+      remainingFloorBytes -= minFileBytes[i];
+    }
+    unsettled = unsettled.filter((i) => extraDemand[i] > fairExtra);
+  }
+
+  // Compact remaining oversized files smallest-extra-demand-first so files that
+  // easily fit under docs-trimmed/docs-omitted roll surplus forward to the largest files.
+  const orderedUnsettled = [...unsettled].sort(
+    (a, b) => extraDemand[a] - extraDemand[b] || fullFileBytes[a] - fullFileBytes[b] || a - b,
+  );
+  for (let idx = 0; idx < orderedUnsettled.length; idx++) {
+    const fileIdx = orderedUnsettled[idx];
+    const filesLeft = orderedUnsettled.length - idx;
+    const shareBytes =
+      minFileBytes[fileIdx] + Math.floor(Math.max(0, remainingBytes - remainingFloorBytes) / filesLeft);
+    const full = results[fileIdx];
+    const header = headerTexts[fileIdx] ?? "";
+    const hdrBytes = headerBytes[fileIdx] ?? 0;
+
+    let chosen: OutlineResult | undefined;
+    if (fullFileBytes[fileIdx] <= shareBytes) {
+      chosen = full;
+    }
+
+    const canCompact = !budgetSpecified && hasCompactableOutlineContent(full.symbols, depth, depthSpecified);
+    const compactReserve = canCompact
+      ? Buffer.byteLength(
+          formatOutlineCompactionFooter({
+            stage: "depth-collapsed",
+            budgetTokens: budget,
+            collapsedChildren: Math.max(9999, countOutlineNodes(full.symbols)),
+          }),
+          "utf8",
+        ) + 1
+      : 0;
+    const truncReserve =
+      Buffer.byteLength(`... (+${full.symbols.length} more symbols omitted by --budget)`, "utf8") + 1;
+
+    // Try without truncation-footer reservation first; if compaction fits
+    // untruncated within shareBytes, keep that cleaner budget.
+    if (chosen === undefined) {
+      const symBudgetNoTrunc = Math.floor(Math.max(0, shareBytes - hdrBytes - 1 - compactReserve) / 4);
+      if (symBudgetNoTrunc > 0) {
+        const attempt = applyOutlineBudget(full.symbols, {
+          budget: symBudgetNoTrunc,
+          budgetSpecified,
+          depth,
+          depthSpecified,
+          zeroMeansUnlimited: false,
+          byteAware: true,
+          reportBudgetTokens: budget,
+        });
+        const candidate: OutlineResult = {
+          file: full.file,
+          languageId: full.languageId,
+          totalLines: full.totalLines,
+          symbols: attempt.symbols,
+          truncated: attempt.truncated,
+          omittedCount: attempt.omittedCount,
+          ...(attempt.compaction !== undefined ? { compaction: attempt.compaction } : {}),
+        };
+        if (!attempt.truncated && renderedOutlineResultBytes(candidate, header) <= shareBytes) {
+          chosen = candidate;
+        }
+      }
+    }
+
+    if (chosen === undefined) {
+      const symBudgetWithTrunc = Math.floor(
+        Math.max(0, shareBytes - hdrBytes - 1 - compactReserve - truncReserve) / 4,
+      );
+      const attempt = applyOutlineBudget(full.symbols, {
+        budget: symBudgetWithTrunc,
+        budgetSpecified,
+        depth,
+        depthSpecified,
+        zeroMeansUnlimited: false,
+        byteAware: true,
+        reportBudgetTokens: budget,
+      });
+      chosen = {
+        file: full.file,
+        languageId: full.languageId,
+        totalLines: full.totalLines,
+        symbols: attempt.symbols,
+        truncated: attempt.truncated,
+        omittedCount: attempt.omittedCount,
+        ...(attempt.compaction !== undefined ? { compaction: attempt.compaction } : {}),
+      };
+      // If truncation dropped every compactable symbol so no compaction footer
+      // will emit, reclaim the unused reserve when it stays within shareBytes.
+      if (compactReserve > 0 && attempt.compaction === undefined) {
+        const symBudgetNoCompact = Math.floor(Math.max(0, shareBytes - hdrBytes - 1 - truncReserve) / 4);
+        if (symBudgetNoCompact > symBudgetWithTrunc) {
+          const attempt2 = applyOutlineBudget(full.symbols, {
+            budget: symBudgetNoCompact,
+            budgetSpecified,
+            depth,
+            depthSpecified,
+            zeroMeansUnlimited: false,
+            byteAware: true,
+            reportBudgetTokens: budget,
+          });
+          const cand2: OutlineResult = {
+            file: full.file,
+            languageId: full.languageId,
+            totalLines: full.totalLines,
+            symbols: attempt2.symbols,
+            truncated: attempt2.truncated,
+            omittedCount: attempt2.omittedCount,
+            ...(attempt2.compaction !== undefined ? { compaction: attempt2.compaction } : {}),
+          };
+          if (attempt2.compaction === undefined && renderedOutlineResultBytes(cand2, header) <= shareBytes) {
+            chosen = cand2;
+          }
+        }
+      }
+    }
+
+    output[fileIdx] = chosen;
+    const actualBytes = renderedOutlineResultBytes(chosen, header);
+    remainingBytes -= actualBytes;
+    remainingFloorBytes -= minFileBytes[fileIdx];
+  }
+
+  return output;
 }
 
 function pruneToDepth(node: BuiltOutlineNode, currentDepth: number, maxDepth: number): OutlineSymbol {
@@ -1660,28 +2172,17 @@ export async function outlineWithExtractor(
   const allTopLevel = built.map((node) => pruneToDepth(node, 1, maxDepth));
 
   const budget = Number.isInteger(params.budget) && params.budget > 0 ? params.budget : 0;
-  let symbols = allTopLevel;
-  let truncated = false;
-  let omittedCount = 0;
-
-  if (budget > 0 && allTopLevel.length > 0) {
-    const kept: OutlineSymbol[] = [];
-    let usedChars = 0;
-    for (const sym of allTopLevel) {
-      const rendered = renderOutlineSymbolLines(sym, 1).join("\n");
-      const nextChars = usedChars + rendered.length + (kept.length > 0 ? 1 : 0);
-      if (Math.ceil(nextChars / 4) > budget) {
-        break;
-      }
-      kept.push(sym);
-      usedChars = nextChars;
-    }
-    if (kept.length < allTopLevel.length) {
-      symbols = kept;
-      truncated = true;
-      omittedCount = allTopLevel.length - kept.length;
-    }
-  }
+  // Preserve explicit-budget contract for direct callers that omit `budgetSpecified`
+  // while passing a custom non-default budget; default-budget calls use progressive compaction.
+  const budgetSpecified = params.budgetSpecified ?? (budget !== DEFAULT_OUTLINE_BUDGET);
+  const depthSpecified = params.depthSpecified === true;
+  const sized = applyOutlineBudget(allTopLevel, {
+    budget,
+    budgetSpecified,
+    depth: maxDepth,
+    depthSpecified,
+    zeroMeansUnlimited: true,
+  });
 
   return {
     status: "ok",
@@ -1689,9 +2190,10 @@ export async function outlineWithExtractor(
       file: canonFile,
       languageId: params.languageId,
       totalLines,
-      symbols,
-      truncated,
-      omittedCount,
+      symbols: sized.symbols,
+      truncated: sized.truncated,
+      omittedCount: sized.omittedCount,
+      ...(sized.compaction !== undefined ? { compaction: sized.compaction } : {}),
     },
   };
 }

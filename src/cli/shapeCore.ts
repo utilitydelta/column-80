@@ -2086,6 +2086,17 @@ export async function shapeWithExtractor(
         }
         return ident === undefined || !rootFieldNames.has(ident) || rootCallableNames.has(ident);
       });
+  if (rootMethods.length > 1) {
+    const seenMethodLines = new Set<string>();
+    rootMethods = rootMethods.filter((line) => {
+      const key = line.trim();
+      if (seenMethodLines.has(key)) {
+        return false;
+      }
+      seenMethodLines.add(key);
+      return true;
+    });
+  }
   if (languageId === "go" && rootMethods.length > 0) {
     rootMethods = prioritizeGoMethods(rootMethods, MEMBER_CAP);
   }

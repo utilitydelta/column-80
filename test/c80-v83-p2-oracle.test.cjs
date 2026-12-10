@@ -1882,16 +1882,16 @@ test("Phase 2 [TypeScript]: c80 pack full working set, dedup, usages boundary, l
             "ts default pack caller beta"
           );
 
-          // Budget: frontier default 12000, untruncated.
+          // Budget: shell-safe default 2000, untruncated.
           assertBudgetValid(r.budget, {
             label: "ts default pack budget",
-            expectedLimitTokens: 12000,
+            expectedLimitTokens: 2000,
             expectedTruncated: false,
           });
           assert.strictEqual(
             r.budget.dropped.filter((d) => d.cause === "budget").length,
             0,
-            `default pack under 12000 tokens must have 0 budget drops; got ${JSON.stringify(r.budget.dropped)}`
+            `default pack under 2000 tokens must have 0 budget drops; got ${JSON.stringify(r.budget.dropped)}`
           );
 
           // Text mode format check.
@@ -1922,8 +1922,8 @@ test("Phase 2 [TypeScript]: c80 pack full working set, dedup, usages boundary, l
           );
           assert.match(
             textRes.stdout,
-            new RegExp(`budget:\\s*${r.budget.usedTokens}/12000 tokens`),
-            `default pack text footer must render "budget: ${r.budget.usedTokens}/12000 tokens";\nstdout:\n${textRes.stdout}`
+            new RegExp(`budget:\\s*${r.budget.usedTokens}/2000 tokens`),
+            `default pack text footer must render "budget: ${r.budget.usedTokens}/2000 tokens";\nstdout:\n${textRes.stdout}`
           );
           const shapesSection = extractTextSection(textRes.stdout, "=== shapes ===");
           assert.ok(shapesSection !== null, "expected extractable === shapes === section");
@@ -2096,7 +2096,7 @@ test("Phase 2 [TypeScript]: c80 pack full working set, dedup, usages boundary, l
           );
           assertBudgetValid(r.budget, {
             label: "ts --max-types 1 budget",
-            expectedLimitTokens: 12000,
+            expectedLimitTokens: 2000,
           });
           const maxTypeDrops = r.budget.dropped.filter(
             (d) => d.section === "shape" && d.cause === "max-types"
@@ -2194,7 +2194,7 @@ test("Phase 2 [TypeScript]: c80 pack full working set, dedup, usages boundary, l
           );
           assertBudgetValid(r.budget, {
             label: "ts --max-callers 1 budget",
-            expectedLimitTokens: 12000,
+            expectedLimitTokens: 2000,
           });
           const callerDrop = r.budget.dropped.find(
             (d) =>
@@ -2778,7 +2778,7 @@ test("Phase 2 [Rust]: c80 pack src/lib.rs::Store::process returns doc body, #[de
 
     assertBudgetValid(r.budget, {
       label: "rust Store::process budget",
-      expectedLimitTokens: 12000,
+      expectedLimitTokens: 2000,
       expectedTruncated: false,
     });
 
@@ -2793,7 +2793,7 @@ test("Phase 2 [Rust]: c80 pack src/lib.rs::Store::process returns doc body, #[de
       assert.ok(textRes.stdout.includes(hdr), `rust pack text missing ${hdr}`);
     }
     assert.ok(textRes.stdout.includes("#[derive("), "rust pack text missing #[derive(");
-    assert.match(textRes.stdout, new RegExp(`budget:\\s*${r.budget.usedTokens}/12000 tokens`));
+    assert.match(textRes.stdout, new RegExp(`budget:\\s*${r.budget.usedTokens}/2000 tokens`));
   });
 });
 
@@ -3000,7 +3000,7 @@ test("Phase 2 [Go]: c80 pack resolves cross-package qualified options.Options an
 
     assertBudgetValid(r.budget, {
       label: "go Open budget",
-      expectedLimitTokens: 12000,
+      expectedLimitTokens: 2000,
       expectedTruncated: false,
     });
 
@@ -3014,7 +3014,7 @@ test("Phase 2 [Go]: c80 pack resolves cross-package qualified options.Options an
     for (const hdr of ["=== body ===", "=== shapes ===", "=== reach ===", "=== callers ==="]) {
       assert.ok(textRes.stdout.includes(hdr), `go pack text missing ${hdr}`);
     }
-    assert.match(textRes.stdout, new RegExp(`budget:\\s*${r.budget.usedTokens}/12000 tokens`));
+    assert.match(textRes.stdout, new RegExp(`budget:\\s*${r.budget.usedTokens}/2000 tokens`));
   });
 });
 
@@ -3155,7 +3155,7 @@ test("Phase 2 [Python]: c80 pack app.py::Order.total returns body, LineItem shap
 
     assertBudgetValid(r.budget, {
       label: "python Order.total budget",
-      expectedLimitTokens: 12000,
+      expectedLimitTokens: 2000,
       expectedTruncated: false,
     });
 
@@ -3168,7 +3168,7 @@ test("Phase 2 [Python]: c80 pack app.py::Order.total returns body, LineItem shap
     for (const hdr of ["=== body ===", "=== shapes ===", "=== reach ===", "=== callers ==="]) {
       assert.ok(textRes.stdout.includes(hdr), `python pack text missing ${hdr}`);
     }
-    assert.match(textRes.stdout, new RegExp(`budget:\\s*${r.budget.usedTokens}/12000 tokens`));
+    assert.match(textRes.stdout, new RegExp(`budget:\\s*${r.budget.usedTokens}/2000 tokens`));
   });
 });
 

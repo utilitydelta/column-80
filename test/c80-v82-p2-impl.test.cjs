@@ -729,6 +729,7 @@ test("callersCore: epistemic provenZero honesty, pyright duplicate-range dedup, 
     column: 17,
     callerDefLine: 2,
     inWorkspace: false,
+    isTest: false,
     snippet: "export function extCaller(): number {",
   });
   // Usages strictly exclude ../ws-external/outside.ts!

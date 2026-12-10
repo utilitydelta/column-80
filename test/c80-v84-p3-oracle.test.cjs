@@ -35,8 +35,8 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { fileURLToPath } = require("node:url");
 
-const EXPECTED_VERSION = "0.2.0";
-const FRONTIER_PACK_BUDGET = 12000;
+const EXPECTED_VERSION = "0.3.0";
+const FRONTIER_PACK_BUDGET = 2000;
 
 const REPO_ROOT = fs.realpathSync(path.resolve(__dirname, ".."));
 const C80_BIN = path.join(REPO_ROOT, "dist", "c80.cjs");
@@ -1446,8 +1446,8 @@ test("topology A [classic multi-project .sln]: warm, status, cross-project shape
       const firstLine = textRes.stdout.trim().split(/\r?\n/)[0];
       assert.strictEqual(
         firstLine,
-        `${r.typeName} (csharp) in ${r.definedIn}:${r.definedLine}`,
-        `shape text header must preserve exact v82 contract; got ${JSON.stringify(firstLine)}`
+        `${r.typeName} (csharp) in Core/CoreService.cs:${r.definedLine}`,
+        `shape text header must render workspace-relative "\${typeName} (csharp) in Core/CoreService.cs:\${definedLine}"; got ${JSON.stringify(firstLine)}`
       );
     });
 

@@ -1,8 +1,9 @@
 /**
  * `c80` — the thin CLI client. Dispatches `verify`, `shape`, `callers`,
- * `outline`, `body`, `pack`, `skill`, `warm`, `status`, and `stop`, spawning
- * `c80d` on demand for LSP-backed commands. Keep this file a dispatcher:
- * parsing and printing live here, real work lives in `src/cli/commands/*`.
+ * `outline`, `body`, `pack`, `skill`, `stats`, `warm`, `status`, and `stop`,
+ * spawning `c80d` on demand for LSP-backed commands. Keep this file a
+ * dispatcher: parsing and printing live here, real work lives in
+ * `src/cli/commands/*`.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -14,8 +15,9 @@ import { runOutline } from "./commands/outline";
 import { runBody } from "./commands/body";
 import { runPack } from "./commands/pack";
 import { runSkill, type SkillInstallTarget } from "./commands/skill";
-import { DEFAULT_MAX_CALLERS } from "./callersCore";
-import { DEFAULT_SHAPE_BUDGET } from "./shapeCore";
+import { runStats, tryRecordStat } from "./commands/stats";
+import { DEFAULT_MAX_CALLERS, isInsideWorkspace } from "./callersCore";
+import { DEFAULT_SHAPE_BUDGET, type ShapeResult } from "./shapeCore";
 import { DEFAULT_OUTLINE_BUDGET, DEFAULT_OUTLINE_DEPTH } from "./outlineCore";
 import { DEFAULT_BODY_MAX_LINES } from "./bodyCore";
 import {
@@ -24,8 +26,32 @@ import {
   DEFAULT_PACK_MAX_LINES,
   DEFAULT_PACK_MAX_TYPES,
 } from "./packCore";
+import { canonicalRoot, repoRootFor } from "./paths";
+import {
+  normalizeActorFilter,
+  parseSinceArg,
+  RECORDED_COMMANDS,
+  resolveActorId,
+  sanitizeTarget,
+  SHELL_CAP_BYTES,
+  type StatEventInput,
+} from "./statsCore";
 import { C80_VERSION } from "./version";
-import { CliCommand, CliEnvelope, EXIT_OK, EXIT_REFUSAL } from "./protocol";
+import {
+  CliCommand,
+  CliEnvelope,
+  EXIT_OK,
+  EXIT_REFUSAL,
+  type BatchBodyResult,
+  type BatchOutlineResult,
+  type BatchShapeResult,
+  type BodyResult,
+  type CallersResult,
+  type OutlineResult,
+  type PackResult,
+  type VerifyResult,
+  type WarmEntry,
+} from "./protocol";
 
 /** Epoch ms the process started (`performance.timeOrigin` is the Node process
  *  origin, before any bundle code ran), so `meta.coldStartMs` measures process
@@ -45,11 +71,12 @@ const USAGE = `c80 <command> [options]
 Commands:
   verify <file> [--remediate] [--json] [--wait-ready <ms>] [--no-wait]
   shape <TypeName...> [--file <path>|--lang <id>] [--budget <tokens>] [--wait-ready <ms>] [--no-wait] [--json]
-  callers <target> [--usages] [--reach] [--max-callers <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  callers <target> [--usages] [--reach] [--no-tests] [--max-callers <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   outline <file...> [--exported] [--depth <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   body <target...> [--no-doc] [--max-lines <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
-  pack <target> [--budget <tokens>] [--max-types <n>] [--max-lines <n>] [--max-callers <n>] [--no-shapes] [--no-reach] [--no-callers] [--usages] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  pack <target> [--budget <tokens>] [--max-types <n>] [--max-lines <n>] [--max-callers <n>] [--no-shapes] [--no-reach] [--no-callers] [--no-tests] [--usages] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   skill [--pointer] [--install [--target claude|agents|all] [--dir <path>]] [--json]
+  stats [--root <dir>] [--actor <id>] [--since <iso|duration>] [--recent <n>] [--reset] [--json]
   warm [--root <dir>] [--lang <id>] [--json]
   status [--root <dir>] [--json]
   stop [--root <dir>] [--json]
@@ -67,14 +94,280 @@ function failure(command: CliCommand, message: string): CliEnvelope<never> {
   };
 }
 
-function emitUsageError(command: CliCommand, message: string, json: boolean): void {
+function relativizePath(rawPath: string, workspaceRoot: string, explicitRoot?: string): string {
+  const root = canonicalRoot(workspaceRoot);
+  let candidate: string;
+  if (path.isAbsolute(rawPath)) {
+    candidate = rawPath;
+  } else {
+    const fromCwd = path.resolve(process.cwd(), rawPath);
+    if (!fs.existsSync(fromCwd) && explicitRoot !== undefined) {
+      const fromRoot = path.resolve(canonicalRoot(explicitRoot), rawPath);
+      candidate = fs.existsSync(fromRoot) ? fromRoot : fromCwd;
+    } else {
+      candidate = fromCwd;
+    }
+  }
+  const abs = canonicalRoot(candidate);
+  if (isInsideWorkspace(abs, root)) {
+    const rel = path.relative(root, abs);
+    return rel.length === 0 ? "." : rel.split(path.sep).join("/");
+  }
+  const parentAbs = canonicalRoot(path.dirname(candidate));
+  if (isInsideWorkspace(parentAbs, root)) {
+    const rel = path.relative(root, path.join(parentAbs, path.basename(candidate)));
+    return rel.length === 0 ? "." : rel.split(path.sep).join("/");
+  }
+  return rawPath;
+}
+
+function relativizeTargetSpec(rawTarget: string, workspaceRoot: string, explicitRoot?: string): string {
+  const dcolon = rawTarget.indexOf("::");
+  if (dcolon > 0) {
+    return `${relativizePath(rawTarget.slice(0, dcolon), workspaceRoot, explicitRoot)}${rawTarget.slice(dcolon)}`;
+  }
+  const lineMatch = /^(.*):(\d+)$/.exec(rawTarget);
+  if (lineMatch !== null && lineMatch[1].length > 0) {
+    return `${relativizePath(lineMatch[1], workspaceRoot, explicitRoot)}:${lineMatch[2]}`;
+  }
+  return relativizePath(rawTarget, workspaceRoot, explicitRoot);
+}
+
+function extractBatchLanguage(items: ReadonlyArray<{ ok: boolean; result?: { languageId?: string } }>): string | undefined {
+  let lang: string | undefined;
+  for (const item of items) {
+    const cur = item.ok ? item.result?.languageId : undefined;
+    if (typeof cur !== "string" || cur.length === 0) {
+      continue;
+    }
+    if (lang === undefined) {
+      lang = cur;
+    } else if (lang !== cur) {
+      return undefined;
+    }
+  }
+  return lang;
+}
+
+function extractWarmLanguage(
+  result: { warming?: WarmEntry[] } | undefined,
+  explicitLang: string | undefined,
+): string | undefined {
+  const entries = result?.warming;
+  if (Array.isArray(entries) && entries.length > 0) {
+    let lang: string | undefined;
+    for (const entry of entries) {
+      if (lang === undefined) {
+        lang = entry.languageId;
+      } else if (lang !== entry.languageId) {
+        return explicitLang;
+      }
+    }
+    if (lang !== undefined) {
+      return lang;
+    }
+  }
+  return explicitLang;
+}
+
+async function emitRecordedOutcome(
+  command: CliCommand,
+  outcome: { exitCode: number; envelope: CliEnvelope<unknown>; text: string },
+  json: boolean,
+  info: {
+    target?: string;
+    batchCount: number;
+    languageId?: string;
+    truncated: boolean;
+  },
+): Promise<void> {
+  const emitted = json ? `${JSON.stringify(outcome.envelope)}\n` : `${outcome.text}\n`;
+  process.stdout.write(emitted);
+  process.exitCode = outcome.exitCode;
+  if (!RECORDED_COMMANDS.has(command)) {
+    return;
+  }
+  const outBytes = Buffer.byteLength(emitted, "utf8");
+  const languageId = outcome.envelope.meta.languageId ?? info.languageId;
+  const target = sanitizeTarget(info.target);
+  const errorCode = outcome.envelope.error?.code;
+  const event: StatEventInput = {
+    ts: Date.now(),
+    actor: resolveActorId(process.env),
+    command,
+    ...(languageId !== undefined && languageId.length > 0 ? { languageId } : {}),
+    ...(target !== undefined ? { target } : {}),
+    ok: outcome.envelope.ok,
+    exitCode: outcome.exitCode,
+    ...(errorCode !== undefined ? { errorCode } : {}),
+    queryMs: outcome.envelope.meta.queryMs,
+    outBytes,
+    batchCount: info.batchCount,
+    truncated: info.truncated,
+    shellCapExceeded: outBytes > SHELL_CAP_BYTES,
+  };
+  await tryRecordStat(outcome.envelope.meta.workspaceRoot, event);
+}
+
+const COMMANDS_WITH_ROOT: ReadonlySet<CliCommand> = new Set([
+  "warm",
+  "callers",
+  "outline",
+  "body",
+  "pack",
+]);
+
+const COMMANDS_WITH_TARGET_SPEC: ReadonlySet<CliCommand> = new Set([
+  "body",
+  "callers",
+  "pack",
+]);
+
+const VALUE_FLAGS_BY_COMMAND: Readonly<Partial<Record<CliCommand, ReadonlySet<string>>>> = {
+  verify: new Set(["--wait-ready"]),
+  shape: new Set(["--file", "--lang", "--budget", "--wait-ready"]),
+  callers: new Set(["--max-callers", "--wait-ready", "--root"]),
+  outline: new Set(["--depth", "--budget", "--root", "--wait-ready"]),
+  body: new Set(["--max-lines", "--root", "--wait-ready"]),
+  pack: new Set(["--budget", "--max-types", "--max-lines", "--max-callers", "--root", "--wait-ready"]),
+  warm: new Set(["--root", "--lang"]),
+};
+
+function extractFlagValue(rest: readonly string[], flag: string): string | undefined {
+  let found: string | undefined;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === flag) {
+      const next = rest[i + 1];
+      if (next !== undefined && next.trim().length > 0 && !next.startsWith("--")) {
+        found = next;
+        i += 1;
+      }
+    } else if (arg.startsWith(`${flag}=`)) {
+      const value = arg.slice(flag.length + 1);
+      if (value.trim().length > 0) {
+        found = value;
+      }
+    }
+  }
+  return found;
+}
+
+function stripTargetSpecFile(raw: string, stripSpec: boolean): string {
+  if (!stripSpec) {
+    return raw;
+  }
+  const dcolon = raw.indexOf("::");
+  if (dcolon > 0) {
+    return raw.slice(0, dcolon);
+  }
+  const lineMatch = /^(.*):(\d+)$/.exec(raw);
+  if (lineMatch !== null && lineMatch[1].length > 0) {
+    return lineMatch[1];
+  }
+  return raw;
+}
+
+/** Resolve which repository daemon should receive a recorded usage-error event,
+ *  even when argument parsing stopped before `--root` or when invoked from an
+ *  external working directory against an absolute/existing target path. */
+function resolveUsageRepoRoot(
+  command: CliCommand,
+  rest: readonly string[],
+  rootHint?: string,
+  pathHint?: string,
+): string {
+  if (rootHint !== undefined && rootHint.trim().length > 0) {
+    return canonicalRoot(rootHint);
+  }
+  if (COMMANDS_WITH_ROOT.has(command)) {
+    const scannedRoot = extractFlagValue(rest, "--root");
+    if (scannedRoot !== undefined) {
+      return canonicalRoot(scannedRoot);
+    }
+  }
+  const stripSpec = COMMANDS_WITH_TARGET_SPEC.has(command);
+  const candidates: string[] = [];
+  if (pathHint !== undefined && pathHint.trim().length > 0) {
+    candidates.push(pathHint);
+  }
+  if (command === "shape") {
+    const fileFlag = extractFlagValue(rest, "--file");
+    if (fileFlag !== undefined) {
+      candidates.push(fileFlag);
+    }
+  } else if (
+    command === "verify" ||
+    command === "outline" ||
+    command === "body" ||
+    command === "callers" ||
+    command === "pack"
+  ) {
+    const valueFlags = VALUE_FLAGS_BY_COMMAND[command];
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg.startsWith("-")) {
+        if (valueFlags?.has(arg)) {
+          const next = rest[i + 1];
+          if (next !== undefined && !next.startsWith("--")) {
+            i += 1;
+          }
+        }
+        continue;
+      }
+      if (arg.trim().length > 0) {
+        candidates.push(arg);
+      }
+    }
+  }
+  for (const raw of candidates) {
+    const filePart = stripTargetSpecFile(raw, stripSpec);
+    if (filePart.length === 0) {
+      continue;
+    }
+    const resolved = path.isAbsolute(filePart) ? filePart : path.resolve(process.cwd(), filePart);
+    if (path.isAbsolute(filePart) || fs.existsSync(resolved)) {
+      return repoRootFor(resolved, process.cwd());
+    }
+  }
+  return repoRootFor(process.cwd());
+}
+
+async function emitUsageError(
+  command: CliCommand,
+  message: string,
+  json: boolean,
+  rest: readonly string[] = [],
+  rootHint?: string,
+  pathHint?: string,
+): Promise<void> {
   const env = failure(command, message);
+  let outBytes = 0;
   if (json) {
-    process.stdout.write(`${JSON.stringify(env)}\n`);
+    const emitted = `${JSON.stringify(env)}\n`;
+    process.stdout.write(emitted);
+    outBytes = Buffer.byteLength(emitted, "utf8");
   } else {
     process.stderr.write(`${message}\n`);
   }
   process.exitCode = EXIT_REFUSAL;
+  if (!RECORDED_COMMANDS.has(command)) {
+    return;
+  }
+  const repoRoot = resolveUsageRepoRoot(command, rest, rootHint, pathHint);
+  await tryRecordStat(repoRoot, {
+    ts: Date.now(),
+    actor: resolveActorId(process.env),
+    command,
+    ok: false,
+    exitCode: EXIT_REFUSAL,
+    errorCode: "usage",
+    queryMs: 0,
+    outBytes,
+    batchCount: 1,
+    truncated: false,
+    shellCapExceeded: outBytes > SHELL_CAP_BYTES,
+  });
 }
 
 function parseValueOption(
@@ -123,6 +416,7 @@ const KNOWN_COMMANDS: readonly CliCommand[] = [
   "body",
   "pack",
   "skill",
+  "stats",
   "warm",
   "status",
   "stop",
@@ -187,12 +481,12 @@ async function main(): Promise<void> {
       const opt = parseValueOption(rest, i, ["--wait-ready"]);
       if (opt !== undefined) {
         if ("error" in opt) {
-          emitUsageError("verify", "--wait-ready needs a numeric millisecond value", json);
+          await emitUsageError("verify", "--wait-ready needs a numeric millisecond value", json, rest, undefined, file);
           return;
         }
         const parsed = parseNonNegativeInt(opt.value);
         if (parsed === undefined) {
-          emitUsageError("verify", "--wait-ready needs a numeric millisecond value", json);
+          await emitUsageError("verify", "--wait-ready needs a numeric millisecond value", json, rest, undefined, file);
           return;
         }
         waitReadyMs = parsed;
@@ -200,19 +494,19 @@ async function main(): Promise<void> {
         continue;
       }
       if (arg.startsWith("-")) {
-        emitUsageError("verify", `unknown option ${arg}`, json);
+        await emitUsageError("verify", `unknown option ${arg}`, json, rest, undefined, file);
         return;
       }
       if (file === undefined) {
         file = arg;
         continue;
       }
-      emitUsageError("verify", `unexpected argument ${arg}`, json);
+      await emitUsageError("verify", `unexpected argument ${arg}`, json, rest, undefined, file);
       return;
     }
 
     if (file === undefined) {
-      emitUsageError("verify", "verify needs a file argument", json);
+      await emitUsageError("verify", "verify needs a file argument", json, rest, undefined, file);
       return;
     }
 
@@ -225,12 +519,13 @@ async function main(): Promise<void> {
       waitReadyMs,
       processStartMs: PROCESS_START_MS,
     });
-    if (json) {
-      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
-    } else {
-      process.stdout.write(`${outcome.text}\n`);
-    }
-    process.exitCode = outcome.exitCode;
+    const verifyRes = outcome.envelope.result as VerifyResult | undefined;
+    await emitRecordedOutcome("verify", outcome, json, {
+      target: relativizePath(file, outcome.envelope.meta.workspaceRoot),
+      batchCount: 1,
+      languageId: verifyRes?.languageId,
+      truncated: false,
+    });
     return;
   }
 
@@ -251,7 +546,7 @@ async function main(): Promise<void> {
       const opt = parseValueOption(rest, i, allowedFlags);
       if (opt !== undefined) {
         if ("error" in opt) {
-          emitUsageError(command, opt.error, json);
+          await emitUsageError(command, opt.error, json, rest, root);
           return;
         }
         if (opt.flag === "--root") {
@@ -262,15 +557,23 @@ async function main(): Promise<void> {
         i = opt.nextIndex;
         continue;
       }
-      emitUsageError(command, `unknown option ${arg}`, json);
+      await emitUsageError(command, `unknown option ${arg}`, json, rest, root);
+      return;
+    }
+    if (command === "warm") {
+      const outcome = await runWarm({ root, lang, processStartMs: PROCESS_START_MS });
+      await emitRecordedOutcome("warm", outcome, json, {
+        ...(lang !== undefined ? { target: `--lang ${lang}` } : {}),
+        batchCount: 1,
+        languageId: extractWarmLanguage(outcome.envelope.result, lang),
+        truncated: false,
+      });
       return;
     }
     const outcome =
-      command === "warm"
-        ? await runWarm({ root, lang, processStartMs: PROCESS_START_MS })
-        : command === "status"
-          ? await runStatus({ root, processStartMs: PROCESS_START_MS })
-          : await runStop({ root, processStartMs: PROCESS_START_MS });
+      command === "status"
+        ? await runStatus({ root, processStartMs: PROCESS_START_MS })
+        : await runStop({ root, processStartMs: PROCESS_START_MS });
     if (json) {
       process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
     } else {
@@ -304,7 +607,7 @@ async function main(): Promise<void> {
       const opt = parseValueOption(rest, i, ["--file", "--lang", "--budget", "--wait-ready"]);
       if (opt !== undefined) {
         if ("error" in opt) {
-          emitUsageError("shape", opt.error, json);
+          await emitUsageError("shape", opt.error, json, rest, undefined, file);
           return;
         }
         if (opt.flag === "--file") {
@@ -314,14 +617,14 @@ async function main(): Promise<void> {
         } else if (opt.flag === "--budget") {
           const parsed = parsePositiveInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("shape", "--budget must be a positive integer", json);
+            await emitUsageError("shape", "--budget must be a positive integer", json, rest, undefined, file);
             return;
           }
           budget = parsed;
         } else {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("shape", "--wait-ready must be a non-negative integer", json);
+            await emitUsageError("shape", "--wait-ready must be a non-negative integer", json, rest, undefined, file);
             return;
           }
           waitReadyMs = parsed;
@@ -330,17 +633,17 @@ async function main(): Promise<void> {
         continue;
       }
       if (arg.startsWith("-")) {
-        emitUsageError("shape", `unknown option ${arg}`, json);
+        await emitUsageError("shape", `unknown option ${arg}`, json, rest, undefined, file);
         return;
       }
       if (arg.trim().length === 0) {
-        emitUsageError("shape", "shape type name must not be empty", json);
+        await emitUsageError("shape", "shape type name must not be empty", json, rest, undefined, file);
         return;
       }
       typeNames.push(arg);
     }
     if (typeNames.length === 0) {
-      emitUsageError("shape", "shape needs a type name", json);
+      await emitUsageError("shape", "shape needs a type name", json, rest, undefined, file);
       return;
     }
     const outcome = await runShape({
@@ -353,12 +656,23 @@ async function main(): Promise<void> {
       noWait,
       processStartMs: PROCESS_START_MS,
     });
-    if (json) {
-      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
-    } else {
-      process.stdout.write(`${outcome.text}\n`);
-    }
-    process.exitCode = outcome.exitCode;
+    const shapeRes = outcome.envelope.result as ShapeResult | BatchShapeResult | undefined;
+    const shapeTruncated =
+      shapeRes !== undefined && "batch" in shapeRes && shapeRes.batch === true
+        ? shapeRes.results.some((item) => item.ok && Array.isArray(item.result?.dropped) && item.result.dropped.length > 0)
+        : shapeRes !== undefined && !("batch" in shapeRes) && Array.isArray(shapeRes.dropped) && shapeRes.dropped.length > 0;
+    const shapeLang =
+      shapeRes !== undefined && "batch" in shapeRes && shapeRes.batch === true
+        ? extractBatchLanguage(shapeRes.results) ?? lang
+        : shapeRes !== undefined && !("batch" in shapeRes)
+          ? shapeRes.languageId ?? lang
+          : lang;
+    await emitRecordedOutcome("shape", outcome, json, {
+      target: typeNames.join(", "),
+      batchCount: typeNames.length,
+      languageId: shapeLang,
+      truncated: shapeTruncated,
+    });
     return;
   }
 
@@ -366,6 +680,7 @@ async function main(): Promise<void> {
     let target: string | undefined;
     let usages = false;
     let reach = false;
+    let noTests = false;
     let maxCallers = DEFAULT_MAX_CALLERS;
     let root: string | undefined;
     let waitReadyMs = 45_000;
@@ -388,6 +703,10 @@ async function main(): Promise<void> {
         reach = true;
         continue;
       }
+      if (arg === "--no-tests") {
+        noTests = true;
+        continue;
+      }
       if (arg === "--no-wait") {
         noWait = true;
         continue;
@@ -395,20 +714,20 @@ async function main(): Promise<void> {
       const opt = parseValueOption(rest, i, ["--max-callers", "--wait-ready", "--root"]);
       if (opt !== undefined) {
         if ("error" in opt) {
-          emitUsageError("callers", opt.error, json);
+          await emitUsageError("callers", opt.error, json, rest, root, target);
           return;
         }
         if (opt.flag === "--max-callers") {
           const parsed = parsePositiveInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("callers", "--max-callers must be a positive integer", json);
+            await emitUsageError("callers", "--max-callers must be a positive integer", json, rest, root, target);
             return;
           }
           maxCallers = parsed;
         } else if (opt.flag === "--wait-ready") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("callers", "--wait-ready must be a non-negative integer", json);
+            await emitUsageError("callers", "--wait-ready must be a non-negative integer", json, rest, root, target);
             return;
           }
           waitReadyMs = parsed;
@@ -419,19 +738,19 @@ async function main(): Promise<void> {
         continue;
       }
       if (arg.startsWith("-")) {
-        emitUsageError("callers", `unknown option ${arg}`, json);
+        await emitUsageError("callers", `unknown option ${arg}`, json, rest, root, target);
         return;
       }
       if (target === undefined) {
         target = arg;
         continue;
       }
-      emitUsageError("callers", `unexpected argument ${arg}`, json);
+      await emitUsageError("callers", `unexpected argument ${arg}`, json, rest, root, target);
       return;
     }
 
     if (target === undefined || target.trim().length === 0) {
-      emitUsageError("callers", "callers needs a target (<file>::<symbol> or <file>:<line>)", json);
+      await emitUsageError("callers", "callers needs a target (<file>::<symbol> or <file>:<line>)", json, rest, root, target);
       return;
     }
 
@@ -439,18 +758,20 @@ async function main(): Promise<void> {
       target,
       usages,
       reach,
+      noTests,
       maxCallers,
       ...(root !== undefined ? { root } : {}),
       waitReadyMs,
       noWait,
       processStartMs: PROCESS_START_MS,
     });
-    if (json) {
-      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
-    } else {
-      process.stdout.write(`${outcome.text}\n`);
-    }
-    process.exitCode = outcome.exitCode;
+    const callersRes = outcome.envelope.result as CallersResult | undefined;
+    await emitRecordedOutcome("callers", outcome, json, {
+      target: relativizeTargetSpec(target, outcome.envelope.meta.workspaceRoot, root),
+      batchCount: 1,
+      languageId: callersRes?.languageId,
+      truncated: callersRes?.truncated === true,
+    });
     return;
   }
 
@@ -458,7 +779,9 @@ async function main(): Promise<void> {
     const files: string[] = [];
     let exportedOnly = false;
     let depth = DEFAULT_OUTLINE_DEPTH;
+    let depthSpecified = false;
     let budget = DEFAULT_OUTLINE_BUDGET;
+    let budgetSpecified = false;
     let root: string | undefined;
     let waitReadyMs = 45_000;
     let noWait = false;
@@ -483,27 +806,29 @@ async function main(): Promise<void> {
       const opt = parseValueOption(rest, i, ["--depth", "--budget", "--root", "--wait-ready"]);
       if (opt !== undefined) {
         if ("error" in opt) {
-          emitUsageError("outline", opt.error, json);
+          await emitUsageError("outline", opt.error, json, rest, root, files[0]);
           return;
         }
         if (opt.flag === "--depth") {
           const parsed = parsePositiveInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("outline", "--depth must be a positive integer", json);
+            await emitUsageError("outline", "--depth must be a positive integer", json, rest, root, files[0]);
             return;
           }
           depth = parsed;
+          depthSpecified = true;
         } else if (opt.flag === "--budget") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("outline", "--budget must be a non-negative integer", json);
+            await emitUsageError("outline", "--budget must be a non-negative integer", json, rest, root, files[0]);
             return;
           }
           budget = parsed;
+          budgetSpecified = true;
         } else if (opt.flag === "--wait-ready") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("outline", "--wait-ready must be a non-negative integer", json);
+            await emitUsageError("outline", "--wait-ready must be a non-negative integer", json, rest, root, files[0]);
             return;
           }
           waitReadyMs = parsed;
@@ -514,18 +839,18 @@ async function main(): Promise<void> {
         continue;
       }
       if (arg.startsWith("-")) {
-        emitUsageError("outline", `unknown option ${arg}`, json);
+        await emitUsageError("outline", `unknown option ${arg}`, json, rest, root, files[0]);
         return;
       }
       if (arg.trim().length === 0) {
-        emitUsageError("outline", "outline file path must not be empty", json);
+        await emitUsageError("outline", "outline file path must not be empty", json, rest, root, files[0]);
         return;
       }
       files.push(arg);
     }
 
     if (files.length === 0) {
-      emitUsageError("outline", "outline needs at least one file argument", json);
+      await emitUsageError("outline", "outline needs at least one file argument", json, rest, root, files[0]);
       return;
     }
 
@@ -533,18 +858,31 @@ async function main(): Promise<void> {
       files,
       exportedOnly,
       depth,
+      depthSpecified,
       budget,
+      budgetSpecified,
       ...(root !== undefined ? { root } : {}),
       waitReadyMs,
       noWait,
       processStartMs: PROCESS_START_MS,
     });
-    if (json) {
-      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
-    } else {
-      process.stdout.write(`${outcome.text}\n`);
-    }
-    process.exitCode = outcome.exitCode;
+    const outlineRes = outcome.envelope.result as OutlineResult | BatchOutlineResult | undefined;
+    const outlineTruncated =
+      outlineRes !== undefined && "batch" in outlineRes && outlineRes.batch === true
+        ? outlineRes.results.some((item) => item.ok && item.result?.truncated === true)
+        : outlineRes !== undefined && !("batch" in outlineRes) && outlineRes.truncated === true;
+    const outlineLang =
+      outlineRes !== undefined && "batch" in outlineRes && outlineRes.batch === true
+        ? extractBatchLanguage(outlineRes.results)
+        : outlineRes !== undefined && !("batch" in outlineRes)
+          ? outlineRes.languageId
+          : undefined;
+    await emitRecordedOutcome("outline", outcome, json, {
+      target: files.map((f) => relativizePath(f, outcome.envelope.meta.workspaceRoot, root)).join(", "),
+      batchCount: files.length,
+      languageId: outlineLang,
+      truncated: outlineTruncated,
+    });
     return;
   }
 
@@ -576,20 +914,20 @@ async function main(): Promise<void> {
       const opt = parseValueOption(rest, i, ["--max-lines", "--root", "--wait-ready"]);
       if (opt !== undefined) {
         if ("error" in opt) {
-          emitUsageError("body", opt.error, json);
+          await emitUsageError("body", opt.error, json, rest, root, targets[0]);
           return;
         }
         if (opt.flag === "--max-lines") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("body", "--max-lines must be a non-negative integer", json);
+            await emitUsageError("body", "--max-lines must be a non-negative integer", json, rest, root, targets[0]);
             return;
           }
           maxLines = parsed;
         } else if (opt.flag === "--wait-ready") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("body", "--wait-ready must be a non-negative integer", json);
+            await emitUsageError("body", "--wait-ready must be a non-negative integer", json, rest, root, targets[0]);
             return;
           }
           waitReadyMs = parsed;
@@ -600,18 +938,18 @@ async function main(): Promise<void> {
         continue;
       }
       if (arg.startsWith("-")) {
-        emitUsageError("body", `unknown option ${arg}`, json);
+        await emitUsageError("body", `unknown option ${arg}`, json, rest, root, targets[0]);
         return;
       }
       if (arg.trim().length === 0) {
-        emitUsageError("body", "body target must not be empty", json);
+        await emitUsageError("body", "body target must not be empty", json, rest, root, targets[0]);
         return;
       }
       targets.push(arg);
     }
 
     if (targets.length === 0) {
-      emitUsageError("body", "body needs at least one target (<file>::<symbol> or <file>:<line>)", json);
+      await emitUsageError("body", "body needs at least one target (<file>::<symbol> or <file>:<line>)", json, rest, root, targets[0]);
       return;
     }
 
@@ -624,12 +962,23 @@ async function main(): Promise<void> {
       noWait,
       processStartMs: PROCESS_START_MS,
     });
-    if (json) {
-      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
-    } else {
-      process.stdout.write(`${outcome.text}\n`);
-    }
-    process.exitCode = outcome.exitCode;
+    const bodyRes = outcome.envelope.result as BodyResult | BatchBodyResult | undefined;
+    const bodyTruncated =
+      bodyRes !== undefined && "batch" in bodyRes && bodyRes.batch === true
+        ? bodyRes.results.some((item) => item.ok && item.result?.truncated === true)
+        : bodyRes !== undefined && !("batch" in bodyRes) && bodyRes.truncated === true;
+    const bodyLang =
+      bodyRes !== undefined && "batch" in bodyRes && bodyRes.batch === true
+        ? extractBatchLanguage(bodyRes.results)
+        : bodyRes !== undefined && !("batch" in bodyRes)
+          ? bodyRes.languageId
+          : undefined;
+    await emitRecordedOutcome("body", outcome, json, {
+      target: targets.map((t) => relativizeTargetSpec(t, outcome.envelope.meta.workspaceRoot, root)).join(", "),
+      batchCount: targets.length,
+      languageId: bodyLang,
+      truncated: bodyTruncated,
+    });
     return;
   }
 
@@ -642,6 +991,7 @@ async function main(): Promise<void> {
     let noShapes = false;
     let noReach = false;
     let noCallers = false;
+    let noTests = false;
     let usages = false;
     let root: string | undefined;
     let waitReadyMs = 45_000;
@@ -668,6 +1018,10 @@ async function main(): Promise<void> {
         noCallers = true;
         continue;
       }
+      if (arg === "--no-tests") {
+        noTests = true;
+        continue;
+      }
       if (arg === "--usages") {
         usages = true;
         continue;
@@ -686,41 +1040,41 @@ async function main(): Promise<void> {
       ]);
       if (opt !== undefined) {
         if ("error" in opt) {
-          emitUsageError("pack", opt.error, json);
+          await emitUsageError("pack", opt.error, json, rest, root, target);
           return;
         }
         if (opt.flag === "--budget") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("pack", "--budget must be a non-negative integer", json);
+            await emitUsageError("pack", "--budget must be a non-negative integer", json, rest, root, target);
             return;
           }
           budget = parsed;
         } else if (opt.flag === "--max-types") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("pack", "--max-types must be a non-negative integer", json);
+            await emitUsageError("pack", "--max-types must be a non-negative integer", json, rest, root, target);
             return;
           }
           maxTypes = parsed;
         } else if (opt.flag === "--max-lines") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("pack", "--max-lines must be a non-negative integer", json);
+            await emitUsageError("pack", "--max-lines must be a non-negative integer", json, rest, root, target);
             return;
           }
           maxLines = parsed;
         } else if (opt.flag === "--max-callers") {
           const parsed = parsePositiveInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("pack", "--max-callers must be a positive integer", json);
+            await emitUsageError("pack", "--max-callers must be a positive integer", json, rest, root, target);
             return;
           }
           maxCallers = parsed;
         } else if (opt.flag === "--wait-ready") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
-            emitUsageError("pack", "--wait-ready must be a non-negative integer", json);
+            await emitUsageError("pack", "--wait-ready must be a non-negative integer", json, rest, root, target);
             return;
           }
           waitReadyMs = parsed;
@@ -731,23 +1085,27 @@ async function main(): Promise<void> {
         continue;
       }
       if (arg.startsWith("-")) {
-        emitUsageError("pack", `unknown option ${arg}`, json);
+        await emitUsageError("pack", `unknown option ${arg}`, json, rest, root, target);
         return;
       }
       if (target === undefined) {
         target = arg;
         continue;
       }
-      emitUsageError("pack", `unexpected argument ${arg}`, json);
+      await emitUsageError("pack", `unexpected argument ${arg}`, json, rest, root, target);
       return;
     }
 
     if (usages && noCallers) {
-      emitUsageError("pack", "--usages cannot be combined with --no-callers", json);
+      await emitUsageError("pack", "--usages cannot be combined with --no-callers", json, rest, root, target);
+      return;
+    }
+    if (noTests && noCallers) {
+      await emitUsageError("pack", "--no-tests cannot be combined with --no-callers", json, rest, root, target);
       return;
     }
     if (target === undefined || target.trim().length === 0) {
-      emitUsageError("pack", "pack needs a target (<file>::<symbol> or <file>:<line>)", json);
+      await emitUsageError("pack", "pack needs a target (<file>::<symbol> or <file>:<line>)", json, rest, root, target);
       return;
     }
 
@@ -760,18 +1118,28 @@ async function main(): Promise<void> {
       noShapes,
       noReach,
       noCallers,
+      noTests,
       usages,
       ...(root !== undefined ? { root } : {}),
       waitReadyMs,
       noWait,
       processStartMs: PROCESS_START_MS,
     });
-    if (json) {
-      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
-    } else {
-      process.stdout.write(`${outcome.text}\n`);
-    }
-    process.exitCode = outcome.exitCode;
+    const packRes = outcome.envelope.result as PackResult | undefined;
+    const packTruncated =
+      packRes !== undefined &&
+      (packRes.body.truncated === true ||
+        packRes.callers?.truncated === true ||
+        packRes.budget.truncated === true ||
+        packRes.budget.dropped.some(
+          (d) => d.cause === "budget" || d.cause === "max-types" || d.cause === "truncated",
+        ));
+    await emitRecordedOutcome("pack", outcome, json, {
+      target: relativizeTargetSpec(target, outcome.envelope.meta.workspaceRoot, root),
+      batchCount: 1,
+      languageId: packRes?.body.languageId,
+      truncated: packTruncated,
+    });
     return;
   }
 
@@ -802,12 +1170,12 @@ async function main(): Promise<void> {
       const opt = parseValueOption(rest, i, ["--target", "--dir"]);
       if (opt !== undefined) {
         if ("error" in opt) {
-          emitUsageError("skill", opt.error, json);
+          await emitUsageError("skill", opt.error, json);
           return;
         }
         if (opt.flag === "--target") {
           if (opt.value !== "claude" && opt.value !== "agents" && opt.value !== "all") {
-            emitUsageError("skill", "--target must be one of: claude, agents, all", json);
+            await emitUsageError("skill", "--target must be one of: claude, agents, all", json);
             return;
           }
           target = opt.value;
@@ -818,16 +1186,16 @@ async function main(): Promise<void> {
         i = opt.nextIndex;
         continue;
       }
-      emitUsageError("skill", `unknown option ${arg}`, json);
+      await emitUsageError("skill", `unknown option ${arg}`, json);
       return;
     }
 
     if (pointer && install) {
-      emitUsageError("skill", "--pointer and --install cannot be used together", json);
+      await emitUsageError("skill", "--pointer and --install cannot be used together", json);
       return;
     }
     if (!install && (targetSpecified || dir !== undefined)) {
-      emitUsageError("skill", "--target and --dir require --install", json);
+      await emitUsageError("skill", "--target and --dir require --install", json);
       return;
     }
 
@@ -835,6 +1203,85 @@ async function main(): Promise<void> {
       mode: install ? "install" : pointer ? "pointer" : "print",
       target,
       ...(dir !== undefined ? { dir } : {}),
+      processStartMs: PROCESS_START_MS,
+    });
+    if (json) {
+      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
+    } else if (outcome.exitCode !== EXIT_OK) {
+      process.stderr.write(`${outcome.text}\n`);
+    } else {
+      process.stdout.write(`${outcome.text}\n`);
+    }
+    process.exitCode = outcome.exitCode;
+    return;
+  }
+
+  if (command === "stats") {
+    let root: string | undefined;
+    let actor: string | undefined;
+    let since: string | undefined;
+    let recent: number | undefined;
+    let reset = false;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
+      if (arg === "--json") {
+        continue;
+      }
+      if (arg === "--reset") {
+        reset = true;
+        continue;
+      }
+      const opt = parseValueOption(rest, i, ["--root", "--actor", "--since", "--recent"]);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          await emitUsageError("stats", opt.error, json);
+          return;
+        }
+        if (opt.flag === "--root") {
+          root = opt.value;
+        } else if (opt.flag === "--actor") {
+          const normalized = normalizeActorFilter(opt.value);
+          if (normalized === undefined) {
+            await emitUsageError("stats", "--actor must not be empty", json);
+            return;
+          }
+          actor = normalized;
+        } else if (opt.flag === "--since") {
+          if (parseSinceArg(opt.value) === null) {
+            await emitUsageError(
+              "stats",
+              `invalid --since value '${opt.value}'; expected duration (e.g. 30m, 2h, 90s, 1d) or ISO-8601 timestamp`,
+              json,
+            );
+            return;
+          }
+          since = opt.value;
+        } else {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            await emitUsageError("stats", "--recent must be a non-negative integer", json);
+            return;
+          }
+          recent = parsed;
+        }
+        i = opt.nextIndex;
+        continue;
+      }
+      await emitUsageError("stats", arg.startsWith("-") ? `unknown option ${arg}` : `unexpected argument ${arg}`, json);
+      return;
+    }
+
+    const outcome = await runStats({
+      ...(root !== undefined ? { root } : {}),
+      ...(actor !== undefined ? { actor } : {}),
+      ...(since !== undefined ? { since } : {}),
+      ...(recent !== undefined ? { recent } : {}),
+      reset,
       processStartMs: PROCESS_START_MS,
     });
     if (json) {

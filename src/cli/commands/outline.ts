@@ -10,6 +10,7 @@ import { languageForFile } from "../language";
 import {
   DEFAULT_OUTLINE_BUDGET,
   DEFAULT_OUTLINE_DEPTH,
+  formatOutlineCompactionFooter,
   renderOutlineSymbolLines,
   type OutlineOutcomeData,
   type OutlineResult,
@@ -31,6 +32,8 @@ export interface OutlineOptions {
   exportedOnly: boolean;
   depth: number;
   budget: number;
+  budgetSpecified?: boolean;
+  depthSpecified?: boolean;
   root?: string;
   waitReadyMs: number;
   noWait: boolean;
@@ -91,6 +94,9 @@ export function formatOutlineText(result: OutlineResult, workspaceRoot: string):
   const lines = [header];
   for (const sym of result.symbols) {
     lines.push(...renderOutlineSymbolLines(sym, 1));
+  }
+  if (result.compaction !== undefined) {
+    lines.push(formatOutlineCompactionFooter(result.compaction));
   }
   if (result.truncated && result.omittedCount > 0) {
     lines.push(`... (+${result.omittedCount} more symbols omitted by --budget)`);
@@ -277,6 +283,8 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
           exportedOnly: opts.exportedOnly,
           depth: opts.depth ?? DEFAULT_OUTLINE_DEPTH,
           budget: opts.budget ?? DEFAULT_OUTLINE_BUDGET,
+          ...(opts.budgetSpecified !== undefined ? { budgetSpecified: opts.budgetSpecified } : {}),
+          ...(opts.depthSpecified !== undefined ? { depthSpecified: opts.depthSpecified } : {}),
           waitReadyMs: opts.waitReadyMs,
           noWait: opts.noWait,
         },
@@ -416,6 +424,13 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
 
   try {
     await ensureDaemon(workspaceRoot);
+    let preErrorOverheadBytes = 0;
+    for (const slot of slots) {
+      if (slot !== undefined && !slot.ok) {
+        const err = slot.error ?? { code: "internal" as CliErrorCode, message: "outline failed" };
+        preErrorOverheadBytes += Buffer.byteLength(`${slot.file}: ${err.code}: ${err.message}`, "utf8");
+      }
+    }
     const reply = (await requestOnce(
       workspaceRoot,
       "outlineBatch",
@@ -426,9 +441,14 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
           languageId: p.languageId,
           projectRoot: p.projectRoot,
         })),
+        workspaceRoot,
+        totalBatchItems: opts.files.length,
+        extraOverheadBytes: preErrorOverheadBytes,
         exportedOnly: opts.exportedOnly,
         depth: opts.depth ?? DEFAULT_OUTLINE_DEPTH,
         budget: opts.budget ?? DEFAULT_OUTLINE_BUDGET,
+        ...(opts.budgetSpecified !== undefined ? { budgetSpecified: opts.budgetSpecified } : {}),
+        ...(opts.depthSpecified !== undefined ? { depthSpecified: opts.depthSpecified } : {}),
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
       },

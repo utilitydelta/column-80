@@ -9,14 +9,28 @@
 
 import type { ShapeResult } from "./shapeCore";
 import type { CallerEntry, CallersResult, ReachEntry, UsageWindowEntry } from "./callersCore";
-import type { OutlineResult, OutlineSymbol, OutlineSymbolKind } from "./outlineCore";
-import type { BodyResult } from "./bodyCore";
+import type { OutlineCompaction, OutlineCompactionStage, OutlineResult, OutlineSymbol, OutlineSymbolKind } from "./outlineCore";
+import type { BodyResult, BodyVariant } from "./bodyCore";
 import type { PackCallersSummary, PackDroppedItem, PackResult } from "./packCore";
+import type {
+  ActorStatBucket,
+  StatBucket,
+  StatEvent,
+  StatEventInput,
+  StatsDaemonMeta,
+  StatsQuery,
+  StatsResult,
+  StatsSnapshot,
+} from "./statsCore";
 
 export type {
+  ActorStatBucket,
   BodyResult,
+  BodyVariant,
   CallerEntry,
   CallersResult,
+  OutlineCompaction,
+  OutlineCompactionStage,
   OutlineResult,
   OutlineSymbol,
   OutlineSymbolKind,
@@ -24,6 +38,13 @@ export type {
   PackDroppedItem,
   PackResult,
   ReachEntry,
+  StatBucket,
+  StatEvent,
+  StatEventInput,
+  StatsDaemonMeta,
+  StatsQuery,
+  StatsResult,
+  StatsSnapshot,
   UsageWindowEntry,
 };
 
@@ -71,6 +92,7 @@ export type CliCommand =
   | "body"
   | "pack"
   | "skill"
+  | "stats"
   | "warm"
   | "status"
   | "stop";
@@ -182,6 +204,7 @@ export interface DaemonStatus {
   pid?: number;
   socketPath: string;
   uptimeMs?: number;
+  idleMs?: number;
   extractors?: ExtractorStatus[];
 }
 

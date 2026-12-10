@@ -93,7 +93,31 @@ function resolveTargetFilePath(rawFile: string, cwd: string, explicitRoot?: stri
 /** Format a single resolved `BodyResult` with 1-based line numbers for
  *  zero-re-read editing. */
 export function formatBodyText(result: BodyResult, workspaceRoot: string): string {
-  const loc = `${displayPath(result.file, workspaceRoot)}:${result.startLine}-${result.endLine}`;
+  const shownPath = displayPath(result.file, workspaceRoot);
+  if (result.variants !== undefined && result.variants.length > 1) {
+    const out = [
+      `${result.symbol} (${result.kind}, ${result.languageId}, ${result.variants.length} #[cfg] variants) in ${shownPath}`,
+    ];
+    for (const variant of result.variants) {
+      out.push(`--- ${variant.cfg} (${shownPath}:${variant.startLine}-${variant.endLine}) ---`);
+      const width = String(variant.endLine).length;
+      const bodyLines = variant.body.split("\n");
+      for (let i = 0; i < bodyLines.length; i++) {
+        const ln = String(variant.startLine + i).padStart(width, " ");
+        const line = bodyLines[i];
+        out.push(line.length === 0 ? `${ln} |` : `${ln} | ${line}`);
+      }
+      if (variant.truncated) {
+        const shown = variant.endLine - variant.startLine + 1;
+        out.push(
+          `... (truncated: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
+        );
+      }
+    }
+    return out.join("\n");
+  }
+
+  const loc = `${shownPath}:${result.startLine}-${result.endLine}`;
   const out = [`${result.symbol} (${result.kind}, ${result.languageId}) in ${loc}`];
   const width = String(result.endLine).length;
   const bodyLines = result.body.split("\n");

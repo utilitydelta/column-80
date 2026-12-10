@@ -826,7 +826,7 @@ test("buildBatchShapeOutcome handles partial success (exit 0) and all-failure (e
 
   const sections = partial.text.split("\n---\n");
   assert.strictEqual(sections.length, 3);
-  assert.ok(sections[0].startsWith("ValidA (typescript) in /ws/src/batch.ts:4"));
+  assert.ok(sections[0].startsWith("ValidA (typescript) in src/batch.ts:4"));
   assert.match(sections[1], /^MissingB: not-found: /);
   assert.match(sections[2], /^Config: ambiguous-symbol: .*\/ws\/src\/a\/types\.ts:3.*\/ws\/src\/b\/types\.ts:3/);
 

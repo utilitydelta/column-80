@@ -12,6 +12,7 @@ import { ensureDaemon, requestOnce } from "../daemonClient";
 import { languagesAtRoot, projectRootForFile, projectRootForLanguage } from "../projectPool";
 import { languageForFile } from "../language";
 import { formatCandidateSummary, type AmbiguousCandidate } from "../addressing";
+import { isInsideWorkspace } from "../callersCore";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import type { ShapeResult } from "../shapeCore";
 import type { BatchShapeItem, BatchShapeResult, CliEnvelope, CliErrorCode } from "../protocol";
@@ -41,13 +42,34 @@ export type DaemonBatchItem =
   | { typeName: string; status: "not-found" }
   | { typeName: string; status: "error"; message: string; errorCode?: string };
 
+function displayPath(absPath: string, workspaceRoot: string): string {
+  if (!path.isAbsolute(absPath)) {
+    return absPath;
+  }
+  const realFile = canonicalRoot(absPath);
+  const realRoot = canonicalRoot(workspaceRoot);
+  if (isInsideWorkspace(realFile, realRoot)) {
+    const rel = path.relative(realRoot, realFile);
+    if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join("/");
+    }
+  }
+  return realFile;
+}
+
 /** Format a single resolved `ShapeResult` in text mode with 1-based `:definedLine`. */
-export function formatShapeText(shape: ShapeResult): string {
-  const location =
+export function formatShapeText(shape: ShapeResult, workspaceRoot?: string): string {
+  const shownFile =
     shape.definedIn !== undefined
-      ? shape.definedLine !== undefined
-        ? `${shape.definedIn}:${shape.definedLine}`
+      ? workspaceRoot !== undefined
+        ? displayPath(shape.definedIn, workspaceRoot)
         : shape.definedIn
+      : undefined;
+  const location =
+    shownFile !== undefined
+      ? shape.definedLine !== undefined
+        ? `${shownFile}:${shape.definedLine}`
+        : shownFile
       : "?";
   return [
     `${shape.typeName} (${shape.languageId}) in ${location}`,
@@ -76,7 +98,7 @@ export function buildBatchShapeOutcome(params: {
   for (const raw of rawItems) {
     if (raw.status === "ok") {
       items.push({ typeName: raw.typeName, ok: true, result: raw.shape });
-      textSections.push(formatShapeText(raw.shape));
+      textSections.push(formatShapeText(raw.shape, workspaceRoot));
     } else if (raw.status === "ambiguous") {
       const candidates = Array.isArray(raw.candidates) ? raw.candidates : [];
       const summary = formatCandidateSummary(candidates);
@@ -460,7 +482,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
       );
     }
     const shape = result as ShapeResult;
-    const text = formatShapeText(shape);
+    const text = formatShapeText(shape, workspaceRoot);
     return {
       exitCode: EXIT_OK,
       text,

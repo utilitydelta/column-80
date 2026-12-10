@@ -9,18 +9,21 @@ import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
 import { randomUUID } from "crypto";
+import { StringDecoder } from "string_decoder";
 import { fileURLToPath, pathToFileURL } from "url";
 import { canonicalRoot, lockPathFor, socketPathFor } from "./paths";
 import { languagesAtRoot, projectRootForFile, ProjectPool } from "./projectPool";
 import { DiskSync } from "./diskSync";
 import { languageForFile } from "./language";
 import type { CallableSpec } from "./addressing";
-import { DEFAULT_MAX_CALLERS } from "./callersCore";
+import { DEFAULT_MAX_CALLERS, isInsideWorkspace } from "./callersCore";
 import { DEFAULT_SHAPE_BUDGET } from "./shapeCore";
 import {
   DEFAULT_OUTLINE_BUDGET,
   DEFAULT_OUTLINE_DEPTH,
+  allocateBatchOutlineBudgets,
   outlineWithExtractor,
+  type OutlineResult,
 } from "./outlineCore";
 import {
   DEFAULT_BODY_MAX_LINES,
@@ -35,6 +38,7 @@ import {
   type PackHandle,
 } from "./packCore";
 import type { RemediateParams } from "./remediateCore";
+import { RECORDED_COMMANDS, SessionStatsLog, type StatEventInput, type StatsQuery } from "./statsCore";
 import type {
   DaemonRequest,
   DaemonResponse,
@@ -43,16 +47,27 @@ import type {
   WarmEntry,
 } from "./protocol";
 
+const DEFAULT_IDLE_MS = 1_800_000;
+// Node.js `setTimeout` clamps delays above signed 32-bit max to 1ms.
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const repoRoot = canonicalRoot(process.argv[2] ?? process.cwd());
 const socketPath = socketPathFor(repoRoot);
 const lockPath = lockPathFor(repoRoot);
-const idleMs = positiveInt(process.env.C80_IDLE_MS, 900_000);
+const idleMs = positiveInt(process.env.C80_IDLE_MS, DEFAULT_IDLE_MS);
 const startedAt = Date.now();
+const statsLog = new SessionStatsLog(undefined, startedAt);
 const ownerToken = randomUUID();
 
 function positiveInt(raw: string | undefined, fallback: number): number {
-  const value = raw !== undefined ? Number(raw) : NaN;
-  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+  if (raw === undefined) {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return fallback;
+  }
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) && value >= 1 && value <= MAX_TIMEOUT_MS ? value : fallback;
 }
 
 function log(line: string): void {
@@ -342,6 +357,7 @@ async function statusResult(): Promise<DaemonStatus> {
     pid: process.pid,
     socketPath,
     uptimeMs: Date.now() - startedAt,
+    idleMs,
     extractors: await pool.status(),
   };
 }
@@ -511,6 +527,43 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       return { pong: true, pid: process.pid, uptimeMs: Date.now() - startedAt };
     case "status":
       return await statusResult();
+    case "recordStat": {
+      const raw = request.params;
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+        const err = new Error("recordStat requires a JSON object payload") as Error & { code: string };
+        err.code = "bad-request";
+        throw err;
+      }
+      const cmd = (raw as Record<string, unknown>).command;
+      if (typeof cmd !== "string" || !RECORDED_COMMANDS.has(cmd)) {
+        const err = new Error(
+          `recordStat command must be one of: ${[...RECORDED_COMMANDS].join(", ")}`,
+        ) as Error & { code: string };
+        err.code = "bad-request";
+        throw err;
+      }
+      const recorded = statsLog.record(raw as StatEventInput);
+      return { recorded: true, ts: recorded.ts };
+    }
+    case "stats": {
+      const query: StatsQuery = {};
+      if (typeof params.actor === "string") {
+        query.actor = params.actor;
+      }
+      if (typeof params.sinceMs === "number" && Number.isFinite(params.sinceMs)) {
+        query.sinceMs = params.sinceMs;
+      }
+      if (typeof params.recent === "number" && Number.isInteger(params.recent) && params.recent > 0) {
+        query.recent = params.recent;
+      }
+      const meta = {
+        running: true,
+        pid: process.pid,
+        socketPath,
+        uptimeMs: Date.now() - startedAt,
+      };
+      return params.reset === true ? statsLog.reset(query, Date.now(), meta) : statsLog.snapshot(query, meta);
+    }
     case "warm":
       return await warmResult(params);
     case "stop":
@@ -805,6 +858,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           target: rawTarget as CallableSpec,
           usages: params.usages === true,
           reach: params.reach === true,
+          noTests: params.noTests === true,
           maxCallers:
             typeof params.maxCallers === "number" && Number.isInteger(params.maxCallers) && params.maxCallers >= 1
               ? params.maxCallers
@@ -842,6 +896,9 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
           ? params.budget
           : DEFAULT_OUTLINE_BUDGET;
+      const budgetSpecified =
+        typeof params.budgetSpecified === "boolean" ? params.budgetSpecified : budget !== DEFAULT_OUTLINE_BUDGET;
+      const depthSpecified = params.depthSpecified === true;
       return await pool.withRead(projectRoot, languageId, async (handle) =>
         outlineWithExtractor(handle, {
           file,
@@ -849,6 +906,8 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           exportedOnly,
           depth,
           budget,
+          budgetSpecified,
+          depthSpecified,
         }),
       );
     }
@@ -866,9 +925,23 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
           ? params.budget
           : DEFAULT_OUTLINE_BUDGET;
+      const budgetSpecified =
+        typeof params.budgetSpecified === "boolean" ? params.budgetSpecified : budget !== DEFAULT_OUTLINE_BUDGET;
+      const depthSpecified = params.depthSpecified === true;
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const totalBatchItems =
+        typeof params.totalBatchItems === "number" &&
+        Number.isInteger(params.totalBatchItems) &&
+        params.totalBatchItems >= rawItems.length
+          ? params.totalBatchItems
+          : rawItems.length;
+      const extraOverheadBytes =
+        typeof params.extraOverheadBytes === "number" && params.extraOverheadBytes > 0
+          ? Math.floor(params.extraOverheadBytes)
+          : 0;
 
       type OutlineBatchReplyItem =
-        | { file: string; status: "ok"; result: unknown }
+        | { file: string; status: "ok"; result: OutlineResult }
         | { file: string; status: "not-found"; message: string }
         | { file: string; status: "unsupported-language"; message: string }
         | { file: string; status: "warming"; languageId: string; projectRoot: string; message: string }
@@ -974,12 +1047,15 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           await pool.withRead(projectRoot, languageId, async (handle) => {
             for (const item of group) {
               try {
+                // Fetch full uncompacted symbols per file first when a shared
+                // batch budget is active so water-filling can roll leftover
+                // budget from small files forward to larger ones.
                 const outcome = await outlineWithExtractor(handle, {
                   file: item.file,
                   languageId: item.languageId,
                   exportedOnly,
                   depth,
-                  budget,
+                  budget: 0,
                 });
                 if (outcome.status === "ok") {
                   results[item.index] = { file: item.rawFile, status: "ok", result: outcome.result };
@@ -1009,6 +1085,48 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                 ...(errorCode !== undefined ? { errorCode } : {}),
               };
             }
+          }
+        }
+      }
+
+      if (budget > 0) {
+        const okIndices: number[] = [];
+        const okResults: OutlineResult[] = [];
+        const okHeaders: string[] = [];
+        let daemonErrorBytes = extraOverheadBytes;
+        for (let i = 0; i < results.length; i++) {
+          const item = results[i];
+          if (item !== undefined && item.status === "ok") {
+            okIndices.push(i);
+            okResults.push(item.result);
+            const realFile = canonicalRoot(item.result.file);
+            let shown = realFile;
+            if (isInsideWorkspace(realFile, workspaceRoot)) {
+              const rel = path.relative(workspaceRoot, realFile);
+              if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+                shown = rel.split(path.sep).join("/");
+              }
+            }
+            okHeaders.push(`${shown} (${item.result.languageId}, ${item.result.totalLines} lines)`);
+          } else if (item !== undefined) {
+            daemonErrorBytes += Buffer.byteLength(`${item.file}: ${item.status}: ${item.message}`, "utf8");
+          }
+        }
+        const budgeted = allocateBatchOutlineBudgets({
+          results: okResults,
+          headerTexts: okHeaders,
+          budget,
+          budgetSpecified,
+          depth,
+          depthSpecified,
+          totalBatchItems,
+          extraOverheadBytes: daemonErrorBytes,
+        });
+        for (let k = 0; k < okIndices.length; k++) {
+          const idx = okIndices[k];
+          const cur = results[idx];
+          if (cur !== undefined && cur.status === "ok") {
+            results[idx] = { file: cur.file, status: "ok", result: budgeted[k] };
           }
         }
       }
@@ -1272,6 +1390,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       const noShapes = params.noShapes === true;
       const noReach = params.noReach === true;
       const noCallers = params.noCallers === true;
+      const noTests = params.noTests === true && !noCallers;
       const usages = params.usages === true && !noCallers;
       const packOpts = {
         file,
@@ -1286,6 +1405,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         noShapes,
         noReach,
         noCallers,
+        noTests,
         usages,
       };
       if (languageId !== "csharp") {
@@ -1377,6 +1497,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
 function handleConnection(socket: net.Socket): void {
   connections += 1;
   touchIdle();
+  const decoder = new StringDecoder("utf8");
   let buffer = "";
 
   const send = (response: DaemonResponse): void => {
@@ -1389,13 +1510,39 @@ function handleConnection(socket: net.Socket): void {
     if (line.trim().length === 0) {
       return;
     }
-    let request: DaemonRequest;
+    let parsed: unknown;
     try {
-      request = JSON.parse(line) as DaemonRequest;
+      parsed = JSON.parse(line);
     } catch {
       send({ id: -1, ok: false, error: { code: "bad-request", message: "invalid JSON" } });
       return;
     }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      send({
+        id: -1,
+        ok: false,
+        error: { code: "bad-request", message: "request must be a JSON object" },
+      });
+      return;
+    }
+    const raw = parsed as Record<string, unknown>;
+    const id: number | string =
+      (typeof raw.id === "number" && Number.isFinite(raw.id)) || typeof raw.id === "string"
+        ? raw.id
+        : -1;
+    if (typeof raw.method !== "string" || raw.method.length === 0) {
+      send({
+        id,
+        ok: false,
+        error: { code: "bad-request", message: "request method must be a non-empty string" },
+      });
+      return;
+    }
+    const request: DaemonRequest = {
+      id,
+      method: raw.method,
+      ...(raw.params !== undefined ? { params: raw.params } : {}),
+    };
     touchIdle();
     void dispatch(request)
       .then((result) => {
@@ -1420,8 +1567,7 @@ function handleConnection(socket: net.Socket): void {
       });
   };
 
-  socket.on("data", (chunk) => {
-    buffer += chunk.toString("utf8");
+  const drainBuffer = (): void => {
     for (;;) {
       const newline = buffer.indexOf("\n");
       if (newline < 0) {
@@ -1431,6 +1577,15 @@ function handleConnection(socket: net.Socket): void {
       buffer = buffer.slice(newline + 1);
       handleLine(line);
     }
+  };
+
+  socket.on("data", (chunk) => {
+    buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+    drainBuffer();
+  });
+  socket.on("end", () => {
+    buffer += decoder.end();
+    drainBuffer();
   });
   socket.on("error", () => {
     // A client that vanished owes nothing.

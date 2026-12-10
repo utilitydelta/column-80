@@ -350,7 +350,15 @@ function assertShapeResultFields(r, opts) {
 
 function assertTextHeader(stdout, r, label) {
   const firstLine = (stdout || "").split(/\r?\n/).find((l) => l.trim().length > 0) || "";
-  const expectedHeader = `${r.typeName} (${r.languageId}) in ${r.definedIn}:${r.definedLine}`;
+  const realFile = fs.realpathSync(r.definedIn);
+  let shownPath = r.definedIn;
+  for (const sb of activeSandboxes) {
+    if (realFile === sb.ws || realFile.startsWith(`${sb.ws}${path.sep}`)) {
+      shownPath = path.relative(sb.ws, realFile).split(path.sep).join("/");
+      break;
+    }
+  }
+  const expectedHeader = `${r.typeName} (${r.languageId}) in ${shownPath}:${r.definedLine}`;
   assert.strictEqual(
     firstLine.trim(),
     expectedHeader,
@@ -825,9 +833,8 @@ test("Phase 1 [TypeScript]: definedLine, literal-union/primitive aliases, --file
         0,
         `batch text partial miss must exit 0; stdout=${batchText.stdout} stderr=${batchText.stderr}`
       );
-      const batchFileAbs = fs.realpathSync(path.join(sb.ws, "src/batch.ts"));
-      const headerA = `ValidA (typescript) in ${batchFileAbs}:${lineValidA}`;
-      const headerC = `ValidC (typescript) in ${batchFileAbs}:${lineValidC}`;
+      const headerA = `ValidA (typescript) in src/batch.ts:${lineValidA}`;
+      const headerC = `ValidC (typescript) in src/batch.ts:${lineValidC}`;
       assert.ok(
         batchText.stdout.includes("\n---\n"),
         `batch text mode must separate entries with "\\n---\\n"; got:\n${batchText.stdout}`

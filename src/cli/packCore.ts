@@ -53,10 +53,10 @@ import {
   type ShapeResult,
 } from "./shapeCore";
 
-export const DEFAULT_PACK_BUDGET = 12_000;
+export const DEFAULT_PACK_BUDGET = 2_000;
 export const DEFAULT_PACK_MAX_TYPES = contextBoundsFor("frontier").rootCap;
 export const DEFAULT_PACK_MAX_LINES = 0;
-export const DEFAULT_PACK_MAX_CALLERS = 50;
+export const DEFAULT_PACK_MAX_CALLERS = 15;
 
 export interface PackDroppedItem {
   section: "shape" | "reach" | "callers" | "usages";
@@ -69,6 +69,7 @@ export interface PackCallersSummary {
   provenZero: boolean;
   unverifiedReason?: string;
   truncated: boolean;
+  filteredTestCount?: number;
   entries: CallerEntry[];
   usages?: UsageWindowEntry[];
 }
@@ -107,6 +108,7 @@ export interface PackParams {
   noShapes: boolean;
   noReach: boolean;
   noCallers: boolean;
+  noTests?: boolean;
   usages: boolean;
   restoreHealth?: CSharpRestoreHealth;
 }
@@ -1330,6 +1332,7 @@ export async function packWithExtractor(
         usages: params.usages && !params.noCallers,
         reach: !params.noReach,
         maxCallers,
+        ...(params.noTests === true && !params.noCallers ? { noTests: true } : {}),
         skipCallers: params.noCallers,
         ...(params.restoreHealth !== undefined ? { restoreHealth: params.restoreHealth } : {}),
       });
@@ -1416,6 +1419,9 @@ export async function packWithExtractor(
           provenZero: callersDroppedByBudget > 0 ? false : callersData.provenZero,
           ...(callersData.unverifiedReason !== undefined ? { unverifiedReason: callersData.unverifiedReason } : {}),
           truncated: callersTruncated,
+          ...(callersData.filteredTestCount !== undefined && callersData.filteredTestCount > 0
+            ? { filteredTestCount: callersData.filteredTestCount }
+            : {}),
           entries: keptCallers,
           ...(keptUsages !== undefined ? { usages: keptUsages } : {}),
         };

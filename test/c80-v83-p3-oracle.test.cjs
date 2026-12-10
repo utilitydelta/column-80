@@ -35,8 +35,8 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 
-const EXPECTED_VERSION = "0.2.0";
-const FRONTIER_PACK_BUDGET = 12000;
+const EXPECTED_VERSION = "0.3.0";
+const FRONTIER_PACK_BUDGET = 2000;
 
 const REPO_ROOT = fs.realpathSync(path.resolve(__dirname, ".."));
 const C80_BIN = path.join(REPO_ROOT, "dist", "c80.cjs");

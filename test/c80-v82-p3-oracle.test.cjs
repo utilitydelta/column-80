@@ -700,9 +700,10 @@ test("dogfood [column-80 / TypeScript]: shape DropCause, batch shape, callers wa
       const firstLine = (textRes.stdout || "")
         .split(/\r?\n/)
         .find((line) => line.trim().length > 0) || "";
+      const expectedShownPath = path.relative(REPO_ROOT, fs.realpathSync(dropCauseDefinedIn)).split(path.sep).join("/");
       assert.ok(
-        firstLine.includes(`${dropCauseDefinedIn}:${expectedDropCauseLine}`),
-        `DropCause text header must render <definedIn>:<definedLine> (${dropCauseDefinedIn}:${expectedDropCauseLine}); got header: ${JSON.stringify(firstLine)}`
+        firstLine.includes(`${expectedShownPath}:${expectedDropCauseLine}`),
+        `DropCause text header must render workspace-relative <definedIn>:<definedLine> (${expectedShownPath}:${expectedDropCauseLine}); got header: ${JSON.stringify(firstLine)}`
       );
       for (const variant of expectedDropCauseVariants) {
         assert.match(

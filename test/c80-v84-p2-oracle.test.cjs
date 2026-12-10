@@ -1592,8 +1592,8 @@ test("Phase 2 [C# shape]: bare, generic, nested, namespace-qualified, multi-TFM 
       const firstLine = textRes.stdout.split(/\r?\n/).find((l) => l.trim().length > 0) || "";
       assert.strictEqual(
         firstLine.trim(),
-        `${r.typeName} (csharp) in ${r.definedIn}:${r.definedLine}`,
-        `text header must preserve "\${typeName} (csharp) in \${definedIn}:\${definedLine}"; got ${JSON.stringify(firstLine)}`
+        `${r.typeName} (csharp) in src/Demo/KvCore.cs:${r.definedLine}`,
+        `text header must render workspace-relative "\${typeName} (csharp) in src/Demo/KvCore.cs:\${definedLine}"; got ${JSON.stringify(firstLine)}`
       );
     });
 
@@ -3398,9 +3398,9 @@ test("Phase 2 [C# pack & unrestored NuGet warnings]: body, mined shapes, reach w
       assert.strictEqual(r.callers.entries.length, 1);
       assert.strictEqual(r.callers.entries[0].line, fx.lines.driverSubmitCallInRun);
 
-      // Frontier defaults: budget 12000, unlimited body
+      // Shell-safe defaults: budget 2000, unlimited body
       assert.ok(r.budget && typeof r.budget === "object", "pack must include budget");
-      assert.strictEqual(r.budget.limitTokens, 12000, `frontier pack default budget must be 12000, got ${r.budget.limitTokens}`);
+      assert.strictEqual(r.budget.limitTokens, 2000, `pack default budget must be 2000, got ${r.budget.limitTokens}`);
       assert.ok(Number.isInteger(r.budget.usedTokens) && r.budget.usedTokens > 0);
       assert.strictEqual(typeof r.budget.truncated, "boolean");
       assert.ok(Array.isArray(r.budget.dropped));
@@ -3898,7 +3898,7 @@ test("Phase 2 [Live Roslyn sanity]: real Roslyn end-to-end shape, outline, body,
     assert.strictEqual(packRes.status, 0, `live pack Driver.Run failed: ${packRes.stdout} ${packRes.stderr}`);
     assert.strictEqual(packRes.json.result.languageId, "csharp");
     assert.strictEqual(packRes.json.result.callers.provenZero, false);
-    assert.strictEqual(packRes.json.result.budget.limitTokens, 12000);
+    assert.strictEqual(packRes.json.result.budget.limitTokens, 2000);
     assert.ok(Array.isArray(packRes.json.result.shapes) && packRes.json.result.shapes.length >= 1, "live pack should resolve mined shapes");
 
     // 8. Stop daemon & verify clean reap + zero leftover cs-lsp-log-* dirs

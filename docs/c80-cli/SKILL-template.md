@@ -1,83 +1,77 @@
 ---
 name: c80
-description: Local semantic navigation (`c80 outline`, `c80 body`, `c80 pack`), bounded cross-file type shapes (`c80 shape`), call-hierarchy callers (`c80 callers`), and compiler-directed verification (`c80 verify`) backed by the local `c80d` language-server daemon.
+description: Local semantic navigation (`c80 outline`, `c80 body`, `c80 pack`), bounded cross-file type shapes (`c80 shape`), call-hierarchy callers (`c80 callers`), compiler-directed verification (`c80 verify`), and in-memory session stats (`c80 stats`) backed by the local `c80d` language-server daemon.
 ---
 
 # `c80` Local Semantic Tooling
 
-Reading a 1,500-line file just to orient yourself, grab one function, or check struct fields, derives, imports, or callers burns context window and causes compile retries. `c80` queries the project's real language servers through a warm local daemon (`c80d`) across Rust, Go, TypeScript/JavaScript, and Python (plus zero-LSP `c80 verify` for C#).
+Reading a 1,500-line file just to orient yourself, grab one function, or check struct fields, derives, imports, or callers burns context window and causes compile retries. `c80` queries real language servers through a warm local daemon (`c80d`) across Rust, Go, TypeScript/JavaScript, Python, and C# (Roslyn) with zero VS Code dependency and zero telemetry.
 
 Copy this template to `.claude/skills/c80/SKILL.md` or `.agents/skills/c80/SKILL.md`, and pair it with the 2-line pointer block at the end of this file.
 
 ## `c80 outline`: File Structural Skeleton
 
-Orient in unfamiliar files before calling full-file `read`.
+Orient in unfamiliar files before calling full-file `read`. Start with `--exported --depth 1` on large modules.
 
 ```bash
-# Single file (unlimited default, depth 2)
-c80 outline <file> [--exported] [--depth <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
-c80 outline src/cli/shapeCore.ts --exported
-c80 outline src/attributes.rs --depth 1
-
-# Multi-file batch (one miss never aborts remaining files)
-c80 outline <file...> [--exported] [--depth <n>] [--budget <tokens>] [--json]
-c80 outline src/lib.rs src/attributes.rs --exported
+c80 outline <file...> [--exported] [--depth <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+c80 outline src/cli/shapeCore.ts --exported --depth 1
+c80 outline src/attributes.rs --budget 0
+c80 outline src/lib.rs src/attributes.rs --exported --depth 1
 ```
 
 Flags and guarantees:
 
-- `--depth <n>`: symbol nesting depth (default `2`: top-level items plus direct members; `1`: top-level only).
-- `--budget <tokens>`: token cap (default `0`, unlimited). When `> 0`, drops trailing top-level symbols whole without splitting mid-symbol and reports `truncated: true` with `omittedCount`.
-- `--exported`: keeps public/exported items only (Rust `pub` and public-facing `impl` blocks, Go uppercase identifiers, TS/JS `export`, Python non-underscore or `__all__`).
-- **Compact signatures + doc summaries:** prints 1-based `L<start>-L<end>` spans, body-stripped single-line signatures, and first-line doc comments (including Python docstrings) while filtering local variables, imports, and anonymous callbacks.
-- **Direct round-trip to `c80 body`:** every emitted `qualifiedName` (`Type::method`, `Class.method`, Go `Type.Method`) works directly in `c80 body <file>::<qualifiedName>` and `c80 callers <file>::<qualifiedName>`.
+- `--depth <n>`: symbol nesting depth (default `2`: top-level items plus direct members; `1`: top-level only). Explicit `--depth` is never silently collapsed by compaction.
+- `--budget <tokens>`: shell-safe default is `2000` tokens (`~8 KB`, staying below the 10 KB shell-output ceiling across single files and multi-file batches). Pass `--budget 0` for unlimited output with zero compaction or truncation.
+- **Progressive compaction:** when the default `2000`-token budget overflows, `outline` compacts deterministically in order: `docs-trimmed` (doc summaries capped at 60 chars) -> `docs-omitted` -> `depth-collapsed` (collapses depth-2 members with `childCount`, skipped if `--depth` was passed explicitly) -> `truncated` (drops trailing top-level symbols whole with `omittedCount`). Reports `compaction` metadata in JSON and a footer line in text. Explicit positive `--budget <n>` truncates trailing top-level symbols whole without mutating retained docs or children.
+- `--exported`: keeps public/exported items only (Rust `pub` and public-facing `impl` blocks, Go uppercase identifiers, TS/JS `export`, Python non-underscore or `__all__`, C# `public`/`protected` excluding `file`-scoped and implicit `internal`).
+- **Compact signatures + doc summaries:** prints 1-based `L<start>-L<end>` spans, body-stripped single-line signatures, and first-line doc comments (including Python docstrings and C# XML `<summary>`) while filtering local variables, imports, and anonymous callbacks.
+- **Direct round-trip to `c80 body`:** every emitted `qualifiedName` (`Type::method`, `Class.method`, Go `Type.Method`, C# overloaded `Store.Process(int)`) works directly in `c80 body <file>::<qualifiedName>` and `c80 callers <file>::<qualifiedName>`.
 - **Batch resilience:** two or more files render sections separated by `---` (or JSON `batch: true` with `results[]`), exit `0` when at least one file resolves, and exit `2` only when every file fails or the daemon refuses.
 
 ## `c80 body`: Surgical Symbol Extraction
 
-Extract only the exact source span of one or more symbols with 1-based line numbers instead of guessing line windows with `read`.
+Extract only the exact source span of one or more symbols with 1-based line numbers instead of guessing line windows with `read`. Batch related symbols in one call (`<file>::<sym...>`) instead of spending sequential turns.
 
 ```bash
-# Single target (<file>::<symbol> or 1-based <file>:<line> fallback)
-c80 body <target> [--no-doc] [--max-lines <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+c80 body <target...> [--no-doc] [--max-lines <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
 c80 body src/core/dataShape.ts::walkDataShape
 c80 body src/attributes.rs::Attributes::insert
 c80 body table/table.go::Table.Size
+c80 body Ledger.cs::Ledger.Fee
 c80 body src/lib.rs:42
-
-# Multi-target batch across files and languages (one miss never aborts the rest)
-c80 body <target...> [--no-doc] [--max-lines <n>] [--json]
 c80 body src/lib.rs::PutOptions src/attributes.rs::Attributes::insert
 ```
 
 Flags and guarantees:
 
-- **Callables and non-callables:** resolves functions, methods, constructors, structs, enums, traits, interfaces, classes, type aliases, modules, and top-level constants/variables.
+- **Callables and non-callables:** resolves functions, methods, constructors, properties, structs, enums, traits, interfaces, classes, records, type aliases, modules, and top-level constants/variables.
 - **Full symbol by default:** `--max-lines <n>` defaults to `0` (unlimited). When `> 0` and the symbol exceeds the cap, slices cleanly and reports `truncated: true` with `totalSymbolLines`.
-- **Docs and attributes preserved:** includes contiguous attached doc comments (`///`, `/** ... */`, `//`, `#`) and attributes/decorators (`#[derive(...)]`, `#[cfg(...)]`, `@decorator`). Pass `--no-doc` to start at the declaration/attribute head instead.
-- **Ambiguity refusal:** colliding bare names in the same file refuse with exit `2` (`ambiguous-symbol`) and list every `file:line` candidate; re-run with `Type::method`, `Class.method`, `Type.Method`, or `<file>:<line>`.
+- **Docs and attributes preserved:** includes contiguous attached doc comments (`///`, `/** ... */`, `//`, `#`) and attributes/decorators (`#[derive(...)]`, `#[cfg(...)]`, `[Attribute]`, `@decorator`). Pass `--no-doc` to start at the declaration/attribute head instead.
+- **Rust `#[cfg(...)]` multi-arm `variants[]`:** when a Rust symbol has multiple `#[cfg(...)]`-gated arms sharing the exact same `qualifiedName` in one file (never `#[cfg_attr(...)]`), `c80 body` returns every arm in `variants[]` with each arm's own non-contiguous real 1-based line numbers instead of refusing `ambiguous-symbol`.
+- **Ambiguity refusal:** non-`#[cfg]` collisions or overloaded bare names in the same file refuse with exit `2` (`ambiguous-symbol`) and list every `file:line` candidate; re-run with `Type::method`, `Class.method`, `Type.Method`, C# `Type.Method(int)`, or `<file>:<line>`.
 - **Multi-file/multi-language batching:** two or more targets isolate partial failures (exit `0` when at least one resolves; exit `2` only when all fail or the daemon refuses).
 
 ## `c80 pack`: One-Shot Budgeted Working Set
 
-Pull a callable's full editing context in one daemon round trip: target `body` + referenced `shapes` + direct workspace `reach` callees + `callers` summary.
+Pull a callable's editing context in one daemon round trip: target `body` + referenced `shapes` + direct workspace `reach` callees + production-first `callers` summary.
 
 ```bash
-c80 pack <target> [--budget <tokens>] [--max-types <n>] [--max-lines <n>] [--max-callers <n>] [--no-shapes] [--no-reach] [--no-callers] [--usages] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
-
-# Examples
+c80 pack <target> [--budget <tokens>] [--max-types <n>] [--max-lines <n>] [--max-callers <n>] [--no-shapes] [--no-reach] [--no-callers] [--no-tests] [--usages] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
 c80 pack src/cli/callersCore.ts::callersWithExtractor
-c80 pack src/attributes.rs::Attributes::insert --json
-c80 pack table/table.go::OpenTable --usages
-c80 pack model.py::Order.total --no-callers --budget 6000
+c80 pack src/attributes.rs::Attributes::insert --no-tests --json
+c80 pack table/table.go::OpenTable --usages --budget 4000
+c80 pack Ledger.cs::Ledger.Post --no-callers
 ```
 
 Defaults and flags:
 
-- `--budget <tokens>`: total token budget across the pack (default `12000`; `0` = unlimited with `budget.limitTokens: null`).
+- `--budget <tokens>`: shell-safe total token budget across the pack (default `2000`; `0` = unlimited with `budget.limitTokens: null`).
 - `--max-types <n>`: max mined types to resolve into `shapes` (default `16`; `0` = unlimited).
 - `--max-lines <n>`: optional line cap on `body` (default `0`, unlimited).
-- `--max-callers <n>`: max incoming callers (default `50`).
+- `--max-callers <n>`: max incoming callers (default `15`, production callers sorted ahead of test callers).
+- `--no-tests`: excludes test callers before slicing to `--max-callers` (refused with exit `2` `usage` when combined with `--no-callers`).
 - `--no-shapes`, `--no-reach`, `--no-callers`: omit those sections and skip the underlying LSP work completely.
 - `--usages`: opt-in workspace-only call-site windows. Refused with exit `2` (`usage`) when combined with `--no-callers`.
 
@@ -85,24 +79,18 @@ Budget priority and honesty:
 
 - Items pack in strict priority order: `body` -> `shapes` -> `reach` -> `callers` -> `usages`. `body` always lands first; overflow items drop whole (never cut mid-item) and appear in `budget.dropped[]` with explicit causes (`budget`, `max-types`, `ambiguous`, `not-found`, `truncated`).
 - Shared transitive type definitions are deduplicated across `shapes`.
-- `callers` preserves the `provenZero` and workspace-only `--usages` honesty rules from `c80 callers`.
+- `callers` preserves the `provenZero`, `--no-tests`, and workspace-only `--usages` honesty rules from `c80 callers`.
 
 ## `c80 shape`: Bounded Cross-File Type Shapes
 
 Query type definitions before calling `read` on external source files.
 
 ```bash
-# Single symbol
-c80 shape <TypeName> [--file <path>|--lang <id>] [--budget <tokens>] [--wait-ready <ms>] [--no-wait] [--json]
+c80 shape <TypeName...> [--file <path>|--lang <id>] [--budget <tokens>] [--wait-ready <ms>] [--no-wait] [--json]
 c80 shape PutOptions --lang rust
 c80 shape DropCause --lang typescript
-
-# Multi-symbol batch (shares one warm daemon sync; one miss never aborts the rest)
-c80 shape <TypeName...> [--file <path>|--lang <id>] [--budget <tokens>] [--wait-ready <ms>] [--no-wait] [--json]
-c80 shape TypeA TypeB TypeC --lang <rust|go|typescript|python>
+c80 shape Entry --lang csharp
 c80 shape WriteBatch Entry CompressionType --lang go
-
-# Disambiguate colliding symbols with --file or Go pkg.Type qualification
 c80 shape Error --file src/lib.rs
 c80 shape Options --file table/table.go
 c80 shape table.Options --lang go
@@ -110,34 +98,36 @@ c80 shape table.Options --lang go
 
 What `c80 shape` returns without confirmation reads:
 
-- **Exact location:** `definedIn:definedLine` (1-based declaration line) in both text headers and JSON.
-- **Exact import:** `importLine` ready to paste when resolvable.
-- **Transitive field shapes:** bounded nested field types under `--budget` (default `4000` tokens; explicit positive integers override the frontier default).
-- **Rust attributes:** `#[derive(...)]` lines above `struct` and `enum` declarations, preserved even across doc comments, `#[cfg(...)]`, and `#[allow(...)]`.
+- **Exact location:** workspace-relative `definedIn:definedLine` in text headers (canonical absolute `definedIn` in `--json`), with 1-based declaration line.
+- **Exact import:** `importLine` ready to paste when resolvable (including C# `using <Namespace>;`).
+- **Transitive field shapes:** bounded nested field types under `--budget` (default `4000` tokens; explicit positive integers override the default).
+- **Rust attributes & method dedupe:** preserves `#[derive(...)]` across doc comments, `#[cfg(...)]`, and `#[allow(...)]`, and deduplicates identical `#[cfg(...)]` method signatures so each method renders once.
 - **Go full surface:** exported methods prioritized ahead of unexported helpers, struct fields preserved alongside methods, `pkg.Type` package-qualified lookup (e.g. `table.Options`, `options.CompressionType`), and package `const` enum variants for named scalar types (including `iota` blocks).
 - **TypeScript literal unions:** non-object type aliases and string/number/boolean literal unions render their full `type Name = ...` RHS instead of primitive prototype methods.
+- **C# (Roslyn) surface:** renders enum variants, nested subtypes, `partial` types across files in the same namespace, and `using <Namespace>;`, while skipping decompiled BCL metadata-as-source without polluting `dropped`.
 - **Batch resilience:** passing two or more type names renders sections separated by `---` (or JSON `batch: true` with `results[]`), exits `0` when at least one symbol resolves, and exits `2` only when every symbol fails or the daemon refuses.
 
 Do not re-read a file whose type shape `c80 shape` already returned; pull specific implementations with `c80 body` or `c80 pack`. When a name collides across files or packages, re-run with `--file <path>` (or `pkg.Type` in Go).
 
 ## `c80 callers`: Call Hierarchy, Blast Radius, Usages, and Reach
 
-Use `c80 callers` before changing a signature, deleting a helper, or tracing cross-module call sites.
+Use `c80 callers` before changing a signature, deleting a helper, or tracing cross-module call sites. When `c80 callers` succeeds cleanly, skip duplicate confirmation `rg`/`grep` calls.
 
 ```bash
-c80 callers <file>::<symbol> [--usages] [--reach] [--max-callers <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
-c80 callers <file>:<line>    # 1-based line fallback
-
-# Examples across languages
+c80 callers <file>::<symbol> [--no-tests] [--usages] [--reach] [--max-callers <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+c80 callers <file>:<line>
 c80 callers src/core/dataShape.ts::walkDataShape --json
-c80 callers src/lib.rs::Type::method --usages
+c80 callers src/lib.rs::Type::method --no-tests --usages
 c80 callers table/table.go::OpenTable --usages --reach
-c80 callers model.py::Class.method --max-callers 50 --json
+c80 callers model.py::Class.method --no-tests
+c80 callers Ledger.cs::Ledger.Fee --no-tests --json
 ```
 
 Flags:
 
-- `--usages`: attaches trimmed call-site context windows (`usages[]`) strictly filtered to files inside the canonical workspace root. External dependencies and stdlib files never enter `usages[]`.
+- **Production-first ordering:** workspace production callers always sort ahead of workspace test callers (ahead of external callers), and every entry carries `isTest`.
+- `--no-tests`: excludes test callers before slicing to `--max-callers` and reports `filteredTestCount` when any test callers were excluded.
+- `--usages`: opt-in trimmed call-site context windows (`usages[]`) strictly filtered to files inside the canonical workspace root (zero extra `references()` calls unless passed).
 - `--reach`: opt-in direct workspace callee contracts (`reach[]` with `name`, `file`, `line`, `signature`). Off by default; zero callee definition hops run unless `--reach` is passed.
 - `--max-callers <n>`: caps incoming-call traversal (`truncated: true` if hit).
 - `--root <dir>`: explicit workspace root override.
@@ -146,22 +136,36 @@ Flags:
 
 Epistemic honesty:
 
-- `provenZero: true` is emitted **only** when `callHierarchyProvider` succeeded cleanly with 0 callers, 0 failed LSP requests, and no truncation.
-- Whenever `callHierarchyProvider` is unsupported or an LSP request fails or times out, `provenZero` is `false` and `unverifiedReason` explains why. When traversal hits `--max-callers`, `provenZero` is `false` and `truncated` is `true` (with `unverifiedReason` also populated only if `callers` is empty or a partial/unmappable-caller failure occurred). Never treat an unverified zero as proof that a symbol is unused.
+- `provenZero: true` is emitted **only** when `callHierarchyProvider` succeeded cleanly with 0 callers, 0 failed LSP requests, no truncation, and no excluded test callers.
+- When `--no-tests` excludes `>= 1` test callers and 0 production callers remain, `provenZero` is `false` with `unverifiedReason` naming the excluded test callers.
+- In C# (Roslyn), `callers` never emits `provenZero: true` (`provenZero: false` conservatively with `unverifiedReason` such as `roslyn-unverified-warm` or `roslyn-unrestored-project`) because Roslyn splits interface vs concrete call-hierarchy dispatch.
+- Whenever `callHierarchyProvider` is unsupported or an LSP request fails or times out, `provenZero` is `false` and `unverifiedReason` explains why. Never treat an unverified zero as proof that a symbol is unused.
 - Missing files or symbols refuse with exit `2` (`not-found` or `ambiguous-symbol`), never a zero-caller answer.
 
-## `c80 verify` and Daemon Lifecycle
+## `c80 verify`, `c80 stats`, and Daemon Lifecycle
 
-- `c80 verify <file> [--remediate] [--json] [--wait-ready <ms>] [--no-wait]`: plain `verify` runs the project's native compiler (`cargo check`, `go test -c`, `tsc`, `pyright`, `dotnet build`) with zero LSP startup (`0` clean, `1` errors, `2` refusal). Add `--remediate` to attach per-file LSP remediation (real member signatures, Cargo feature hints, deterministic qualification edits) to diagnostics in the target file.
-- `c80 warm [--root <dir>] [--lang <id>] [--json]`: start `c80d` and pre-warm language servers for the workspace.
-- `c80 status [--root <dir>] [--json]`: inspect daemon PID, socket path, and loaded extractors without spawning a daemon.
-- `c80 stop [--root <dir>] [--json]`: stop `c80d` and reap all child language servers cleanly.
+- `c80 verify <file> [--remediate] [--json] [--wait-ready <ms>] [--no-wait]`: plain `verify` runs the native compiler (`cargo check`, `go test -c`, `tsc`, `pyright`, `dotnet build`) with zero LSP startup (`0` clean, `1` errors, `2` refusal). Add `--remediate` to attach per-file LSP remediation across all 5 languages (real member signatures, Cargo feature hints, deterministic qualification edits).
+- `c80 stats [--root <dir>] [--actor <id>] [--since <iso|duration>] [--recent <n>] [--reset] [--json]`: dumps end-of-session in-memory usage stats stored inside `c80d` across the main agent and all subagents sharing the repo daemon (attributed per client via `C80_AGENT_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`, or `local`). Strictly in-memory with zero disk writes and zero telemetry; never spawns `c80d` (reports `running: false` when stopped) and never records itself. `--reset` returns the snapshot and clears counters atomically.
+- `c80 warm [--root <dir>] [--lang <id>] [--json]`: starts `c80d` and pre-warms language servers (Rust, Go, TypeScript, Python, C#).
+- `c80 status [--root <dir>] [--json]`: inspects daemon PID, socket path, loaded extractors, and active idle timeout (`idleMs`) without spawning a daemon.
+- `c80 stop [--root <dir>] [--json]`: stops `c80d`, wipes in-memory stats, and reaps all child language servers cleanly.
+- **30-min idle timeout:** `c80d` defaults to `1800000` ms (30 min) idle timeout (observable via `c80 status --json` `idleMs`), overridable via `C80_IDLE_MS`.
+
+## C# (Roslyn) Offline Setup
+
+`c80` discovers Roslyn offline with zero network calls in priority order:
+
+1. `C80_ROSLYN_BIN` (executable apphost) or `C80_ROSLYN_DLL` (`.dll` launched via `dotnet`).
+2. `roslyn-language-server` on `PATH` or `~/.dotnet/tools` (one-time install: `dotnet tool install --global roslyn-language-server --prerelease`).
+3. Installed VS Code / Cursor / Antigravity `ms-dotnettools.csharp-*` `.roslyn/` server (highest numeric semver).
+
+Workspaces load `.slnx`, `.sln`, or standalone `.csproj` projects automatically and warn if NuGet dependencies are unrestored.
 
 ## 2-Line `AGENTS.md` Pointer
 
 Progressive-disclosure skills alone under-fire on capable agents: controlled benchmarks measured **28% (`5/18`)** adoption from `SKILL.md` alone vs **100% (`6/6`)** when paired with a 2-line rule in `AGENTS.md` (or `CLAUDE.md`). Add these two lines to your project's `AGENTS.md`:
 
 ```markdown
-- Before full-file reads, orient with `c80 outline <file...>`, extract symbols with `c80 body <file>::<sym>`, gather full function context with `c80 pack <file>::<fn>`, and inspect types with `c80 shape <TypeName...> --lang <lang>` (use `--file <path>` or Go `pkg.Type` on collisions).
-- Before refactoring signatures or tracing callers across files, run `c80 callers <file>::<symbol> [--usages] [--reach]` and treat zero callers as proven only when `provenZero` is true.
+- Before full-file reads, inspect types first with `c80 shape <TypeName...> --lang <lang>` (`--file <path>` or Go `pkg.Type` on collisions), orient with `c80 outline <file...> --exported --depth 1`, batch symbol reads with `c80 body <file>::<sym...>`, or pull a function's editing context with `c80 pack <file>::<fn>`.
+- Before refactoring signatures or tracing callers, run `c80 callers <file>::<symbol> [--no-tests] [--usages] [--reach]` (skip confirmation grep when it succeeds; treat 0 callers as proven only when `provenZero` is true), and check edits with `c80 verify <file> --remediate`.
 ```

@@ -3691,10 +3691,28 @@ export interface ResolvedSymbolTarget {
   isCallable: boolean;
 }
 
+export interface EnclosingRustBlock {
+  kind: "impl" | "module";
+  defLine0: number;
+  effStartLine0: number;
+  effEndLine0: number;
+  rawName?: string;
+}
+
+export interface AmbiguousResolvedTarget {
+  target: ResolvedSymbolTarget;
+  enclosingRustBlocks?: readonly EnclosingRustBlock[];
+}
+
 export type SymbolResolveResult =
   | { status: "ok"; target: ResolvedSymbolTarget }
   | { status: "not-found"; message: string }
-  | { status: "ambiguous"; candidates: AmbiguousCandidate[]; message: string };
+  | {
+      status: "ambiguous";
+      candidates: AmbiguousCandidate[];
+      message: string;
+      resolvedTargets?: AmbiguousResolvedTarget[];
+    };
 
 export function isCallableOutlineKind(kind: OutlineSymbolKind): boolean {
   return kind === "function" || kind === "method" || kind === "constructor";
@@ -4513,6 +4531,7 @@ interface FlattenedAnySymbol {
   depth: number;
   cursor: SourceCursor;
   defLine0: number;
+  enclosingRustBlocks: EnclosingRustBlock[];
 }
 
 const LOCAL_ONLY_KINDS = new Set<OutlineSymbolKind>(["variable", "constant", "field", "other"]);
@@ -4529,6 +4548,7 @@ function flattenAnySymbols(
   ancestorPrimary: readonly string[] = [],
   ancestorAliases: readonly (readonly string[])[] = [],
   out: FlattenedAnySymbol[] = [],
+  ancestorRustBlocks: readonly EnclosingRustBlock[] = [],
 ): FlattenedAnySymbol[] {
   if (!Array.isArray(raw)) {
     return out;
@@ -4703,11 +4723,25 @@ function flattenAnySymbols(
         depth,
         cursor: { uri: cursor.uri, line: defLine0, character: cursor.character },
         defLine0,
+        enclosingRustBlocks: [...ancestorRustBlocks],
       });
     }
 
     if (Array.isArray(obj.children) && obj.children.length > 0) {
       const parsed = containerAliasesFor(obj.name);
+      const nextRustBlocks =
+        languageId === "rust" && (outlineKind === "impl" || outlineKind === "module")
+          ? [
+              ...ancestorRustBlocks,
+              {
+                kind: outlineKind,
+                defLine0,
+                effStartLine0,
+                effEndLine0: clampedEnd,
+                rawName: obj.name.trim(),
+              },
+            ]
+          : ancestorRustBlocks;
       flattenAnySymbols(
         obj.children,
         uri,
@@ -4720,6 +4754,7 @@ function flattenAnySymbols(
         [...ownPrimary, parsed.primary],
         [...ownAliases, parsed.aliases],
         out,
+        nextRustBlocks,
       );
     }
   }
@@ -4880,6 +4915,16 @@ export async function resolveAnySymbolTarget(
           toCandidate(p.resolved.cursor, languageId === "csharp" ? p.entry.signatureLabel : undefined),
         ),
         message: `multiple symbols defined on ${filePath}:${spec.line}`,
+        ...(languageId === "rust"
+          ? {
+              resolvedTargets: exact.map((p) => ({
+                target: p.resolved,
+                ...(p.entry.enclosingRustBlocks.length > 0
+                  ? { enclosingRustBlocks: p.entry.enclosingRustBlocks }
+                  : {}),
+              })),
+            }
+          : {}),
       };
     }
     // Check attached doc/attribute/decorator trivia runs BEFORE enclosing
@@ -5074,5 +5119,15 @@ export async function resolveAnySymbolTarget(
       toCandidate(p.resolved.cursor, languageId === "csharp" ? p.entry.signatureLabel : undefined),
     ),
     message: `multiple declarations match '${spec.symbolSpec}' in ${filePath}`,
+    ...(languageId === "rust"
+      ? {
+          resolvedTargets: surviving.map((p) => ({
+            target: p.resolved,
+            ...(p.entry.enclosingRustBlocks.length > 0
+              ? { enclosingRustBlocks: p.entry.enclosingRustBlocks }
+              : {}),
+          })),
+        }
+      : {}),
   };
 }

@@ -23,6 +23,7 @@ export interface CallersOptions {
   usages: boolean;
   reach: boolean;
   maxCallers: number;
+  noTests?: boolean;
   root?: string;
   waitReadyMs: number;
   noWait: boolean;
@@ -67,10 +68,21 @@ export function formatCallersText(result: CallersResult, workspaceRoot: string):
   if (result.callers.length === 0 && result.provenZero) {
     lines.push("0 callers (provenZero)");
   } else if (result.callers.length === 0) {
-    lines.push(`0 callers (unverified: ${result.unverifiedReason ?? "unknown"})`);
+    const baseReason = result.unverifiedReason ?? "unknown";
+    const extraTestNote =
+      result.filteredTestCount !== undefined &&
+      result.filteredTestCount > 0 &&
+      !baseReason.includes("--no-tests")
+        ? `; ${result.filteredTestCount} ${result.filteredTestCount === 1 ? "test caller" : "test callers"} excluded by --no-tests`
+        : "";
+    lines.push(`0 callers (unverified: ${baseReason}${extraTestNote})`);
   } else {
     const unit = result.blastCount === 1 ? "caller" : "callers";
     const suffixParts: string[] = [];
+    if (result.filteredTestCount !== undefined && result.filteredTestCount > 0) {
+      const testUnit = result.filteredTestCount === 1 ? "test caller" : "test callers";
+      suffixParts.push(`${result.filteredTestCount} ${testUnit} excluded by --no-tests`);
+    }
     if (result.truncated) {
       suffixParts.push("truncated");
     }
@@ -225,6 +237,7 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
         usages: opts.usages,
         reach: opts.reach,
         maxCallers: opts.maxCallers ?? DEFAULT_MAX_CALLERS,
+        noTests: opts.noTests === true,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
       },

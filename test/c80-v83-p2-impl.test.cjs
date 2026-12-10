@@ -80,11 +80,11 @@ test.after(() => {
 
 test("pack defaults match frontier bounds and frozen CLI contract", () => {
   const frontier = mod.contextBoundsFor("frontier");
-  assert.strictEqual(mod.DEFAULT_PACK_BUDGET, 12000);
+  assert.strictEqual(mod.DEFAULT_PACK_BUDGET, 2000);
   assert.strictEqual(mod.DEFAULT_PACK_MAX_TYPES, frontier.rootCap);
   assert.strictEqual(mod.DEFAULT_PACK_MAX_TYPES, 16);
   assert.strictEqual(mod.DEFAULT_PACK_MAX_LINES, 0);
-  assert.strictEqual(mod.DEFAULT_PACK_MAX_CALLERS, 50);
+  assert.strictEqual(mod.DEFAULT_PACK_MAX_CALLERS, 15);
   assert.strictEqual(mod.estimatePackTokens(0), 0);
   assert.strictEqual(mod.estimatePackTokens(1), 1);
   assert.strictEqual(mod.estimatePackTokens(4), 1);

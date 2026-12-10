@@ -33,6 +33,7 @@ export interface PackOptions {
   noShapes: boolean;
   noReach: boolean;
   noCallers: boolean;
+  noTests?: boolean;
   usages: boolean;
   root?: string;
   waitReadyMs: number;
@@ -127,10 +128,19 @@ export function formatPackText(result: PackResult, workspaceRoot: string): strin
     if (c.entries.length === 0 && c.provenZero) {
       lines.push("0 callers (provenZero)");
     } else if (c.entries.length === 0 && !c.truncated && c.blastCount === 0) {
-      lines.push(`0 callers (unverified: ${c.unverifiedReason ?? "unknown"})`);
+      const baseReason = c.unverifiedReason ?? "unknown";
+      const extraTestNote =
+        c.filteredTestCount !== undefined && c.filteredTestCount > 0 && !baseReason.includes("--no-tests")
+          ? `; ${c.filteredTestCount} ${c.filteredTestCount === 1 ? "test caller" : "test callers"} excluded by --no-tests`
+          : "";
+      lines.push(`0 callers (unverified: ${baseReason}${extraTestNote})`);
     } else {
       const unit = c.blastCount === 1 ? "caller" : "callers";
       const suffixParts: string[] = [];
+      if (c.filteredTestCount !== undefined && c.filteredTestCount > 0) {
+        const testUnit = c.filteredTestCount === 1 ? "test caller" : "test callers";
+        suffixParts.push(`${c.filteredTestCount} ${testUnit} excluded by --no-tests`);
+      }
       if (c.truncated) {
         suffixParts.push("truncated");
       }
@@ -211,6 +221,15 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
       opts.processStartMs,
       "usage",
       "--usages cannot be combined with --no-callers",
+    );
+  }
+  if (opts.noTests && opts.noCallers) {
+    return failure(
+      fallbackWorkspaceRoot,
+      started,
+      opts.processStartMs,
+      "usage",
+      "--no-tests cannot be combined with --no-callers",
     );
   }
   if (!Number.isInteger(opts.budget) || opts.budget < 0) {
@@ -312,6 +331,7 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
         noShapes: opts.noShapes,
         noReach: opts.noReach,
         noCallers: opts.noCallers,
+        noTests: opts.noTests === true,
         usages: opts.usages,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
