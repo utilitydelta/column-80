@@ -53,7 +53,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { fileURLToPath } = require("node:url");
 
-const EXPECTED_VERSION = "0.3.0";
+const EXPECTED_VERSION = "0.4.0";
 const DEFAULT_IDLE_MS = 1_800_000;
 const SHELL_CAP_BYTES = 10_240;
 const DEFAULT_OUTLINE_BUDGET = 2_000;
@@ -72,8 +72,8 @@ const LICENSE_PATH = path.join(REPO_ROOT, "LICENSE");
 const ROOT_PKG_JSON_PATH = path.join(REPO_ROOT, "package.json");
 
 const EXPECTED_AGENTS_POINTER_LINES = [
-  "- Before full-file reads, inspect types first with `c80 shape <TypeName...> --lang <lang>` (`--file <path>` or Go `pkg.Type` on collisions), orient with `c80 outline <file...> --exported --depth 1`, batch symbol reads with `c80 body <file>::<sym...>`, or pull a function's editing context with `c80 pack <file>::<fn>`.",
-  "- Before refactoring signatures or tracing callers, run `c80 callers <file>::<symbol> [--no-tests] [--usages] [--reach]` (skip confirmation grep when it succeeds; treat 0 callers as proven only when `provenZero` is true), and check edits with `c80 verify <file> --remediate`.",
+  "- Before full-file reads, inspect types first with `c80 shape <TypeName...> --lang <lang>` (`--file <path>` or Go `pkg.Type` on collisions), orient with `c80 outline <file...> --exported --depth 1`, batch symbol reads with `c80 body <file>::<sym...> [--with-imports] [--context <n>]`, or pull a function's editing context with `c80 pack <file>::<fn> [--with-imports]`.",
+  "- Before refactoring signatures or tracing callers/fields, run `c80 callers <file>::<symbol> [--no-tests] [--usages] [--reach]` or `c80 refs <file>::<Type>::<field|sym> [--no-tests]` (edit straight from verbatim windows; skip confirmation grep when they succeed; treat 0 results as proven only when `provenZero` is true), and check edits with `c80 verify <file> --remediate`.",
 ];
 const EXPECTED_AGENTS_POINTER = EXPECTED_AGENTS_POINTER_LINES.join("\n");
 

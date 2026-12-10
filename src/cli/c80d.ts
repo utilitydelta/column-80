@@ -17,6 +17,7 @@ import { DiskSync } from "./diskSync";
 import { languageForFile } from "./language";
 import type { CallableSpec } from "./addressing";
 import { DEFAULT_MAX_CALLERS, isInsideWorkspace } from "./callersCore";
+import { DEFAULT_REFS_BUDGET, DEFAULT_REFS_CONTEXT, DEFAULT_REFS_MAX } from "./refsCore";
 import { DEFAULT_SHAPE_BUDGET } from "./shapeCore";
 import {
   DEFAULT_OUTLINE_BUDGET,
@@ -37,6 +38,7 @@ import {
   packWithExtractor,
   type PackHandle,
 } from "./packCore";
+import { MAX_CONTEXT_LINES, MIN_CONTEXT_LINES } from "./verbatimWindows";
 import type { RemediateParams } from "./remediateCore";
 import { RECORDED_COMMANDS, SessionStatsLog, type StatEventInput, type StatsQuery } from "./statsCore";
 import type {
@@ -846,6 +848,13 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       // Hold the per-extractor shared read lock across the entire callers
       // pipeline so diskSync cannot mutate overlays or invalidate
       // CallHierarchyItem handles mid-walk.
+      const callersContext =
+        typeof params.context === "number" &&
+        Number.isInteger(params.context) &&
+        params.context >= MIN_CONTEXT_LINES &&
+        params.context <= MAX_CONTEXT_LINES
+          ? params.context
+          : undefined;
       return await pool.withRead(projectRoot, languageId, async (handle) => {
         if (handle.callers === undefined) {
           throw new Error(`no callers pipeline for ${languageId}`);
@@ -857,12 +866,67 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           workspaceRoot,
           target: rawTarget as CallableSpec,
           usages: params.usages === true,
+          ...(callersContext !== undefined ? { context: callersContext } : {}),
           reach: params.reach === true,
           noTests: params.noTests === true,
           maxCallers:
             typeof params.maxCallers === "number" && Number.isInteger(params.maxCallers) && params.maxCallers >= 1
               ? params.maxCallers
               : DEFAULT_MAX_CALLERS,
+        });
+      });
+    }
+    case "refs": {
+      const rawFile = typeof params.file === "string" ? params.file : "";
+      const file =
+        rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const languageId =
+        typeof params.languageId === "string" && params.languageId.length > 0
+          ? params.languageId
+          : file !== ""
+            ? (languageForFile(file) ?? "")
+            : "";
+      const projectRoot =
+        resolveProjectRootParam(params.projectRoot) ??
+        (file !== "" && languageId !== "" ? canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot) : "");
+      if (projectRoot === "" || languageId === "" || file === "" || !isValidCallableSpec(params.target)) {
+        throw new Error("refs needs projectRoot, languageId, file, and a valid target");
+      }
+      if (!(await ensureReady(params, projectRoot, languageId))) {
+        return { warming: true, languageId, projectRoot };
+      }
+      const uri = pathToFileURL(file).href;
+      await ensureOpenAndSync(projectRoot, languageId, [uri]);
+      const refsContext =
+        typeof params.context === "number" &&
+        Number.isInteger(params.context) &&
+        params.context >= MIN_CONTEXT_LINES &&
+        params.context <= MAX_CONTEXT_LINES
+          ? params.context
+          : DEFAULT_REFS_CONTEXT;
+      const maxRefs =
+        typeof params.maxRefs === "number" && Number.isInteger(params.maxRefs) && params.maxRefs >= 1
+          ? params.maxRefs
+          : DEFAULT_REFS_MAX;
+      const budget =
+        typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+          ? params.budget
+          : DEFAULT_REFS_BUDGET;
+      return await pool.withRead(projectRoot, languageId, async (handle) => {
+        if (handle.refs === undefined) {
+          throw new Error(`no refs pipeline for ${languageId}`);
+        }
+        return await handle.refs({
+          file,
+          languageId,
+          projectRoot,
+          workspaceRoot,
+          target: params.target as CallableSpec,
+          noTests: params.noTests === true,
+          context: refsContext,
+          maxRefs,
+          budget,
         });
       });
     }
@@ -1159,6 +1223,14 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         typeof params.maxLines === "number" && Number.isInteger(params.maxLines) && params.maxLines >= 0
           ? params.maxLines
           : DEFAULT_BODY_MAX_LINES;
+      const context =
+        typeof params.context === "number" &&
+        Number.isInteger(params.context) &&
+        params.context >= MIN_CONTEXT_LINES &&
+        params.context <= MAX_CONTEXT_LINES
+          ? params.context
+          : 0;
+      const withImports = params.withImports === true;
       return await pool.withRead(projectRoot, languageId, async (handle) =>
         bodyWithExtractor(handle, {
           file,
@@ -1166,6 +1238,8 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           target: params.target as CallableSpec,
           noDoc,
           maxLines,
+          context,
+          withImports,
         }),
       );
     }
@@ -1179,6 +1253,14 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         typeof params.maxLines === "number" && Number.isInteger(params.maxLines) && params.maxLines >= 0
           ? params.maxLines
           : DEFAULT_BODY_MAX_LINES;
+      const context =
+        typeof params.context === "number" &&
+        Number.isInteger(params.context) &&
+        params.context >= MIN_CONTEXT_LINES &&
+        params.context <= MAX_CONTEXT_LINES
+          ? params.context
+          : 0;
+      const withImports = params.withImports === true;
 
       type BodyBatchReplyItem =
         | { target: string; status: "ok"; result: unknown }
@@ -1300,6 +1382,8 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   target: item.spec,
                   noDoc,
                   maxLines,
+                  context,
+                  withImports,
                 });
                 if (outcome.status === "ok") {
                   results[item.index] = { target: item.targetRaw, status: "ok", result: outcome.result };
@@ -1392,6 +1476,14 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       const noCallers = params.noCallers === true;
       const noTests = params.noTests === true && !noCallers;
       const usages = params.usages === true && !noCallers;
+      const packContext =
+        typeof params.context === "number" &&
+        Number.isInteger(params.context) &&
+        params.context >= MIN_CONTEXT_LINES &&
+        params.context <= MAX_CONTEXT_LINES
+          ? params.context
+          : undefined;
+      const withImports = params.withImports === true;
       const packOpts = {
         file,
         languageId,
@@ -1402,6 +1494,8 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         maxTypes,
         maxLines,
         maxCallers,
+        ...(packContext !== undefined ? { context: packContext } : {}),
+        withImports,
         noShapes,
         noReach,
         noCallers,

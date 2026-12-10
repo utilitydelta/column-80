@@ -8,6 +8,7 @@ import { Worker } from "worker_threads";
 import type { SourceCursor, QualifyEdit } from "../core/extraction";
 import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
 import type { CallersOutcomeData, CallersParams } from "./callersCore";
+import type { RefsOutcomeData, RefsParams } from "./refsCore";
 import type { RemediateParams, RemediateReply } from "./remediateCore";
 
 interface Pending {
@@ -148,6 +149,10 @@ export class TsWorkerClient {
 
   async callers(params: CallersParams): Promise<CallersOutcomeData> {
     return (await this.request("callers", { ...params })) as CallersOutcomeData;
+  }
+
+  async refs(params: RefsParams): Promise<RefsOutcomeData> {
+    return (await this.request("refs", { ...params })) as RefsOutcomeData;
   }
 
   async dispose(): Promise<void> {

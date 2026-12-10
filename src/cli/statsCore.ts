@@ -17,6 +17,7 @@ export const RECORDED_COMMANDS: ReadonlySet<string> = new Set([
   "pack",
   "shape",
   "callers",
+  "refs",
   "verify",
   "warm",
 ]);

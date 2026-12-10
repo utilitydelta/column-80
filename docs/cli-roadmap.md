@@ -13,8 +13,9 @@ Concept and evidence live in [agent-cli-mcp.md](agent-cli-mcp.md). Technical arc
 | **2** | **`c80 shape` hardening** (`file:line`, Rust `#[derive]`, Go fixes, TS literal unions, `--file` disambiguation, batch mode) + **headless call hierarchy & `c80 callers`** + standalone `@utilitydelta/c80` npm CI/CD (`c80-v0.1.0`) | `session-v82/goal.md` | **Done** (`d84f16b`, `d49f41e`) |
 | **3 (`v0.2.0`)** | Navigation verbs (`c80 outline`, `c80 body`, `c80 pack`), `4000`-token frontier `shape` default, and 48-run controlled benchmark across 4 real repos | `session-v83/goal.md` | **Done** (`0713485`) |
 | **4A** | Standalone **C# Roslyn** LSP navigation across every CLI verb (`shape`, `outline`, `body`, `callers`, `pack`, `verify --remediate`, `warm`, `status`, `stop`), offline discovery, `.slnx`/`.sln`/`.csproj` | `session-v84/goal.md` | **Done** (`173374d`) |
-| **4B (`v0.3.0`)** | Release polish: benchmark fixes (`outline` progressive compaction, Rust `#[cfg]` `body` variants + `shape` dedupe, relative `shape` headers, production-first `callers`/`pack` + `--no-tests`, `pack` shell-safe defaults), 30-min idle timeout, in-memory `c80 stats`, updated docs/skill/pointer | `session-v85/goal.md` | **In Progress (`v0.3.0`)** |
-| **4C (Next)** | Thin `c80 mcp` stdio adapter (for OpenCode/local models), optional `--no-wait` harness hooks, optional `c80 tests` | `docs/c80-cli/04-roslyn-mcp-hooks/goal.md` | Deferred |
+| **4B (`v0.3.0`)** | Release polish: benchmark fixes (`outline` progressive compaction, Rust `#[cfg]` `body` variants + `shape` dedupe, relative `shape` headers, production-first `callers`/`pack` + `--no-tests`, `pack` shell-safe defaults), 30-min idle timeout, in-memory `c80 stats`, updated docs/skill/pointer | `session-v85/goal.md` | **Done** (`f408711`, `c80-v0.3.0`) |
+| **4C (`v0.4.0`)** | **Direct-to-Edit Confidence:** verbatim disk-indented `--usages`, `--context <n>`, `--raw`, `--with-imports`, and workspace `c80 refs` across all 5 LSP languages | `session-v87/goal.md` | **In Progress (`v0.4.0`)** |
+| **4D (Deferred)** | Thin `c80 mcp` stdio adapter (for OpenCode/local models), optional `--no-wait` harness hooks, optional `c80 tests` | `docs/c80-cli/04-roslyn-mcp-hooks/goal.md` | Deferred |
 | **5** | High-leverage crossovers (human picks 1-2 after dogfooding: VS Code bridge, `implement`, `dictate`, or `pr-pack`) | `docs/c80-cli/05-crossovers/goal.md` | Gated on S4 |
 
 ---
@@ -97,20 +98,31 @@ Goal file: `session-v84/goal.md`. Shipped on `main` (`173374d`).
 
 ---
 
-## Session 4B (`v0.3.0`): Release Polish, Benchmark Fixes, 30-Min Idle Timeout, Docs & `c80 stats` — **IN PROGRESS**
+## Session 4B (`v0.3.0`): Release Polish, Benchmark Fixes, 30-Min Idle Timeout, Docs & `c80 stats` - **DONE**
 
-Goal file: `session-v85/goal.md`.
+Goal file: `session-v85/goal.md`. Benchmark report: `session-v85/bench/report-v03.md`. Shipped on `main` (`f408711`, tag `c80-v0.3.0`, `@utilitydelta/c80@0.3.0`).
 
 - **Shell-safe `c80 outline`:** lowered default `--budget` to `2000` tokens (`~8 KB`) across single-file and multi-file batches with deterministic progressive compaction (`docs-trimmed` -> `docs-omitted` -> `depth-collapsed` -> `truncated`) and honest `compaction` metadata/footer, while keeping `--budget 0` unlimited and never silently mutating explicit `--budget` or `--depth`.
 - **Rust `#[cfg(...)]` multi-arm `c80 body` & `c80 shape` polish:** multi-arm `#[cfg(...)]` Rust declarations sharing the exact `qualifiedName` emit all arms in `variants[]` with non-contiguous real 1-based line numbers instead of refusing `ambiguous-symbol`; `shape` deduplicates identical Rust method lines and prints workspace-relative paths in text headers (keeping canonical absolute `definedIn` in `--json`).
 - **Production-first `c80 callers` & `c80 pack` + `--no-tests`:** sorts workspace production callers ahead of test callers, raises the CLI direct-caller admission cap to `5000` before slicing, adds `--no-tests` to `callers` and `pack` with strict `provenZero: false` honesty whenever test callers were excluded, and tightens `pack` defaults to `--budget 2000` and `--max-callers 15`.
 - **30-min daemon idle timeout:** raised `c80d` `DEFAULT_IDLE_MS` from `900_000` ms to `1_800_000` ms (30 min, overridable via `C80_IDLE_MS`, exposed as `idleMs` in `c80 status --json`).
 - **Local in-memory session stats (`c80 stats`):** bounded in-memory ring buffer (`50_000` events) + exact monotonic counters inside `c80d` (zero disk writes, zero telemetry, non-spawning), with per-client actor attribution across main agent and subagents, `--actor`, `--since`, `--recent`, and atomic `--reset`.
-- **Docs, skill, pointer & `0.3.0` packaging:** updated `AGENTS_POINTER`, `SKILL.md`, `docs/c80-cli/README.md`, `docs/cli-roadmap.md`, and `scripts/stage-cli-pkg.mjs` for `@utilitydelta/c80@0.3.0` (exact 7 tarball entries, zero `vscode` module imports), followed by the targeted 5-task re-benchmark gate (`CEL-3`, `GO-1`, `GO-3`, `TS-1`, `TS-2`).
+- **Targeted 5-task re-benchmark (`report-v03.md`, `n=10` across `CEL-3`, `GO-1`, `GO-3`, `TS-1`, `TS-2`):** `10/10` pass rate, `0/8` `outline` >10 KB shell truncations (max `7,614 B` vs `56%` in `v0.2.0`), `0` Rust `#[cfg]` `body` errors (`BatchLimits::largest_charge` succeeded in `1,140 B`), `0/2` post-`callers` confirmation greps on `GO-3` (`-34.9%` input tokens vs `v0.2.0`, `0L` read), mean input tokens `-6.6%` vs `v0.2.0` (`-1.4%` vs Control), and `48/48` live calls accurately captured by `c80 stats`.
 
 ---
 
-## Session 4C (Deferred): Thin `c80 mcp`, Harness Hooks & Optional `c80 tests`
+## Session 4C (`v0.4.0`): Direct-to-Edit Confidence - **IN PROGRESS**
+
+Goal file: `session-v87/goal.md`. Driven by `celeriant-db-v8-lead` refactoring dogfooding (`session-v114`, 694 turns), where `c80 v0.3.0` hit a `66.0%` decision-without-grep rate but only `4.3%` direct-to-edit confidence because agents issued narrow follow-up reads to recover disk indentation, surrounding context/imports, and struct-field references.
+
+- **Verbatim disk-indented `--usages` & `--context <n>` (`src/cli/verbatimWindows.ts`):** `c80 callers --usages` and `c80 pack --usages` preserve exact on-disk indentation (zero dedenting) with configurable `--context <n>` (`0..20`, default `2`; refused without `--usages` on `callers`), ready for direct exact-whitespace `edit_file` pasting.
+- **`c80 body` & `c80 pack` `--context <n>`, `--raw`, and `--with-imports` (`src/cli/importsSlice.ts`):** opt-in bounded surrounding lines (`--context <n>`, default `0`, expanding each Rust `#[cfg]` arm independently with `symbolStartLine`/`symbolEndLine`), `--raw` unnumbered verbatim output on `body`, and pure zero-LSP top-of-file import/`use` extraction (`--with-imports`, packed in priority order `body` -> `imports` -> `shapes` -> `reach` -> `callers` -> `usages`).
+- **Workspace symbol and field references (`c80 refs`):** resolves struct fields, enum variants, constants/statics, types, and callables across Rust, Go, TypeScript/JS, Python, and C# (Roslyn) with identifier-token anchoring, workspace-only filtering, production-first ordering, `--no-tests`, verbatim disk-indented windows (`--context 1`), shell-safe defaults (`--budget 2000`, `--max-refs 25`), strict `provenZero` honesty (C# Roslyn conservatively `false`), and `c80 stats` recording.
+- **Docs, skill, `v0.4.0` packaging & edit-confidence benchmark gate:** updated 2-line `AGENTS_POINTER`, `SKILL.md`, `docs/c80-cli/README.md`, `@utilitydelta/c80@0.4.0` packaging (exact 7 tarball entries, zero `vscode` imports), and controlled `v0.3.0` vs `v0.4.0` edit-confidence benchmark (`session-v87/bench/report-v04.md`).
+
+---
+
+## Session 4D (Deferred): Thin `c80 mcp`, Harness Hooks & Optional `c80 tests`
 
 - **Thin `c80 mcp` adapter (`src/cli/mcp.ts`):** Stdio JSON-RPC 2.0 server forwarding over the shared `c80d` socket (never spawns its own LSPs), targeting OpenCode and smaller local models where the Early Gate benchmark showed MCP beats bash CLI (`-49%` double-reads, `-35%` tokens).
 - **Harness hooks:** Optional `--no-wait` `PostToolUse` hook alongside the shipped `c80 skill --install` + 2-line `AGENTS.md` pointer workflow.

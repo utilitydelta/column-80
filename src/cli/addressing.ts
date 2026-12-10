@@ -4430,6 +4430,1096 @@ export function mapOutlineSymbolKind(opts: {
   return defaultOutlineKindForLsp(k);
 }
 
+function stripRawIdentPrefix(name: string, languageId: string | undefined): string {
+  if (languageId === "rust" && name.startsWith("r#") && name.length > 2) {
+    return name.slice(2);
+  }
+  if (languageId === "csharp" && name.startsWith("@") && name.length > 1) {
+    return name.slice(1);
+  }
+  return name;
+}
+
+function skipRustRawStringOnLine(line: string, pos: number): number {
+  const prev = pos > 0 ? line[pos - 1] : "";
+  if (/[A-Za-z0-9_]/.test(prev)) {
+    return -1;
+  }
+  let rIdx = pos;
+  if ((line[pos] === "b" || line[pos] === "c") && line[pos + 1] === "r") {
+    rIdx = pos + 1;
+  }
+  if (line[rIdx] !== "r") {
+    return -1;
+  }
+  let k = rIdx + 1;
+  while (k < line.length && line[k] === "#") {
+    k += 1;
+  }
+  if (line[k] !== '"') {
+    return -1;
+  }
+  const hashes = k - (rIdx + 1);
+  const closeDelim = `"${"#".repeat(hashes)}`;
+  const endIdx = line.indexOf(closeDelim, k + 1);
+  return endIdx >= 0 ? endIdx + closeDelim.length : line.length;
+}
+
+function skipRustStringOnLine(line: string, pos: number): number {
+  let j = pos + 1;
+  while (j < line.length) {
+    if (line[j] === "\\") {
+      j += 2;
+      continue;
+    }
+    if (line[j] === '"') {
+      return j + 1;
+    }
+    j += 1;
+  }
+  return line.length;
+}
+
+function skipRustBlockCommentOnLine(line: string, pos: number): number {
+  let depth = 1;
+  let j = pos + 2;
+  while (j < line.length && depth > 0) {
+    if (line[j] === "/" && line[j + 1] === "*") {
+      depth += 1;
+      j += 2;
+    } else if (line[j] === "*" && line[j + 1] === "/") {
+      depth -= 1;
+      j += 2;
+    } else {
+      j += 1;
+    }
+  }
+  return j;
+}
+
+/** Offset-preserving single-line scrubber for identifier-token cursor anchoring.
+ *  Replaces comments, string/char literals, Go struct tags, Rust attributes and
+ *  `pub(...)` visibility specifiers, TS decorators, and leading C# attributes
+ *  with spaces of identical length so every surviving code token retains its
+ *  exact UTF-16 column index in `line`. */
+function scrubLineForIdentMatch(line: string, languageId: string | undefined): string {
+  const chars = line.split("");
+  const blank = (from: number, to: number): void => {
+    const end = Math.min(chars.length, to);
+    for (let k = Math.max(0, from); k < end; k++) {
+      chars[k] = " ";
+    }
+  };
+  const isPython = languageId === "python";
+  const isRust = languageId === "rust";
+  const isCSharp = languageId === "csharp";
+  const isGo = languageId === "go";
+  const isTsLike = isTsLikeLanguage(languageId);
+
+  let i = 0;
+  let seenNonTrivia = false;
+  while (i < line.length) {
+    const ch = line[i];
+    const next = i + 1 < line.length ? line[i + 1] : "";
+
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    if (isPython && ch === "#") {
+      blank(i, line.length);
+      break;
+    }
+    if (!isPython && ch === "/" && next === "/") {
+      blank(i, line.length);
+      break;
+    }
+    if (!isPython && ch === "/" && next === "*") {
+      const end = isRust
+        ? skipRustBlockCommentOnLine(line, i)
+        : (() => {
+            const close = line.indexOf("*/", i + 2);
+            return close >= 0 ? close + 2 : line.length;
+          })();
+      blank(i, end);
+      i = end;
+      continue;
+    }
+
+    if (isCSharp) {
+      const strEnd = skipCSharpStringOrChar(line, i);
+      if (strEnd > i) {
+        blank(i, strEnd);
+        i = strEnd;
+        seenNonTrivia = true;
+        continue;
+      }
+      // Blank leading C# `[Attribute(...)]` blocks before the declaration modifiers.
+      if (!seenNonTrivia && ch === "[") {
+        let depth = 1;
+        let j = i + 1;
+        while (j < line.length && depth > 0) {
+          if (line[j] === "/" && line[j + 1] === "/") {
+            j = line.length;
+            break;
+          }
+          if (line[j] === "/" && line[j + 1] === "*") {
+            const close = line.indexOf("*/", j + 2);
+            j = close >= 0 ? close + 2 : line.length;
+            continue;
+          }
+          const sEnd = skipCSharpStringOrChar(line, j);
+          if (sEnd > j) {
+            j = sEnd;
+            continue;
+          }
+          if (line[j] === "[") depth += 1;
+          else if (line[j] === "]") depth -= 1;
+          j += 1;
+        }
+        blank(i, j);
+        i = j;
+        continue;
+      }
+    }
+
+    if (isRust) {
+      // Outer/inner attributes `#[...]` / `#![...]` (tolerating whitespace after `#` / `!`,
+      // raw strings `r#"..."#` / `br#"..."#` / `cr#"..."#`, regular strings, char/byte
+      // literals `']'` / `b']'` without breaking lifetimes `'a`, and nested block comments).
+      if (ch === "#") {
+        let open = i + 1;
+        while (open < line.length && /\s/.test(line[open])) {
+          open += 1;
+        }
+        if (line[open] === "!") {
+          open += 1;
+          while (open < line.length && /\s/.test(line[open])) {
+            open += 1;
+          }
+        }
+        if (line[open] === "[") {
+          let depth = 1;
+          let j = open + 1;
+          while (j < line.length && depth > 0) {
+            const aCh = line[j];
+            if (aCh === "/" && line[j + 1] === "/") {
+              j = line.length;
+              break;
+            }
+            if (aCh === "/" && line[j + 1] === "*") {
+              j = skipRustBlockCommentOnLine(line, j);
+              continue;
+            }
+            if (aCh === "r" || ((aCh === "b" || aCh === "c") && line[j + 1] === "r")) {
+              const rawEnd = skipRustRawStringOnLine(line, j);
+              if (rawEnd > j) {
+                j = rawEnd;
+                continue;
+              }
+            }
+            if (aCh === "b" && line[j + 1] === "'" && (j === 0 || !/[A-Za-z0-9_]/.test(line[j - 1]))) {
+              const byteLit = RUST_CHAR_LITERAL_RE.exec(line.slice(j + 1));
+              if (byteLit !== null) {
+                j += 1 + byteLit[0].length;
+                continue;
+              }
+            }
+            if (aCh === "'") {
+              const charLit = RUST_CHAR_LITERAL_RE.exec(line.slice(j));
+              if (charLit !== null) {
+                j += charLit[0].length;
+                continue;
+              }
+              j += 1;
+              continue;
+            }
+            if (aCh === '"') {
+              j = skipRustStringOnLine(line, j);
+              continue;
+            }
+            if (aCh === "[") depth += 1;
+            else if (aCh === "]") depth -= 1;
+            j += 1;
+          }
+          blank(i, j);
+          i = j;
+          continue;
+        }
+      }
+      // Rust raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) —
+      // never matches raw identifiers like `r#type` because `"` must follow `#*`.
+      if (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) {
+        const rawEnd = skipRustRawStringOnLine(line, i);
+        if (rawEnd > i) {
+          blank(i, rawEnd);
+          i = rawEnd;
+          seenNonTrivia = true;
+          continue;
+        }
+      }
+      // Rust `pub(...)` visibility specifiers: blank the parenthesized path so
+      // `super`/`crate`/module segments inside `pub(in crate::count)` cannot
+      // hijack identifier anchoring for a field named `count` or `r#super`.
+      if (
+        ch === "p" &&
+        line.startsWith("pub", i) &&
+        (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1])) &&
+        !/[A-Za-z0-9_]/.test(line[i + 3] ?? "")
+      ) {
+        let j = i + 3;
+        while (j < line.length && /\s/.test(line[j])) {
+          j += 1;
+        }
+        if (line[j] === "(") {
+          let depth = 1;
+          let k = j + 1;
+          while (k < line.length && depth > 0) {
+            if (line[k] === "/" && line[k + 1] === "*") {
+              k = skipRustBlockCommentOnLine(line, k);
+              continue;
+            }
+            if (line[k] === "(") depth += 1;
+            else if (line[k] === ")") depth -= 1;
+            k += 1;
+          }
+          blank(i, k);
+          i = k;
+          seenNonTrivia = true;
+          continue;
+        }
+      }
+      if (ch === "b" && next === "'" && (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]))) {
+        const byteLit = RUST_CHAR_LITERAL_RE.exec(line.slice(i + 1));
+        if (byteLit !== null) {
+          blank(i, i + 1 + byteLit[0].length);
+          i += 1 + byteLit[0].length;
+          seenNonTrivia = true;
+          continue;
+        }
+      }
+      if (ch === "'") {
+        const charLit = RUST_CHAR_LITERAL_RE.exec(line.slice(i));
+        if (charLit !== null) {
+          blank(i, i + charLit[0].length);
+          i += charLit[0].length;
+          seenNonTrivia = true;
+          continue;
+        }
+      }
+    }
+
+    if (isTsLike && !seenNonTrivia && ch === "@") {
+      let j = i + 1;
+      while (j < line.length && /[A-Za-z0-9_$.]/.test(line[j])) {
+        j += 1;
+      }
+      if (line[j] === "(") {
+        let depth = 1;
+        j += 1;
+        while (j < line.length && depth > 0) {
+          if (line[j] === '"' || line[j] === "'" || line[j] === "`") {
+            j = skipJsString(line, j);
+            continue;
+          }
+          if (line[j] === "(") depth += 1;
+          else if (line[j] === ")") depth -= 1;
+          j += 1;
+        }
+      }
+      blank(i, j);
+      i = j;
+      continue;
+    }
+
+    if (ch === '"' || (!isRust && ch === "'") || ((isGo || isTsLike) && ch === "`")) {
+      const quote = ch;
+      let j = i + 1;
+      while (j < line.length) {
+        if (line[j] === "\\" && !(isGo && quote === "`")) {
+          j += 2;
+          continue;
+        }
+        if (line[j] === quote) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      blank(i, j);
+      i = j;
+      seenNonTrivia = true;
+      continue;
+    }
+
+    seenNonTrivia = true;
+    i += 1;
+  }
+  return chars.join("");
+}
+
+interface CsDeclToken {
+  kind: "ident" | "punct";
+  bare: string;
+  col: number;
+  escaped: boolean;
+}
+
+const CS_DECL_MODIFIERS = new Set([
+  "public",
+  "private",
+  "protected",
+  "internal",
+  "static",
+  "readonly",
+  "const",
+  "volatile",
+  "event",
+  "new",
+  "virtual",
+  "override",
+  "abstract",
+  "sealed",
+  "extern",
+  "unsafe",
+  "async",
+  "partial",
+  "required",
+  "ref",
+  "scoped",
+  "file",
+  "fixed",
+]);
+
+const CS_STMT_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "if",
+  "else",
+  "for",
+  "foreach",
+  "while",
+  "do",
+  "switch",
+  "case",
+  "break",
+  "continue",
+  "goto",
+  "try",
+  "catch",
+  "finally",
+  "using",
+  "lock",
+  "yield",
+  "await",
+  "checked",
+  "unchecked",
+]);
+
+const CS_NON_MEMBER_NAMES = new Set([
+  "operator",
+  "implicit",
+  "explicit",
+  "this",
+  "base",
+  "get",
+  "set",
+  "init",
+  "add",
+  "remove",
+  "where",
+]);
+
+function lexCSharpScrubbedLine(scrubbed: string): CsDeclToken[] {
+  const tokens: CsDeclToken[] = [];
+  let i = 0;
+  const n = scrubbed.length;
+  while (i < n) {
+    const ch = scrubbed[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "@" && i + 1 < n && /[A-Za-z_]/.test(scrubbed[i + 1])) {
+      const start = i + 1;
+      let end = start + 1;
+      while (end < n && /[A-Za-z0-9_]/.test(scrubbed[end])) {
+        end += 1;
+      }
+      tokens.push({ kind: "ident", bare: scrubbed.slice(start, end), col: start, escaped: true });
+      i = end;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < n && /[A-Za-z0-9_]/.test(scrubbed[end])) {
+        end += 1;
+      }
+      tokens.push({ kind: "ident", bare: scrubbed.slice(i, end), col: i, escaped: false });
+      i = end;
+      continue;
+    }
+    if ((ch === "=" && scrubbed[i + 1] === ">") || (ch === ":" && scrubbed[i + 1] === ":")) {
+      tokens.push({ kind: "punct", bare: scrubbed.slice(i, i + 2), col: i, escaped: false });
+      i += 2;
+      continue;
+    }
+    tokens.push({ kind: "punct", bare: ch, col: i, escaped: false });
+    i += 1;
+  }
+  return tokens;
+}
+
+function isCsDeclPunct(tok: CsDeclToken | undefined, text: string): boolean {
+  return tok !== undefined && tok.kind === "punct" && tok.bare === text;
+}
+
+function skipBalancedCsDeclTokens(tokens: readonly CsDeclToken[], start: number, open: string, close: string): number {
+  if (!isCsDeclPunct(tokens[start], open)) {
+    return -1;
+  }
+  let depth = 1;
+  let i = start + 1;
+  while (i < tokens.length && depth > 0) {
+    const t = tokens[i];
+    if (t.kind === "punct") {
+      if (open === "<" && t.bare === "(") {
+        const next = skipBalancedCsDeclTokens(tokens, i, "(", ")");
+        if (next < 0) return -1;
+        i = next;
+        continue;
+      }
+      if (open === "<" && t.bare === "[") {
+        const next = skipBalancedCsDeclTokens(tokens, i, "[", "]");
+        if (next < 0) return -1;
+        i = next;
+        continue;
+      }
+      if (t.bare === open) depth += 1;
+      else if (t.bare === close) depth -= 1;
+    }
+    i += 1;
+  }
+  return depth === 0 ? i : -1;
+}
+
+function skipCSharpTypeExpr(tokens: readonly CsDeclToken[], start: number): number {
+  let i = start;
+  const first = tokens[i];
+  if (first === undefined) {
+    return -1;
+  }
+  if (isCsDeclPunct(first, "(")) {
+    const next = skipBalancedCsDeclTokens(tokens, i, "(", ")");
+    if (next < 0) {
+      return -1;
+    }
+    i = next;
+  } else if (first.kind === "ident") {
+    i += 1;
+    if (isCsDeclPunct(tokens[i], "::")) {
+      i += 1;
+      if (tokens[i]?.kind !== "ident") {
+        return -1;
+      }
+      i += 1;
+    }
+    if (isCsDeclPunct(tokens[i], "<")) {
+      const next = skipBalancedCsDeclTokens(tokens, i, "<", ">");
+      if (next < 0) {
+        return -1;
+      }
+      i = next;
+    }
+    while (isCsDeclPunct(tokens[i], ".")) {
+      i += 1;
+      if (tokens[i]?.kind !== "ident") {
+        return -1;
+      }
+      i += 1;
+      if (isCsDeclPunct(tokens[i], "<")) {
+        const next = skipBalancedCsDeclTokens(tokens, i, "<", ">");
+        if (next < 0) {
+          return -1;
+        }
+        i = next;
+      }
+    }
+  } else {
+    return -1;
+  }
+  // Consume nullable `?`, pointer `*`, and array rank `[...]` suffixes.
+  for (;;) {
+    if (isCsDeclPunct(tokens[i], "?") || isCsDeclPunct(tokens[i], "*")) {
+      i += 1;
+    } else if (isCsDeclPunct(tokens[i], "[")) {
+      const next = skipBalancedCsDeclTokens(tokens, i, "[", "]");
+      if (next < 0) {
+        return -1;
+      }
+      i = next;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function isValidCSharpDeclaredName(tok: CsDeclToken | undefined): tok is CsDeclToken {
+  if (tok === undefined || tok.kind !== "ident") {
+    return false;
+  }
+  if (tok.escaped) {
+    return true;
+  }
+  return !DECL_NOISE_KEYWORDS.has(tok.bare) && !CS_NON_MEMBER_NAMES.has(tok.bare);
+}
+
+/** Extract declared C# type/member/enum-member identifier(s) and their exact
+ *  0-based UTF-16 column from an already-scrubbed single line, skipping
+ *  modifiers (`static`, `const`, `event`, `readonly`, `volatile`, `ref`, etc.)
+ *  and full generic/nullable/array/tuple type expressions so type names and
+ *  type arguments can never hijack member anchoring. */
+function extractCSharpDeclIdents(scrubbed: string): Array<{ name: string; column: number }> {
+  const tokens = lexCSharpScrubbedLine(scrubbed);
+  if (tokens.length === 0) {
+    return [];
+  }
+  let i = 0;
+  let sawNew = false;
+  let sawModifier = false;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.kind !== "ident" || tok.escaped || !CS_DECL_MODIFIERS.has(tok.bare)) {
+      break;
+    }
+    if (tok.bare === "fixed" && isCsDeclPunct(tokens[i + 1], "(")) {
+      return [];
+    }
+    if (tok.bare === "new") {
+      sawNew = true;
+    }
+    sawModifier = true;
+    i += 1;
+  }
+
+  const head = tokens[i];
+  if (head === undefined) {
+    return [];
+  }
+  if (head.kind === "ident" && !head.escaped) {
+    if (CS_STMT_KEYWORDS.has(head.bare)) {
+      return [];
+    }
+    if (head.bare === "namespace") {
+      const segs: Array<{ name: string; column: number }> = [];
+      let k = i + 1;
+      while (tokens[k]?.kind === "ident") {
+        segs.push({ name: tokens[k].bare, column: tokens[k].col });
+        k += 1;
+        if (!isCsDeclPunct(tokens[k], ".")) {
+          break;
+        }
+        k += 1;
+      }
+      return segs.reverse();
+    }
+    if (head.bare === "class" || head.bare === "struct" || head.bare === "interface" || head.bare === "enum") {
+      const nameTok = tokens[i + 1];
+      return nameTok?.kind === "ident" ? [{ name: nameTok.bare, column: nameTok.col }] : [];
+    }
+    if (head.bare === "record") {
+      let nameIdx = i + 1;
+      if (
+        tokens[nameIdx]?.kind === "ident" &&
+        !tokens[nameIdx].escaped &&
+        (tokens[nameIdx].bare === "class" || tokens[nameIdx].bare === "struct")
+      ) {
+        nameIdx += 1;
+      }
+      const nameTok = tokens[nameIdx];
+      return nameTok?.kind === "ident" ? [{ name: nameTok.bare, column: nameTok.col }] : [];
+    }
+    if (head.bare === "delegate") {
+      const afterRet = skipCSharpTypeExpr(tokens, i + 1);
+      if (afterRet < 0) {
+        return [];
+      }
+      const nameTok = tokens[afterRet];
+      return isValidCSharpDeclaredName(nameTok) ? [{ name: nameTok.bare, column: nameTok.col }] : [];
+    }
+  }
+
+  // Finalizer: `~ClassName()`
+  if (isCsDeclPunct(head, "~") && tokens[i + 1]?.kind === "ident" && isCsDeclPunct(tokens[i + 2], "(")) {
+    return [{ name: tokens[i + 1].bare, column: tokens[i + 1].col }];
+  }
+
+  const afterType = skipCSharpTypeExpr(tokens, i);
+  if (afterType < 0) {
+    return [];
+  }
+
+  // Member with leading `<TypeExpr>` (fields, constants, properties, events, methods,
+  // explicit interface implementations, multi-declarator fields).
+  if (tokens[afterType]?.kind === "ident") {
+    const out: Array<{ name: string; column: number }> = [];
+    let k = afterType;
+    // Skip optional explicit interface qualifier chain `IFoo<T>.Bar` to reach leaf name.
+    while (tokens[k]?.kind === "ident") {
+      let probe = k + 1;
+      if (isCsDeclPunct(tokens[probe], "<")) {
+        const afterG = skipBalancedCsDeclTokens(tokens, probe, "<", ">");
+        if (afterG < 0) {
+          break;
+        }
+        probe = afterG;
+      }
+      if (isCsDeclPunct(tokens[probe], ".") && tokens[probe + 1]?.kind === "ident") {
+        k = probe + 1;
+        continue;
+      }
+      break;
+    }
+    const nameTok = tokens[k];
+    if (!isValidCSharpDeclaredName(nameTok)) {
+      return [];
+    }
+    let afterName = k + 1;
+    if (isCsDeclPunct(tokens[afterName], "<")) {
+      const afterG = skipBalancedCsDeclTokens(tokens, afterName, "<", ">");
+      if (afterG >= 0) {
+        afterName = afterG;
+      }
+    }
+    const nextTok = tokens[afterName];
+    const validFollower =
+      nextTok === undefined ||
+      isCsDeclPunct(nextTok, "(") ||
+      isCsDeclPunct(nextTok, "{") ||
+      isCsDeclPunct(nextTok, "=>") ||
+      isCsDeclPunct(nextTok, "=") ||
+      isCsDeclPunct(nextTok, ";") ||
+      isCsDeclPunct(nextTok, ",");
+    if (!validFollower) {
+      return [];
+    }
+    out.push({ name: nameTok.bare, column: nameTok.col });
+
+    // Multi-declarator fields (`public Order A = null, Order = null;`).
+    if (isCsDeclPunct(nextTok, "=") || isCsDeclPunct(nextTok, ",")) {
+      let p = afterName;
+      let paren = 0;
+      let bracket = 0;
+      let brace = 0;
+      while (p < tokens.length) {
+        const t = tokens[p];
+        if (t.kind === "punct") {
+          if (t.bare === "(") paren += 1;
+          else if (t.bare === ")" && paren > 0) paren -= 1;
+          else if (t.bare === "[") bracket += 1;
+          else if (t.bare === "]" && bracket > 0) bracket -= 1;
+          else if (t.bare === "{") brace += 1;
+          else if (t.bare === "}" && brace > 0) brace -= 1;
+          else if (paren === 0 && bracket === 0 && brace === 0) {
+            if (t.bare === "<") {
+              const afterAngle = skipBalancedCsDeclTokens(tokens, p, "<", ">");
+              const nextAfter = afterAngle >= 0 ? tokens[afterAngle] : undefined;
+              if (
+                afterAngle > p &&
+                !tokens.slice(p + 1, afterAngle - 1).some((tok) => isCsDeclPunct(tok, ";") || isCsDeclPunct(tok, "=")) &&
+                (nextAfter === undefined ||
+                  isCsDeclPunct(nextAfter, "(") ||
+                  isCsDeclPunct(nextAfter, "{") ||
+                  isCsDeclPunct(nextAfter, ".") ||
+                  isCsDeclPunct(nextAfter, "[") ||
+                  isCsDeclPunct(nextAfter, ",") ||
+                  isCsDeclPunct(nextAfter, ";") ||
+                  isCsDeclPunct(nextAfter, "?"))
+              ) {
+                p = afterAngle;
+                continue;
+              }
+            }
+            if (t.bare === ";") {
+              break;
+            }
+            if (t.bare === ",") {
+              const cand = tokens[p + 1];
+              const afterCand = tokens[p + 2];
+              const candFollow =
+                afterCand === undefined ||
+                isCsDeclPunct(afterCand, "=") ||
+                isCsDeclPunct(afterCand, ",") ||
+                isCsDeclPunct(afterCand, ";");
+              if (isValidCSharpDeclaredName(cand) && candFollow) {
+                out.push({ name: cand.bare, column: cand.col });
+              }
+            }
+          }
+        }
+        p += 1;
+      }
+    }
+    return out;
+  }
+
+  // Constructor (`public Order(Order other)`) or enum member (`Order = 1,` / `Order,`).
+  if (afterType === i + 1 && isValidCSharpDeclaredName(head)) {
+    const nextTok = tokens[afterType];
+    if (!sawNew && isCsDeclPunct(nextTok, "(")) {
+      return [{ name: head.bare, column: head.col }];
+    }
+    if (
+      !sawModifier &&
+      (nextTok === undefined ||
+        isCsDeclPunct(nextTok, "=") ||
+        isCsDeclPunct(nextTok, ",") ||
+        isCsDeclPunct(nextTok, "}"))
+    ) {
+      return [{ name: head.bare, column: head.col }];
+    }
+  }
+  return [];
+}
+
+function skipBalancedTsAngles(scrubbed: string, openIdx: number): number {
+  if (scrubbed[openIdx] !== "<") {
+    return -1;
+  }
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < scrubbed.length && depth > 0) {
+    const ch = scrubbed[i];
+    if (ch === "=" && scrubbed[i + 1] === ">") {
+      i += 2;
+      continue;
+    }
+    if (ch === "<") {
+      depth += 1;
+    } else if (ch === ">") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return depth === 0 ? i : -1;
+}
+
+const TS_MEMBER_HEAD_RE =
+  /^\s*(?:(?:export|default|declare|public|private|protected|static|readonly|override|abstract|accessor|async|get|set)\s+)*#?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:[?!]\s*)?/d;
+
+function extractTsMemberIdent(scrubbed: string): { name: string; column: number } | undefined {
+  const m = TS_MEMBER_HEAD_RE.exec(scrubbed);
+  if (m === null || m.indices?.[1] === undefined || DECL_NOISE_KEYWORDS.has(m[1])) {
+    return undefined;
+  }
+  let restIdx = m[0].length;
+  if (scrubbed[restIdx] === "<") {
+    const afterAngles = skipBalancedTsAngles(scrubbed, restIdx);
+    if (afterAngles < 0) {
+      return undefined;
+    }
+    restIdx = afterAngles;
+    while (restIdx < scrubbed.length && /\s/.test(scrubbed[restIdx])) {
+      restIdx += 1;
+    }
+    if (restIdx < scrubbed.length && scrubbed[restIdx] !== "(") {
+      return undefined;
+    }
+    return { name: m[1], column: m.indices[1][0] };
+  }
+  if (/^(?::(?!:)|=(?!=)|\(|\{|;|,|$)/.test(scrubbed.slice(restIdx))) {
+    return { name: m[1], column: m.indices[1][0] };
+  }
+  return undefined;
+}
+
+function buildIdentAnchorRegexes(name: string, languageId: string | undefined): RegExp[] {
+  const bare = stripRawIdentPrefix(name, languageId);
+  if (bare.length === 0) {
+    return [];
+  }
+  const escaped = escapeRegex(bare);
+  const prefix = languageId === "rust" ? "(?:r#)?" : languageId === "csharp" ? "@?" : "";
+  const regexes: RegExp[] = [];
+  if (languageId === "rust") {
+    regexes.push(
+      new RegExp(
+        `^\\s*(?:(?:pub|default|const|unsafe|async|extern|auto)\\s+)*(?:fn|struct|enum|trait|type|union|mod)\\s+${prefix}(${escaped})(?![A-Za-z0-9_$])`,
+        "d",
+      ),
+      new RegExp(
+        `^\\s*(?:(?:pub|default|unsafe|extern)\\s+)*(?:const\\s+(?!fn\\b|unsafe\\b|extern\\b|trait\\b)|(?:static|let)\\s+(?:mut\\s+)?)${prefix}(${escaped})(?![A-Za-z0-9_$])`,
+        "d",
+      ),
+    );
+  } else if (languageId === "go") {
+    regexes.push(
+      new RegExp(
+        `^\\s*(?:func(?:\\s*\\([^)]*\\)\\s*|\\s+)|(?:type|const|var)\\s+)(${escaped})(?![A-Za-z0-9_$])`,
+        "d",
+      ),
+      new RegExp(`^\\s*(${escaped})(?![A-Za-z0-9_$])`, "d"),
+    );
+  } else if (isTsLikeLanguage(languageId)) {
+    regexes.push(
+      new RegExp(
+        `^\\s*(?:(?:export|default|declare|abstract|async)\\s+)*(?:function(?:\\s*\\*\\s*|\\s+)|(?:const\\s+)?enum\\s+|(?:class|interface|type|namespace)\\s+|const\\s+(?!enum\\b)|(?:let|var)\\s+)(${escaped})(?![A-Za-z0-9_$])`,
+        "d",
+      ),
+    );
+  } else if (languageId === "python") {
+    regexes.push(new RegExp(`^\\s*(?:async\\s+)?(?:def|class)\\s+(${escaped})(?![A-Za-z0-9_$])`, "d"));
+  } else if (languageId !== "csharp") {
+    regexes.push(
+      new RegExp(
+        `(?:\\bfunc(?:\\s*\\([^)]*\\)\\s*|\\s+)|\\b(?:fn|def|class|struct|enum|trait|interface|type|mod|const|let|var|record(?:\\s+(?:class|struct))?|namespace)\\s+|\\bfunction(?:\\s*\\*\\s*|\\s+))${prefix}(${escaped})(?![A-Za-z0-9_$])`,
+        "d",
+      ),
+    );
+  }
+  const memberDeclRe = new RegExp(
+    `(?<![A-Za-z0-9_$])${prefix}(${escaped})(?![A-Za-z0-9_$])\\s*(?:[?!]\\s*)?(?::(?!:)|=(?!=)|;|,|\\{|\\(|=>)`,
+    "d",
+  );
+  const callishRe = new RegExp(
+    `(?<![A-Za-z0-9_$])${prefix}(${escaped})\\s*(?:<[^>]*>|\\[[^\\]]*\\])?\\s*\\(`,
+    "d",
+  );
+  const wordRe = new RegExp(`(?<![A-Za-z0-9_$])${prefix}(${escaped})(?![A-Za-z0-9_$])`, "d");
+  regexes.push(memberDeclRe, callishRe, wordRe);
+  return regexes;
+}
+
+/** Locate the 0-based UTF-16 column of identifier token `name` inside `line`,
+ *  skipping comments, strings, Rust `#[...]` / `pub(...)`, Go struct tags,
+ *  and C# `[...]` attributes so `textDocument/references` never lands on col 0
+ *  or a visibility modifier. For Rust `r#ident` and C# `@ident`, lands directly
+ *  on the identifier body characters. */
+export function anchorIdentifierColumn(
+  line: string,
+  name: string,
+  languageId: string | undefined,
+): number | undefined {
+  const bare = stripRawIdentPrefix(name, languageId);
+  if (bare.length === 0) {
+    return undefined;
+  }
+  const scrubbed = scrubLineForIdentMatch(line, languageId);
+  if (languageId === "csharp") {
+    const declHit = extractCSharpDeclIdents(scrubbed).find((d) => d.name === bare);
+    if (declHit !== undefined) {
+      return declHit.column;
+    }
+  } else if (isTsLikeLanguage(languageId)) {
+    const memberHit = extractTsMemberIdent(scrubbed);
+    if (memberHit !== undefined && memberHit.name === bare) {
+      return memberHit.column;
+    }
+  }
+  const regexes = buildIdentAnchorRegexes(name, languageId);
+  for (const re of regexes) {
+    const m = re.exec(scrubbed);
+    const col = m?.indices?.[1]?.[0];
+    if (col !== undefined && col >= 0) {
+      return col;
+    }
+  }
+  return undefined;
+}
+
+const DECL_NOISE_KEYWORDS = new Set([
+  "pub",
+  "public",
+  "private",
+  "protected",
+  "internal",
+  "readonly",
+  "static",
+  "const",
+  "let",
+  "var",
+  "mut",
+  "async",
+  "unsafe",
+  "extern",
+  "export",
+  "default",
+  "declare",
+  "abstract",
+  "override",
+  "virtual",
+  "sealed",
+  "partial",
+  "new",
+  "required",
+  "volatile",
+  "ref",
+  "event",
+  "delegate",
+  "scoped",
+  "file",
+  "fixed",
+  "fn",
+  "func",
+  "def",
+  "function",
+  "class",
+  "struct",
+  "enum",
+  "trait",
+  "interface",
+  "type",
+  "union",
+  "mod",
+  "impl",
+  "record",
+  "return",
+  "if",
+  "else",
+  "for",
+  "foreach",
+  "while",
+  "do",
+  "match",
+  "switch",
+  "case",
+  "break",
+  "continue",
+  "goto",
+  "pass",
+  "yield",
+  "await",
+  "raise",
+  "throw",
+  "try",
+  "catch",
+  "finally",
+  "lock",
+  "import",
+  "from",
+  "use",
+  "using",
+  "package",
+  "namespace",
+  "self",
+  "this",
+  "super",
+  "base",
+  "operator",
+  "implicit",
+  "explicit",
+]);
+
+/** Extract the declared identifier token and 0-based column from a single
+ *  declaration line when a server omits a field/attribute/variant from
+ *  `documentSymbol` during `<file>:<line>` lookup. */
+export function extractDeclaredIdentifierOnLine(
+  line: string,
+  languageId: string | undefined,
+): { name: string; column: number } | undefined {
+  const scrubbed = scrubLineForIdentMatch(line, languageId);
+  const trimmed = scrubbed.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  if (languageId === "csharp") {
+    return extractCSharpDeclIdents(scrubbed)[0];
+  }
+
+  if (languageId === "rust") {
+    const rsItemDecl =
+      /^\s*(?:(?:pub|default|const|unsafe|async|extern|auto)\s+)*(?:fn|struct|enum|trait|type|union|mod)\s+(r#)?([A-Za-z_][A-Za-z0-9_]*)/d.exec(
+        scrubbed,
+      );
+    if (
+      rsItemDecl !== null &&
+      rsItemDecl.indices?.[2] !== undefined &&
+      (rsItemDecl[1] === "r#" || !DECL_NOISE_KEYWORDS.has(rsItemDecl[2]))
+    ) {
+      return { name: rsItemDecl[2], column: rsItemDecl.indices[2][0] };
+    }
+    const rsValueDecl =
+      /^\s*(?:(?:pub|default|unsafe|extern)\s+)*(?:const\s+(?!fn\b|unsafe\b|extern\b|trait\b)|(?:static|let)\s+(?:mut\s+)?)(r#)?([A-Za-z_][A-Za-z0-9_]*)/d.exec(
+        scrubbed,
+      );
+    if (
+      rsValueDecl !== null &&
+      rsValueDecl.indices?.[2] !== undefined &&
+      (rsValueDecl[1] === "r#" || !DECL_NOISE_KEYWORDS.has(rsValueDecl[2]))
+    ) {
+      return { name: rsValueDecl[2], column: rsValueDecl.indices[2][0] };
+    }
+    const rsMember =
+      /^\s*(?:pub\s+)?(r#)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::(?!:)|,|=(?!=)|\(|\{|$)/d.exec(scrubbed);
+    if (
+      rsMember !== null &&
+      rsMember.indices?.[2] !== undefined &&
+      (rsMember[1] === "r#" || !DECL_NOISE_KEYWORDS.has(rsMember[2]))
+    ) {
+      return { name: rsMember[2], column: rsMember.indices[2][0] };
+    }
+    return undefined;
+  }
+
+  if (isTsLikeLanguage(languageId)) {
+    const tsDecl =
+      /^\s*(?:(?:export|default|declare|abstract|async)\s+)*(?:function(?:\s*\*\s*|\s+)|(?:const\s+)?enum\s+|(?:class|interface|type|namespace)\s+|const\s+(?!enum\b)|(?:let|var)\s+)([A-Za-z_$][A-Za-z0-9_$]*)/d.exec(
+        scrubbed,
+      );
+    if (tsDecl !== null && tsDecl.indices?.[1] !== undefined && !DECL_NOISE_KEYWORDS.has(tsDecl[1])) {
+      return { name: tsDecl[1], column: tsDecl.indices[1][0] };
+    }
+    return extractTsMemberIdent(scrubbed);
+  }
+
+  if (languageId === "go") {
+    const goDecl =
+      /^\s*(?:func(?:\s*\([^)]*\)\s*|\s+)|(?:type|const|var)\s+)([A-Za-z_][A-Za-z0-9_]*)/d.exec(scrubbed);
+    if (goDecl !== null && goDecl.indices?.[1] !== undefined && !DECL_NOISE_KEYWORDS.has(goDecl[1])) {
+      return { name: goDecl[1], column: goDecl.indices[1][0] };
+    }
+    // Pointer-embedded struct field (`\t*Inner`, `\t*pkg.Inner`, `\t*Inner[T]`).
+    const goPtrEmbed = /^\s*\*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)\b/d.exec(scrubbed);
+    if (goPtrEmbed !== null && goPtrEmbed.indices?.[1] !== undefined && !DECL_NOISE_KEYWORDS.has(goPtrEmbed[1])) {
+      return { name: goPtrEmbed[1], column: goPtrEmbed.indices[1][0] };
+    }
+    // Package-qualified value-embedded struct field (`\tpkg.Inner`, `\tpkg.Inner[T]`).
+    const goQualEmbed = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[|$)/d.exec(scrubbed);
+    if (goQualEmbed !== null && goQualEmbed.indices?.[1] !== undefined && !DECL_NOISE_KEYWORDS.has(goQualEmbed[1])) {
+      return { name: goQualEmbed[1], column: goQualEmbed.indices[1][0] };
+    }
+    const goField = /^\s*([A-Za-z_][A-Za-z0-9_]*)\b/d.exec(scrubbed);
+    if (goField !== null && goField.indices?.[1] !== undefined && !DECL_NOISE_KEYWORDS.has(goField[1])) {
+      return { name: goField[1], column: goField.indices[1][0] };
+    }
+    return undefined;
+  }
+
+  if (languageId === "python") {
+    const pyDecl = /^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/d.exec(scrubbed);
+    if (pyDecl !== null && pyDecl.indices?.[1] !== undefined && !DECL_NOISE_KEYWORDS.has(pyDecl[1])) {
+      return { name: pyDecl[1], column: pyDecl.indices[1][0] };
+    }
+    const pyAttr = /^\s*(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=(?!=))/d.exec(scrubbed);
+    if (pyAttr !== null && pyAttr.indices?.[1] !== undefined && !DECL_NOISE_KEYWORDS.has(pyAttr[1])) {
+      return { name: pyAttr[1], column: pyAttr.indices[1][0] };
+    }
+    return undefined;
+  }
+
+  const fallbackKw =
+    /(?:\bfunc(?:\s*\([^)]*\)\s*|\s+)|\b(?:fn|def|class|struct|enum|trait|interface|type|mod|const|let|var)\s+|\bfunction(?:\s*\*\s*|\s+))([A-Za-z_$][A-Za-z0-9_$]*)/d.exec(
+      scrubbed,
+    );
+  if (fallbackKw !== null && fallbackKw.indices?.[1] !== undefined && !DECL_NOISE_KEYWORDS.has(fallbackKw[1])) {
+    return { name: fallbackKw[1], column: fallbackKw.indices[1][0] };
+  }
+  return undefined;
+}
+
 /** Narrow any symbol's range/selectionRange to its declaration-head identifier
  *  cursor, walking past leading doc comments, attributes, and decorators. */
 export function narrowAnySymbolCursor(
@@ -4486,20 +5576,28 @@ export function narrowAnySymbolCursor(
   }
 
   const scanEnd = Math.min(lines.length - 1, Math.max(headLine, sel?.end.line ?? effEnd));
-  const escaped = escapeRegex(entry.bareName);
-  const declRe = new RegExp(
-    `(?:\\bfunc(?:\\s*\\([^)]*\\)\\s*|\\s+)|\\b(?:fn|def|class|struct|enum|trait|interface|type|mod|const|let|var|static|record(?:\\s+(?:class|struct))?)\\s+|\\bfunction(?:\\s*\\*\\s*|\\s+))(${escaped})(?![A-Za-z0-9_$])`,
-    "d",
-  );
-  const callishRe = new RegExp(`(?<![A-Za-z0-9_$])(${escaped})\\s*(?:<[^>]*>|\\[[^\\]]*\\])?\\s*\\(`, "d");
-  const wordRe = new RegExp(`(?<![A-Za-z0-9_$])(${escaped})(?![A-Za-z0-9_$])`, "d");
-
-  for (const re of [declRe, callishRe, wordRe]) {
+  const bare = stripRawIdentPrefix(entry.bareName, languageId);
+  if (bare.length > 0) {
+    const scrubbedLines: string[] = [];
     for (let l = headLine; l <= scanEnd; l++) {
-      const m = re.exec(lines[l]);
-      const col = m?.indices?.[1]?.[0];
-      if (col !== undefined && col >= 0) {
-        return { uri, line: l, character: col };
+      scrubbedLines.push(scrubLineForIdentMatch(lines[l], languageId));
+    }
+    if (languageId === "csharp") {
+      for (let offset = 0; offset < scrubbedLines.length; offset++) {
+        const declHit = extractCSharpDeclIdents(scrubbedLines[offset]).find((d) => d.name === bare);
+        if (declHit !== undefined) {
+          return { uri, line: headLine + offset, character: declHit.column };
+        }
+      }
+    }
+    const regexes = buildIdentAnchorRegexes(entry.bareName, languageId);
+    for (const re of regexes) {
+      for (let offset = 0; offset < scrubbedLines.length; offset++) {
+        const m = re.exec(scrubbedLines[offset]);
+        const col = m?.indices?.[1]?.[0];
+        if (col !== undefined && col >= 0) {
+          return { uri, line: headLine + offset, character: col };
+        }
       }
     }
   }
@@ -4832,11 +5930,30 @@ function collapseTsAssignedDuplicatesAny(
   return out;
 }
 
+export interface ResolveAnySymbolOptions {
+  /** Include qualified symbol names as candidate labels on ambiguous refusals. */
+  includeQualifiedLabels?: boolean;
+  /** Keep field-vs-method collisions strictly ambiguous instead of preferring non-fields. */
+  keepFieldCollisionsAmbiguous?: boolean;
+  /** On `<file>:<line>`, if no DocumentSymbol declares on `line`, extract a member
+   *  declaration directly on `line` when enclosed inside a non-callable container. */
+  allowLineFallback?: boolean;
+}
+
+const NON_CALLABLE_CONTAINERS = new Set<OutlineSymbolKind>(["struct", "enum", "interface", "class", "trait"]);
+
+function symbolBareMatches(entryBare: string, queryName: string, languageId: string | undefined): boolean {
+  if (entryBare === queryName) {
+    return true;
+  }
+  return stripRawIdentPrefix(entryBare, languageId) === stripRawIdentPrefix(queryName, languageId);
+}
+
 /**
- * General symbol resolver for `c80 body`: resolves callables AND non-callable
- * declarations (`struct`, `enum`, `trait`, `interface`, `class`, `type`, `impl`,
- * `module`, top-level `const`/`var`) via `documentSymbols(uri)` with explicit
- * `kindScheme`.
+ * General symbol resolver for `c80 body` and `c80 refs`: resolves callables AND
+ * non-callable declarations (`struct`, `enum`, `trait`, `interface`, `class`,
+ * `type`, `field`, `impl`, `module`, top-level `const`/`var`) via
+ * `documentSymbols(uri)` with explicit `kindScheme`.
  */
 export async function resolveAnySymbolTarget(
   extractor: DocumentSymbolCapable,
@@ -4844,6 +5961,7 @@ export async function resolveAnySymbolTarget(
   spec: CallableSpec,
   kindScheme: KindScheme = "lsp",
   languageId?: string,
+  options?: ResolveAnySymbolOptions,
 ): Promise<SymbolResolveResult> {
   const canonFile = canonicalRoot(filePath);
   const uri = pathToFileURL(canonFile).href;
@@ -4912,7 +6030,14 @@ export async function resolveAnySymbolTarget(
       return {
         status: "ambiguous",
         candidates: exact.map((p) =>
-          toCandidate(p.resolved.cursor, languageId === "csharp" ? p.entry.signatureLabel : undefined),
+          toCandidate(
+            p.resolved.cursor,
+            languageId === "csharp"
+              ? p.entry.signatureLabel
+              : options?.includeQualifiedLabels === true
+                ? p.resolved.symbol
+                : undefined,
+          ),
         ),
         message: `multiple symbols defined on ${filePath}:${spec.line}`,
         ...(languageId === "rust"
@@ -4951,6 +6076,28 @@ export async function resolveAnySymbolTarget(
           b.entry.depth - a.entry.depth ||
           Number(a.entry.outlineKind === "impl") - Number(b.entry.outlineKind === "impl"),
       );
+    if (
+      options?.allowLineFallback === true &&
+      (enclosing.length === 0 || NON_CALLABLE_CONTAINERS.has(enclosing[0].entry.outlineKind))
+    ) {
+      const decl = extractDeclaredIdentifierOnLine(lines[spec.line - 1] ?? "", languageId);
+      if (decl !== undefined) {
+        const sep = languageId === "rust" ? "::" : ".";
+        const prefix = enclosing.length > 0 ? `${enclosing[0].resolved.symbol}${sep}` : "";
+        return {
+          status: "ok",
+          target: {
+            symbol: `${prefix}${decl.name}`,
+            kind: enclosing.length > 0 ? "field" : "other",
+            cursor: { uri, line: spec.line - 1, character: decl.column },
+            defLine: spec.line,
+            rangeStartLine: spec.line,
+            rangeEndLine: spec.line,
+            isCallable: false,
+          },
+        };
+      }
+    }
     if (enclosing.length > 0) {
       return { status: "ok", target: enclosing[0].resolved };
     }
@@ -4973,7 +6120,7 @@ export async function resolveAnySymbolTarget(
       return false;
     }
     if (languageId === "csharp" && csQuery !== undefined) {
-      if (entry.bareName !== csQuery.bareName) {
+      if (!symbolBareMatches(entry.bareName, csQuery.bareName, languageId)) {
         return false;
       }
       if (csQuery.paramList !== undefined && entry.paramList !== csQuery.paramList) {
@@ -4994,9 +6141,12 @@ export async function resolveAnySymbolTarget(
       return matchesContainerSuffix(entry.containerAliasLayers, parsed.containers);
     }
     if (parsed.containers.length === 0) {
-      return entry.bareName === parsed.name;
+      return symbolBareMatches(entry.bareName, parsed.name, languageId);
     }
-    return entry.bareName === parsed.name && matchesContainerSuffix(entry.containerAliasLayers, parsed.containers);
+    return (
+      symbolBareMatches(entry.bareName, parsed.name, languageId) &&
+      matchesContainerSuffix(entry.containerAliasLayers, parsed.containers)
+    );
   });
 
   const dedup = new Map<string, { entry: FlattenedAnySymbol; resolved: ResolvedSymbolTarget }>();
@@ -5094,10 +6244,10 @@ export async function resolveAnySymbolTarget(
     }
   }
 
-  // Prefer non-field declarations (e.g. Rust `Config::timeout` getter method
-  // colliding with struct field `Config.timeout`), while standalone field
-  // queries with no colliding non-field still resolve cleanly.
-  if (surviving.length > 1) {
+  // Prefer non-field declarations for `body` (e.g. Rust `Config::timeout` getter
+  // method colliding with struct field `Config.timeout`), while keeping field
+  // collisions ambiguous for `refs` when `keepFieldCollisionsAmbiguous` is set.
+  if (surviving.length > 1 && options?.keepFieldCollisionsAmbiguous !== true) {
     const nonField = surviving.filter((p) => p.entry.outlineKind !== "field");
     if (nonField.length > 0 && nonField.length < surviving.length) {
       surviving = nonField;
@@ -5116,7 +6266,14 @@ export async function resolveAnySymbolTarget(
   return {
     status: "ambiguous",
     candidates: surviving.map((p) =>
-      toCandidate(p.resolved.cursor, languageId === "csharp" ? p.entry.signatureLabel : undefined),
+      toCandidate(
+        p.resolved.cursor,
+        languageId === "csharp"
+          ? p.entry.signatureLabel
+          : options?.includeQualifiedLabels === true
+            ? p.resolved.symbol
+            : undefined,
+      ),
     ),
     message: `multiple declarations match '${spec.symbolSpec}' in ${filePath}`,
     ...(languageId === "rust"

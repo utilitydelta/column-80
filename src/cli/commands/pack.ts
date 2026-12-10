@@ -22,6 +22,7 @@ import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import { EXIT_OK, EXIT_REFUSAL, type CliEnvelope, type CliErrorCode } from "../protocol";
 import type { ShapeResult } from "../shapeCore";
+import { MAX_CONTEXT_LINES, MIN_CONTEXT_LINES } from "../verbatimWindows";
 import { formatBodyText } from "./body";
 
 export interface PackOptions {
@@ -30,6 +31,8 @@ export interface PackOptions {
   maxTypes: number;
   maxLines: number;
   maxCallers: number;
+  context?: number;
+  withImports?: boolean;
   noShapes: boolean;
   noReach: boolean;
   noCallers: boolean;
@@ -103,6 +106,12 @@ export function formatPackText(result: PackResult, workspaceRoot: string): strin
   const sections: string[] = [];
 
   sections.push(`=== body ===\n${formatBodyText(result.body, workspaceRoot)}`);
+
+  if (result.imports !== undefined) {
+    sections.push(
+      `--- imports (${displayPath(result.file, workspaceRoot)}:${result.imports.startLine}-${result.imports.endLine}) ---\n${result.imports.text}`,
+    );
+  }
 
   if (result.shapes !== undefined) {
     const body =
@@ -268,6 +277,18 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
       "--max-callers must be a positive integer",
     );
   }
+  if (
+    opts.context !== undefined &&
+    (!Number.isInteger(opts.context) || opts.context < MIN_CONTEXT_LINES || opts.context > MAX_CONTEXT_LINES)
+  ) {
+    return failure(
+      fallbackWorkspaceRoot,
+      started,
+      opts.processStartMs,
+      "usage",
+      `--context must be an integer between ${MIN_CONTEXT_LINES} and ${MAX_CONTEXT_LINES}`,
+    );
+  }
 
   const parsed = parseCallableTargetSpec(opts.target);
   if (parsed === undefined) {
@@ -328,6 +349,8 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
         maxTypes: opts.maxTypes ?? DEFAULT_PACK_MAX_TYPES,
         maxLines: opts.maxLines ?? DEFAULT_PACK_MAX_LINES,
         maxCallers: opts.maxCallers ?? DEFAULT_PACK_MAX_CALLERS,
+        ...(opts.context !== undefined ? { context: opts.context } : {}),
+        withImports: opts.withImports === true,
         noShapes: opts.noShapes,
         noReach: opts.noReach,
         noCallers: opts.noCallers,

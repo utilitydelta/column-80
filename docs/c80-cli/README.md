@@ -1,6 +1,6 @@
 # `c80`
 
-Offline local LSP CLI for coding agents (Claude Code, AGY, Codex). Replaces full-file reads with shell-safe file outlines (`outline`), surgical symbol bodies (`body`), one-shot function packs (`pack`), bounded cross-file type shapes (`shape`), production-first call-hierarchy callers (`callers`), compiler-directed verification (`verify`), and in-memory session usage stats (`stats`) across **Rust, Go, TypeScript/JavaScript, Python, and C# (Roslyn)**, with zero VS Code dependency and zero telemetry.
+Offline local LSP CLI for coding agents (Claude Code, AGY, Codex). Replaces full-file reads with shell-safe file outlines (`outline`), surgical symbol bodies (`body`), one-shot function packs (`pack`), bounded cross-file type shapes (`shape`), production-first call-hierarchy callers (`callers`), workspace symbol and field references (`refs`), compiler-directed verification (`verify`), and in-memory session usage stats (`stats`) across **Rust, Go, TypeScript/JavaScript, Python, and C# (Roslyn)**, with zero VS Code dependency and zero telemetry.
 
 ## Install
 
@@ -29,8 +29,8 @@ c80 skill --pointer
 Why the 2-line pointer matters: in controlled benchmarks, `SKILL.md` alone triggered in **28%** (`5/18`) of runs. Adding these two lines to `CLAUDE.md` or `AGENTS.md` lifted adoption to **100%** (`6/6`):
 
 ```markdown
-- Before full-file reads, inspect types first with `c80 shape <TypeName...> --lang <lang>` (`--file <path>` or Go `pkg.Type` on collisions), orient with `c80 outline <file...> --exported --depth 1`, batch symbol reads with `c80 body <file>::<sym...>`, or pull a function's editing context with `c80 pack <file>::<fn>`.
-- Before refactoring signatures or tracing callers, run `c80 callers <file>::<symbol> [--no-tests] [--usages] [--reach]` (skip confirmation grep when it succeeds; treat 0 callers as proven only when `provenZero` is true), and check edits with `c80 verify <file> --remediate`.
+- Before full-file reads, inspect types first with `c80 shape <TypeName...> --lang <lang>` (`--file <path>` or Go `pkg.Type` on collisions), orient with `c80 outline <file...> --exported --depth 1`, batch symbol reads with `c80 body <file>::<sym...> [--with-imports] [--context <n>]`, or pull a function's editing context with `c80 pack <file>::<fn> [--with-imports]`.
+- Before refactoring signatures or tracing callers/fields, run `c80 callers <file>::<symbol> [--no-tests] [--usages] [--reach]` or `c80 refs <file>::<Type>::<field|sym> [--no-tests]` (edit straight from verbatim windows; skip confirmation grep when they succeed; treat 0 results as proven only when `provenZero` is true), and check edits with `c80 verify <file> --remediate`.
 ```
 
 ## Commands
@@ -48,22 +48,22 @@ Returns 1-based `L<start>-L<end>` spans, body-stripped signatures, and first-lin
 ### `c80 body`: Surgical symbol extraction
 
 ```bash
-c80 body src/core/dataShape.ts::walkDataShape
+c80 body src/core/dataShape.ts::walkDataShape --with-imports --context 2 --raw
 c80 body src/attributes.rs::Attributes::insert --no-doc
 c80 body table/table.go::Table.Size Ledger.cs::Ledger.Fee
 ```
 
-Extracts only the exact 1-based line-numbered source span for callables and non-callables (`struct`, `enum`, `trait`, `interface`, `class`, `record`, properties, type aliases, modules, top-level constants) via `<file>::<symbol>` or `<file>:<line>`. Defaults to `--max-lines 0` (unlimited) with attached doc comments and attributes/decorators preserved (`--no-doc` omits leading docs), supports multi-file/multi-language batching, and handles Rust `#[cfg(...)]` multi-arm declarations by returning every arm in `variants[]` with each arm's own non-contiguous real 1-based line numbers instead of refusing `ambiguous-symbol`. Non-`#[cfg]` collisions still refuse with `ambiguous-symbol`.
+Extracts only the exact 1-based line-numbered source span for callables and non-callables (`struct`, `enum`, `trait`, `interface`, `class`, `record`, properties, type aliases, modules, top-level constants) via `<file>::<symbol>` or `<file>:<line>`. Defaults to `--max-lines 0` (unlimited) and `--context 0` with attached doc comments and attributes/decorators preserved (`--no-doc` omits leading docs). Pass `--context <n>` (`0..20`) to pad verbatim disk lines above and below each span (including per-arm Rust `#[cfg(...)]` `variants[]`, emitting `symbolStartLine`/`symbolEndLine`), `--raw` to omit `${ln} | ` prefixes for direct exact-whitespace `edit_file` pasting, and `--with-imports` to include the file's top-of-file import/`use` slice in the same daemon round trip across all 5 languages. Supports multi-file/multi-language batching and returns every arm of multi-arm Rust `#[cfg(...)]` declarations in `variants[]` with real non-contiguous 1-based line numbers instead of refusing `ambiguous-symbol` (non-`#[cfg]` collisions still refuse).
 
 ### `c80 pack`: One-shot budgeted working set
 
 ```bash
-c80 pack src/cli/callersCore.ts::callersWithExtractor
+c80 pack src/cli/callersCore.ts::callersWithExtractor --with-imports
 c80 pack src/attributes.rs::Attributes::insert --no-tests --json
-c80 pack table/table.go::OpenTable --usages --budget 4000
+c80 pack table/table.go::OpenTable --usages --context 2 --budget 4000
 ```
 
-Returns a function's `body`, mined parameter/return/body `shapes` (deduplicated across transitive defs), direct workspace `reach` callees, and production-first `callers` summary in one warm daemon call. Shell-safe defaults are `--budget 2000` (`0` = unlimited), `--max-callers 15`, `--max-types 16`, and `--max-lines 0` (unlimited). Use `--no-tests` to exclude test callers before slicing (refused with `--no-callers`); use `--no-shapes`, `--no-reach`, or `--no-callers` to skip sections completely; `--usages` adds opt-in workspace-only call-site windows (refused with `--no-callers`). Priority trimming (`body` -> `shapes` -> `reach` -> `callers` -> `usages`) drops whole items and records every drop in `budget.dropped[]`.
+Returns a function's `body`, optional top-of-file `imports` (`--with-imports`), mined parameter/return/body `shapes` (deduplicated across transitive defs), direct workspace `reach` callees, and production-first `callers` summary in one warm daemon call. Shell-safe defaults are `--budget 2000` (`0` = unlimited), `--max-callers 15`, `--max-types 16`, `--max-lines 0` (unlimited), and `--context 0` for `body` (`0..20`; `--usages` defaults to `2` lines before/after when `--context` is omitted). Use `--no-tests` to exclude test callers before slicing (refused with `--no-callers`); use `--no-shapes`, `--no-reach`, or `--no-callers` to skip sections completely; `--usages` adds opt-in workspace-only verbatim (un-dedented) call-site windows ready for direct `edit_file` pasting (refused with `--no-callers`). Priority trimming (`body` -> `imports` -> `shapes` -> `reach` -> `callers` -> `usages`) drops whole items and records every drop in `budget.dropped[]`.
 
 ### `c80 shape`: Bounded cross-file type slices
 
@@ -80,7 +80,7 @@ Returns workspace-relative `file:line` text headers (canonical absolute `defined
 ### `c80 callers`: Call-hierarchy blast radius, workspace usages, and callee reach
 
 ```bash
-c80 callers src/core/dataShape.ts::walkDataShape --usages
+c80 callers src/core/dataShape.ts::walkDataShape --usages --context 2
 c80 callers src/lib.rs::Attributes::insert --no-tests --json
 c80 callers table/table.go::OpenTable --usages --reach
 c80 callers Ledger.cs::Ledger.Fee --no-tests
@@ -88,8 +88,23 @@ c80 callers Ledger.cs::Ledger.Fee --no-tests
 
 - **Production-first ordering & `--no-tests`:** workspace production callers sort strictly ahead of workspace test callers (ahead of external callers), with `isTest` marked on every entry. `--no-tests` excludes test callers before slicing to `--max-callers` and reports `filteredTestCount`.
 - **Epistemic honesty:** `provenZero: true` is emitted only when `callHierarchyProvider` succeeded cleanly with 0 callers, 0 failed LSP requests, no truncation, and no `--no-tests` exclusions. Excluding test callers via `--no-tests` when 0 production callers remain sets `provenZero: false` with an explicit `unverifiedReason`. In C# (Roslyn), `provenZero` is always conservatively `false` because Roslyn splits interface vs concrete call-hierarchy dispatch.
-- **Workspace-only `--usages`:** opt-in call-site context windows are strictly filtered to files inside the canonical workspace root (zero extra `references()` calls unless passed).
+- **Workspace-only verbatim `--usages` & `--context <n>`:** opt-in verbatim (un-dedented) disk-indented call-site windows are strictly filtered to files inside the canonical workspace root (zero extra `references()` calls unless passed) and ready for direct exact-whitespace `edit_file` pasting. `--context <n>` (`0..20`, default `2`) sets lines before and after each site and refuses without `--usages`.
 - **Opt-in `--reach`:** resolves direct workspace callee signatures only when requested (zero callee definition hops when omitted).
+
+### `c80 refs`: Workspace symbol and field references
+
+```bash
+c80 refs celeriant_core/src/shard/sequencer.rs::ShardCore::seal_spare --no-tests
+c80 refs table/table.go::Table::opts --context 2
+c80 refs src/types.ts::Config::maxRetries --json
+c80 refs models.py::EngineConfig::batch_limit --no-tests
+c80 refs Ledger.cs::Ledger.Fee
+```
+
+- **Non-callables and callables across all 5 languages:** resolves struct fields, enum variants, constants/statics, type aliases, structs/enums/classes/interfaces, and callables via `<file>::<Type>::<field>`, `<file>::<Type>.<field>`, `<file>::<sym>`, or `<file>:<line>` across Rust, Go, TypeScript/JavaScript, Python, and C# (Roslyn).
+- **Verbatim disk-indented windows & shell-safe defaults:** defaults to `--budget 2000` tokens (`< 10 KB` shell cap; `--budget 0` unlimited), `--max-refs 25`, and `--context 1` (`0..20`), emitting un-dedented verbatim disk lines in `windows[]` ready for direct `edit_file` pasting.
+- **Workspace-only, production-first, and `--no-tests`:** excludes the declaration itself and out-of-workspace references (`externalCount`), sorts production sites ahead of test sites, and excludes test sites before slicing when `--no-tests` is passed (`filteredTestCount`).
+- **Epistemic honesty:** `provenZero: true` is emitted only when `references()` succeeded cleanly with 0 workspace refs, 0 failed LSP requests, no truncation, zero `--no-tests` exclusions, and non-C# Roslyn. Excluding test refs via `--no-tests` when 0 production refs remain sets `provenZero: false` with `unverifiedReason`; C# (Roslyn) stays conservatively `provenZero: false`.
 
 ### `c80 stats`: Local in-memory session stats
 
@@ -99,7 +114,7 @@ c80 stats --actor <id> --since 30m --recent 10
 c80 stats --reset --json
 ```
 
-Reports end-of-session usage stats held strictly **in memory** inside `c80d` (zero disk writes, zero network telemetry) across the main agent and every subagent sharing the repo daemon. Actor attribution runs inside each `c80` client process (`C80_AGENT_ID` -> `ANTIGRAVITY_CONVERSATION_ID` -> `CLAUDE_CODE_SESSION_ID` -> `CLAUDE_SESSION_ID` -> `CODEX_THREAD_ID` -> `OPENCODE_SESSION_ID` -> `local`). Querying `c80 stats` never spawns `c80d` (exits `0` with `running: false` when stopped) and never records itself. `--reset` atomically snapshots and clears counters; `c80 stop` or idle reap wipes memory automatically.
+Reports end-of-session usage stats held strictly **in memory** inside `c80d` (zero disk writes, zero network telemetry) recording `outline`, `body`, `pack`, `shape`, `callers`, `refs`, `verify`, and `warm` calls across the main agent and every subagent sharing the repo daemon. Actor attribution runs inside each `c80` client process (`C80_AGENT_ID` -> `ANTIGRAVITY_CONVERSATION_ID` -> `CLAUDE_CODE_SESSION_ID` -> `CLAUDE_SESSION_ID` -> `CODEX_THREAD_ID` -> `OPENCODE_SESSION_ID` -> `local`). Querying `c80 stats` never spawns `c80d` (exits `0` with `running: false` when stopped) and never records itself. `--reset` atomically snapshots and clears counters; `c80 stop` or idle reap wipes memory automatically.
 
 ### `c80 verify` and daemon lifecycle
 

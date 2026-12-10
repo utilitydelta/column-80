@@ -9,8 +9,10 @@
 
 import type { ShapeResult } from "./shapeCore";
 import type { CallerEntry, CallersResult, ReachEntry, UsageWindowEntry } from "./callersCore";
+import type { RefEntry, RefsResult } from "./refsCore";
 import type { OutlineCompaction, OutlineCompactionStage, OutlineResult, OutlineSymbol, OutlineSymbolKind } from "./outlineCore";
 import type { BodyResult, BodyVariant } from "./bodyCore";
+import type { ImportsSlice } from "./importsSlice";
 import type { PackCallersSummary, PackDroppedItem, PackResult } from "./packCore";
 import type {
   ActorStatBucket,
@@ -29,6 +31,7 @@ export type {
   BodyVariant,
   CallerEntry,
   CallersResult,
+  ImportsSlice,
   OutlineCompaction,
   OutlineCompactionStage,
   OutlineResult,
@@ -38,6 +41,8 @@ export type {
   PackDroppedItem,
   PackResult,
   ReachEntry,
+  RefEntry,
+  RefsResult,
   StatBucket,
   StatEvent,
   StatEventInput,
@@ -88,6 +93,7 @@ export type CliCommand =
   | "verify"
   | "shape"
   | "callers"
+  | "refs"
   | "outline"
   | "body"
   | "pack"

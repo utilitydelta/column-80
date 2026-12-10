@@ -23,7 +23,7 @@ import type {
   CallHierarchyIncomingCall,
   CallHierarchyItem,
 } from "../core/callHierarchyLsp";
-import type { SourceCursor, SurfaceExtractor, QualifyEdit } from "../core/extraction";
+import { toReferenceLocations, type SourceCursor, type SurfaceExtractor, type QualifyEdit } from "../core/extraction";
 import type { ExtractorState, ExtractorStatus } from "./protocol";
 import { TsWorkerClient } from "./tsWorkerClient";
 import { tsconfigReferencesLeaf } from "./tsConfigRefs";
@@ -38,6 +38,7 @@ import { canonicalRoot, runtimeDir } from "./paths";
 import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
 import { shapeWithExtractor } from "./shapeCore";
 import { callersWithExtractor, type CallersOutcomeData, type CallersParams } from "./callersCore";
+import { refsWithExtractor, type RefsExtractor, type RefsOutcomeData, type RefsParams } from "./refsCore";
 import {
   disambiguateCandidatesByFile,
   resolveCSharpTypeByName,
@@ -75,6 +76,7 @@ export interface WarmExtractor {
    *  remediation surface, and deterministic import fix at a diagnostic cursor. */
   shape?(params: ShapeParams, onUnopenedWorkspaceUri?: (uri: string) => void): Promise<ShapeOutcomeData>;
   callers?(params: CallersParams): Promise<CallersOutcomeData>;
+  refs?(params: RefsParams): Promise<RefsOutcomeData>;
   remediate?(params: RemediateParams): Promise<RemediateReply>;
   qualifyImport?(cursor: SourceCursor): Promise<QualifyEdit | undefined>;
   dispose(): Promise<void>;
@@ -418,6 +420,41 @@ class StdioHandle implements WarmExtractor {
   async callers(params: CallersParams): Promise<CallersOutcomeData> {
     return await callersWithExtractor(this.ex, params);
   }
+  async refs(params: RefsParams): Promise<RefsOutcomeData> {
+    // Frozen `src/core/*` stdio extractors swallow JSON-RPC errors and timeouts
+    // inside `references()` and return `[]`. Route `c80 refs` through the
+    // underlying LSP `request("textDocument/references", ...)` when available so
+    // server errors, timeouts, and malformed replies surface honestly instead of
+    // masquerading as `provenZero: true`.
+    const raw = this.ex as unknown as {
+      request?: (method: string, reqParams: unknown) => Promise<unknown>;
+      ready?: (uri: string) => Promise<void>;
+    };
+    const refsExtractor: RefsExtractor =
+      typeof raw.request === "function"
+        ? {
+            documentSymbols: (uri) => this.ex.documentSymbols(uri),
+            isAlive: () => this.ex.isAlive(),
+            references: async (cursor, query) => {
+              if (this.languageId === "python" && typeof raw.ready === "function") {
+                await raw.ready.call(this.ex, cursor.uri);
+              }
+              const reply = await raw.request!.call(this.ex, "textDocument/references", {
+                textDocument: { uri: cursor.uri },
+                position: { line: cursor.line, character: cursor.character },
+                context: { includeDeclaration: query?.includeDeclaration === true },
+              });
+              if (reply !== null && !Array.isArray(reply)) {
+                throw new Error(
+                  `unexpected textDocument/references reply (${reply === undefined ? "undefined" : typeof reply})`,
+                );
+              }
+              return toReferenceLocations(reply, query?.maxResults);
+            },
+          }
+        : this.ex;
+    return await refsWithExtractor(refsExtractor, params);
+  }
   async dispose(): Promise<void> {
     this.ex.dispose();
   }
@@ -469,6 +506,9 @@ class TsHandle implements WarmExtractor {
   }
   async callers(params: CallersParams): Promise<CallersOutcomeData> {
     return await this.client.callers(params);
+  }
+  async refs(params: RefsParams): Promise<RefsOutcomeData> {
+    return await this.client.refs(params);
   }
   async dispose(): Promise<void> {
     await this.client.dispose();

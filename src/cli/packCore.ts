@@ -43,6 +43,7 @@ import {
   type ReachEntry,
   type UsageWindowEntry,
 } from "./callersCore";
+import { extractFileImports, type ImportsSlice } from "./importsSlice";
 import { canonicalRoot } from "./paths";
 import type { CSharpRestoreHealth } from "./roslynDiscovery";
 import {
@@ -52,6 +53,12 @@ import {
   type ShapeParams,
   type ShapeResult,
 } from "./shapeCore";
+import {
+  DEFAULT_USAGE_CONTEXT,
+  MAX_CONTEXT_LINES,
+  MIN_CONTEXT_LINES,
+  splitNormalizedLines,
+} from "./verbatimWindows";
 
 export const DEFAULT_PACK_BUDGET = 2_000;
 export const DEFAULT_PACK_MAX_TYPES = contextBoundsFor("frontier").rootCap;
@@ -59,7 +66,7 @@ export const DEFAULT_PACK_MAX_LINES = 0;
 export const DEFAULT_PACK_MAX_CALLERS = 15;
 
 export interface PackDroppedItem {
-  section: "shape" | "reach" | "callers" | "usages";
+  section: "imports" | "shape" | "reach" | "callers" | "usages";
   name?: string;
   cause: "budget" | "max-types" | "ambiguous" | "not-found" | "truncated";
 }
@@ -79,6 +86,7 @@ export interface PackResult {
   file: string;
   languageId: string;
   body: BodyResult;
+  imports?: ImportsSlice;
   shapes?: ShapeResult[];
   reach?: ReachEntry[];
   callers?: PackCallersSummary;
@@ -105,6 +113,11 @@ export interface PackParams {
   maxLines: number;
   /** Positive cap for caller entries. */
   maxCallers: number;
+  /** Optional explicit context lines (`0..20`). When omitted, body uses `0`
+   *  and `--usages` uses `DEFAULT_USAGE_CONTEXT` (`2`). */
+  context?: number;
+  /** When true, pack top-of-file imports immediately after `body`. */
+  withImports?: boolean;
   noShapes: boolean;
   noReach: boolean;
   noCallers: boolean;
@@ -1063,12 +1076,17 @@ export async function packWithExtractor(
   } catch {
     return { status: "not-found", message: `file not found: ${params.file}` };
   }
-  const normalized = rawText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-  const lines = normalized.endsWith("\n")
-    ? normalized.slice(0, -1).split("\n")
-    : normalized.length === 0
-      ? []
-      : normalized.split("\n");
+  const normalized = rawText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = splitNormalizedLines(rawText);
+  const explicitContext =
+    params.context !== undefined &&
+    Number.isInteger(params.context) &&
+    params.context >= MIN_CONTEXT_LINES &&
+    params.context <= MAX_CONTEXT_LINES
+      ? params.context
+      : undefined;
+  const bodyContext = explicitContext ?? 0;
+  const usageContext = explicitContext ?? DEFAULT_USAGE_CONTEXT;
 
   // 1. Target resolution & `body` (priority #1: always included whole, bounded only by --max-lines).
   const resolved = await resolveCallableTarget(handle, file, params.target, "lsp", params.languageId);
@@ -1087,19 +1105,26 @@ export async function packWithExtractor(
     noDoc: false,
     maxLines: 0,
   });
+  const baseStartLine = fullSlice.startLine;
   const bodyTruncated = maxLines > 0 && fullSlice.totalSymbolLines > maxLines;
-  const bodyEndLine = bodyTruncated ? fullSlice.startLine + maxLines - 1 : fullSlice.endLine;
-  const bodyText = bodyTruncated
-    ? lines.slice(fullSlice.startLine - 1, bodyEndLine).join("\n")
-    : fullSlice.body;
+  const baseEndLine = bodyTruncated ? baseStartLine + maxLines - 1 : fullSlice.endLine;
+  const bodyStartLine =
+    bodyContext > 0 && lines.length > 0 ? Math.max(1, baseStartLine - bodyContext) : baseStartLine;
+  const bodyEndLine =
+    !bodyTruncated && bodyContext > 0 && lines.length > 0
+      ? Math.min(lines.length, baseEndLine + bodyContext)
+      : baseEndLine;
+  const bodyText =
+    bodyContext > 0 || bodyTruncated ? lines.slice(bodyStartLine - 1, bodyEndLine).join("\n") : fullSlice.body;
 
   const body: BodyResult = {
     symbol: target.symbol,
     kind: target.kind ?? "function",
     file,
     languageId: params.languageId,
-    startLine: fullSlice.startLine,
+    startLine: bodyStartLine,
     endLine: bodyEndLine,
+    ...(bodyContext > 0 ? { symbolStartLine: baseStartLine, symbolEndLine: baseEndLine } : {}),
     defLine: fullSlice.defLine,
     totalSymbolLines: fullSlice.totalSymbolLines,
     truncated: bodyTruncated,
@@ -1110,7 +1135,24 @@ export async function packWithExtractor(
   let budgetTruncated = false;
   const dropped: PackDroppedItem[] = [];
 
-  // 2. Deterministic type mining & `shapes` (priority #2; skipped with 0 shape calls when --no-shapes).
+  // 2. Opt-in top-of-file `imports` (priority #2: immediately after `body`, dropped whole if over budget).
+  let imports: ImportsSlice | undefined;
+  if (params.withImports === true) {
+    const extracted = extractFileImports(rawText, params.languageId);
+    if (extracted !== undefined) {
+      const importsBlock = `--- imports (${displayPath(file, workspaceRoot)}:${extracted.startLine}-${extracted.endLine}) ---\n${extracted.text}`;
+      const importsTokens = estimatePackTokens(importsBlock.length);
+      if (budget > 0 && usedTokens + importsTokens > budget) {
+        dropped.push({ section: "imports", cause: "budget" });
+        budgetTruncated = true;
+      } else {
+        imports = extracted;
+        usedTokens += importsTokens;
+      }
+    }
+  }
+
+  // 3. Deterministic type mining & `shapes` (priority #3; skipped with 0 shape calls when --no-shapes).
   let shapes: ShapeResult[] | undefined;
   if (!params.noShapes) {
     shapes = [];
@@ -1330,6 +1372,7 @@ export async function packWithExtractor(
         workspaceRoot,
         target: params.target,
         usages: params.usages && !params.noCallers,
+        ...(params.usages && !params.noCallers ? { context: usageContext } : {}),
         reach: !params.noReach,
         maxCallers,
         ...(params.noTests === true && !params.noCallers ? { noTests: true } : {}),
@@ -1436,6 +1479,7 @@ export async function packWithExtractor(
       file,
       languageId: params.languageId,
       body,
+      ...(imports !== undefined ? { imports } : {}),
       ...(shapes !== undefined ? { shapes } : {}),
       ...(reach !== undefined ? { reach } : {}),
       ...(callersSummary !== undefined ? { callers: callersSummary } : {}),

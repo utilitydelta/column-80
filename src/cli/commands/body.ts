@@ -18,6 +18,7 @@ import {
 } from "../bodyCore";
 import { isInsideWorkspace } from "../callersCore";
 import { ensureDaemon, requestOnce } from "../daemonClient";
+import type { ImportsSlice } from "../importsSlice";
 import { languageForFile } from "../language";
 import { canonicalRoot, repoRootFor } from "../paths";
 import { projectRootForFile } from "../projectPool";
@@ -30,11 +31,15 @@ import {
   type CliEnvelope,
   type CliErrorCode,
 } from "../protocol";
+import { MAX_CONTEXT_LINES, MIN_CONTEXT_LINES } from "../verbatimWindows";
 
 export interface BodyOptions {
   targets: string[];
   noDoc: boolean;
   maxLines: number;
+  context?: number;
+  raw?: boolean;
+  withImports?: boolean;
   root?: string;
   waitReadyMs: number;
   noWait: boolean;
@@ -90,25 +95,53 @@ function resolveTargetFilePath(rawFile: string, cwd: string, explicitRoot?: stri
   return canonicalRoot(fs.existsSync(fromRoot) ? fromRoot : fromCwd);
 }
 
-/** Format a single resolved `BodyResult` with 1-based line numbers for
- *  zero-re-read editing. */
-export function formatBodyText(result: BodyResult, workspaceRoot: string): string {
+function appendFormattedCodeLines(
+  out: string[],
+  text: string,
+  startLine: number,
+  endLine: number,
+  raw: boolean,
+): void {
+  if (raw) {
+    out.push(text);
+    return;
+  }
+  const width = String(endLine).length;
+  const srcLines = text.split("\n");
+  for (let i = 0; i < srcLines.length; i++) {
+    const ln = String(startLine + i).padStart(width, " ");
+    const line = srcLines[i];
+    out.push(line.length === 0 ? `${ln} |` : `${ln} | ${line}`);
+  }
+}
+
+function appendImportsSection(out: string[], shownPath: string, imports: ImportsSlice, raw: boolean): void {
+  out.push(`--- imports (${shownPath}:${imports.startLine}-${imports.endLine}) ---`);
+  appendFormattedCodeLines(out, imports.text, imports.startLine, imports.endLine, raw);
+}
+
+/** Format a single resolved `BodyResult` with 1-based line numbers (or verbatim
+ *  disk lines when `opts.raw` is true) for zero-re-read editing. */
+export function formatBodyText(
+  result: BodyResult,
+  workspaceRoot: string,
+  opts?: { raw?: boolean },
+): string {
+  const raw = opts?.raw === true;
   const shownPath = displayPath(result.file, workspaceRoot);
   if (result.variants !== undefined && result.variants.length > 1) {
     const out = [
       `${result.symbol} (${result.kind}, ${result.languageId}, ${result.variants.length} #[cfg] variants) in ${shownPath}`,
     ];
+    if (result.imports !== undefined) {
+      appendImportsSection(out, shownPath, result.imports, raw);
+    }
     for (const variant of result.variants) {
       out.push(`--- ${variant.cfg} (${shownPath}:${variant.startLine}-${variant.endLine}) ---`);
-      const width = String(variant.endLine).length;
-      const bodyLines = variant.body.split("\n");
-      for (let i = 0; i < bodyLines.length; i++) {
-        const ln = String(variant.startLine + i).padStart(width, " ");
-        const line = bodyLines[i];
-        out.push(line.length === 0 ? `${ln} |` : `${ln} | ${line}`);
-      }
+      appendFormattedCodeLines(out, variant.body, variant.startLine, variant.endLine, raw);
       if (variant.truncated) {
-        const shown = variant.endLine - variant.startLine + 1;
+        const shown =
+          (variant.symbolEndLine ?? variant.endLine) - (variant.symbolStartLine ?? variant.startLine) + 1;
         out.push(
           `... (truncated: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
         );
@@ -119,18 +152,16 @@ export function formatBodyText(result: BodyResult, workspaceRoot: string): strin
 
   const loc = `${shownPath}:${result.startLine}-${result.endLine}`;
   const out = [`${result.symbol} (${result.kind}, ${result.languageId}) in ${loc}`];
-  const width = String(result.endLine).length;
-  const bodyLines = result.body.split("\n");
-  for (let i = 0; i < bodyLines.length; i++) {
-    const ln = String(result.startLine + i).padStart(width, " ");
-    const line = bodyLines[i];
-    out.push(line.length === 0 ? `${ln} |` : `${ln} | ${line}`);
-  }
+  appendFormattedCodeLines(out, result.body, result.startLine, result.endLine, raw);
   if (result.truncated) {
-    const shown = result.endLine - result.startLine + 1;
+    const shown =
+      (result.symbolEndLine ?? result.endLine) - (result.symbolStartLine ?? result.startLine) + 1;
     out.push(
       `... (truncated: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
     );
+  }
+  if (result.imports !== undefined) {
+    appendImportsSection(out, shownPath, result.imports, raw);
   }
   return out.join("\n");
 }
@@ -169,11 +200,12 @@ export function buildBatchBodyOutcome(params: {
   started: number;
   processStartMs?: number;
   warnings?: string[];
+  raw?: boolean;
 }): BodyOutcome {
-  const { items, workspaceRoot, started, processStartMs, warnings } = params;
+  const { items, workspaceRoot, started, processStartMs, warnings, raw } = params;
   const textSections = items.map((item) => {
     if (item.ok && item.result !== undefined) {
-      return formatBodyText(item.result, workspaceRoot);
+      return formatBodyText(item.result, workspaceRoot, { raw: raw === true });
     }
     const err = item.error ?? { code: "internal" as CliErrorCode, message: "body failed" };
     return `${item.target}: ${err.code}: ${err.message}`;
@@ -292,6 +324,21 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       "--max-lines must be a non-negative integer",
     );
   }
+  if (
+    opts.context !== undefined &&
+    (!Number.isInteger(opts.context) || opts.context < MIN_CONTEXT_LINES || opts.context > MAX_CONTEXT_LINES)
+  ) {
+    return failure(
+      fallbackWorkspaceRoot,
+      started,
+      opts.processStartMs,
+      "usage",
+      `--context must be an integer between ${MIN_CONTEXT_LINES} and ${MAX_CONTEXT_LINES}`,
+    );
+  }
+  const context = opts.context ?? 0;
+  const withImports = opts.withImports === true;
+  const raw = opts.raw === true;
 
   // Single-target mode.
   if (opts.targets.length === 1) {
@@ -352,6 +399,8 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
           target: spec,
           noDoc: opts.noDoc,
           maxLines: opts.maxLines ?? DEFAULT_BODY_MAX_LINES,
+          context,
+          withImports,
           waitReadyMs: opts.waitReadyMs,
           noWait: opts.noWait,
         },
@@ -404,7 +453,7 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       const result = outcome.result;
       return {
         exitCode: EXIT_OK,
-        text: formatBodyText(result, workspaceRoot),
+        text: formatBodyText(result, workspaceRoot, { raw }),
         envelope: {
           ok: true,
           command: "body",
@@ -527,6 +576,7 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       workspaceRoot,
       started,
       processStartMs: opts.processStartMs,
+      raw,
     });
   }
 
@@ -545,6 +595,8 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
         })),
         noDoc: opts.noDoc,
         maxLines: opts.maxLines ?? DEFAULT_BODY_MAX_LINES,
+        context,
+        withImports,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
       },
@@ -579,6 +631,7 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       started,
       processStartMs: opts.processStartMs,
       warnings: [...warningSet],
+      raw,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

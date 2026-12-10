@@ -20,13 +20,19 @@ import {
   type DocumentSymbolCapable,
   type OutlineSymbolKind,
 } from "./addressing";
+import { extractFileImports, type ImportsSlice } from "./importsSlice";
 import { canonicalRoot } from "./paths";
+import { MAX_CONTEXT_LINES, MIN_CONTEXT_LINES, splitNormalizedLines } from "./verbatimWindows";
 
 export interface BodyVariant {
   /** Verbatim leading #[cfg(...)] attribute(s), e.g. '#[cfg(feature = "recent-move")]'. */
   cfg: string;
   startLine: number;
   endLine: number;
+  /** Exact 1-based declaration start line before `--context` padding (omitted when `context === 0`). */
+  symbolStartLine?: number;
+  /** Exact 1-based declaration end line before `--context` padding (omitted when `context === 0`). */
+  symbolEndLine?: number;
   defLine: number;
   totalSymbolLines: number;
   truncated: boolean;
@@ -42,6 +48,10 @@ export interface BodyResult {
   startLine: number;
   /** 1-based inclusive end line of returned `body`. */
   endLine: number;
+  /** Exact 1-based declaration start line before `--context` padding (omitted when `context === 0`). */
+  symbolStartLine?: number;
+  /** Exact 1-based declaration end line before `--context` padding (omitted when `context === 0`). */
+  symbolEndLine?: number;
   /** 1-based declaration head line. */
   defLine: number;
   /** Full symbol span line count before `--max-lines`. */
@@ -49,6 +59,8 @@ export interface BodyResult {
   truncated: boolean;
   /** Raw disk text (unnumbered) for lines `startLine..endLine`. */
   body: string;
+  /** Top-of-file imports slice when `--with-imports` is requested and the file has imports. */
+  imports?: ImportsSlice;
   /** Populated ONLY when a Rust symbol resolves to >= 2 `#[cfg(...)]`-guarded arms. */
   variants?: BodyVariant[];
 }
@@ -60,6 +72,10 @@ export interface BodyParams {
   noDoc: boolean;
   /** Non-negative line cap (0 = unlimited). */
   maxLines: number;
+  /** Context lines above and below symbol span (0..20, default 0). */
+  context?: number;
+  /** When true, attach top-of-file imports slice if the file has imports. */
+  withImports?: boolean;
 }
 
 export type BodyOutcomeData =
@@ -126,6 +142,8 @@ function hasBlankLineBetween(lines: readonly string[], from0: number, to0: numbe
 export interface SymbolBodySlice {
   startLine: number;
   endLine: number;
+  symbolStartLine?: number;
+  symbolEndLine?: number;
   defLine: number;
   totalSymbolLines: number;
   truncated: boolean;
@@ -147,6 +165,7 @@ export function computeSymbolBodySpan(
     languageId: string;
     noDoc: boolean;
     maxLines: number;
+    context?: number;
   },
 ): SymbolBodySlice {
   const totalFileLines = lines.length;
@@ -192,17 +211,37 @@ export function computeSymbolBodySpan(
     ? skipLeadingDocComments(lines, withDocStart0, head0, opts.languageId)
     : withDocStart0;
 
-  const startLine = fullStart0 + 1;
+  const baseStartLine = fullStart0 + 1;
   const fullEndLine = fullEnd0 + 1;
-  const totalSymbolLines = fullEndLine - startLine + 1;
+  const totalSymbolLines = fullEndLine - baseStartLine + 1;
   const maxLines = Number.isInteger(opts.maxLines) && opts.maxLines > 0 ? opts.maxLines : 0;
   const truncated = maxLines > 0 && totalSymbolLines > maxLines;
-  const endLine = truncated ? startLine + maxLines - 1 : fullEndLine;
-  const body = lines.slice(fullStart0, endLine).join("\n");
+  const baseEndLine = truncated ? baseStartLine + maxLines - 1 : fullEndLine;
+  const context =
+    opts.context !== undefined && Number.isInteger(opts.context) && opts.context > 0 ? opts.context : 0;
 
+  if (context > 0 && totalFileLines > 0) {
+    const startLine = Math.max(1, baseStartLine - context);
+    // Preserve leading context above the declaration, but never pad past a
+    // `--max-lines` truncation cut-off into the truncated tail of the symbol.
+    const endLine = truncated ? baseEndLine : Math.min(totalFileLines, baseEndLine + context);
+    const body = lines.slice(startLine - 1, endLine).join("\n");
+    return {
+      startLine,
+      endLine,
+      symbolStartLine: baseStartLine,
+      symbolEndLine: baseEndLine,
+      defLine: defLine0 + 1,
+      totalSymbolLines,
+      truncated,
+      body,
+    };
+  }
+
+  const body = lines.slice(baseStartLine - 1, baseEndLine).join("\n");
   return {
-    startLine,
-    endLine,
+    startLine: baseStartLine,
+    endLine: baseEndLine,
     defLine: defLine0 + 1,
     totalSymbolLines,
     truncated,
@@ -1024,6 +1063,8 @@ function resolveRustCfgVariants(
   resolvedTargets: readonly AmbiguousResolvedTarget[],
   noDoc: boolean,
   maxLines: number,
+  context: number,
+  imports: ImportsSlice | undefined,
 ): BodyResult | undefined {
   if (resolvedTargets.length < 2) {
     return undefined;
@@ -1105,6 +1146,7 @@ function resolveRustCfgVariants(
       languageId: "rust",
       noDoc,
       maxLines,
+      context,
     });
     built.push({
       kind: target.kind,
@@ -1112,6 +1154,8 @@ function resolveRustCfgVariants(
         cfg: cfgs.join(" "),
         startLine: sliced.startLine,
         endLine: sliced.endLine,
+        ...(sliced.symbolStartLine !== undefined ? { symbolStartLine: sliced.symbolStartLine } : {}),
+        ...(sliced.symbolEndLine !== undefined ? { symbolEndLine: sliced.symbolEndLine } : {}),
         defLine: sliced.defLine,
         totalSymbolLines: sliced.totalSymbolLines,
         truncated: sliced.truncated,
@@ -1122,9 +1166,9 @@ function resolveRustCfgVariants(
 
   built.sort(
     (a, b) =>
-      a.variant.startLine - b.variant.startLine ||
+      (a.variant.symbolStartLine ?? a.variant.startLine) - (b.variant.symbolStartLine ?? b.variant.startLine) ||
       a.variant.defLine - b.variant.defLine ||
-      a.variant.endLine - b.variant.endLine,
+      (a.variant.symbolEndLine ?? a.variant.endLine) - (b.variant.symbolEndLine ?? b.variant.endLine),
   );
   const variants = built.map((b) => b.variant);
   const first = variants[0];
@@ -1135,10 +1179,13 @@ function resolveRustCfgVariants(
     languageId: "rust",
     startLine: first.startLine,
     endLine: first.endLine,
+    ...(first.symbolStartLine !== undefined ? { symbolStartLine: first.symbolStartLine } : {}),
+    ...(first.symbolEndLine !== undefined ? { symbolEndLine: first.symbolEndLine } : {}),
     defLine: first.defLine,
     totalSymbolLines: variants.reduce((sum, v) => sum + v.totalSymbolLines, 0),
     truncated: variants.some((v) => v.truncated),
     body: first.body,
+    ...(imports !== undefined ? { imports } : {}),
     variants,
   };
 }
@@ -1159,12 +1206,15 @@ export async function bodyWithExtractor(
     return { status: "not-found", message: `file not found: ${params.file}` };
   }
 
-  const normalized = rawText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-  const lines = normalized.endsWith("\n")
-    ? normalized.slice(0, -1).split("\n")
-    : normalized.length === 0
-      ? []
-      : normalized.split("\n");
+  const lines = splitNormalizedLines(rawText);
+  const context =
+    params.context !== undefined &&
+    Number.isInteger(params.context) &&
+    params.context >= MIN_CONTEXT_LINES &&
+    params.context <= MAX_CONTEXT_LINES
+      ? params.context
+      : 0;
+  const imports = params.withImports === true ? extractFileImports(rawText, params.languageId) : undefined;
 
   const resolved = await resolveAnySymbolTarget(extractor, canonFile, params.target, kindScheme, params.languageId);
   if (resolved.status === "not-found") {
@@ -1178,6 +1228,8 @@ export async function bodyWithExtractor(
         resolved.resolvedTargets,
         params.noDoc,
         params.maxLines,
+        context,
+        imports,
       );
       if (merged !== undefined) {
         return { status: "ok", result: merged };
@@ -1196,6 +1248,7 @@ export async function bodyWithExtractor(
     languageId: params.languageId,
     noDoc: params.noDoc,
     maxLines: params.maxLines,
+    context,
   });
 
   return {
@@ -1207,10 +1260,13 @@ export async function bodyWithExtractor(
       languageId: params.languageId,
       startLine: sliced.startLine,
       endLine: sliced.endLine,
+      ...(sliced.symbolStartLine !== undefined ? { symbolStartLine: sliced.symbolStartLine } : {}),
+      ...(sliced.symbolEndLine !== undefined ? { symbolEndLine: sliced.symbolEndLine } : {}),
       defLine: sliced.defLine,
       totalSymbolLines: sliced.totalSymbolLines,
       truncated: sliced.truncated,
       body: sliced.body,
+      ...(imports !== undefined ? { imports } : {}),
     },
   };
 }

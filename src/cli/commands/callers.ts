@@ -17,10 +17,12 @@ import { canonicalRoot, repoRootFor } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import { EXIT_OK, EXIT_REFUSAL, type CliEnvelope, type CliErrorCode } from "../protocol";
+import { MAX_CONTEXT_LINES, MIN_CONTEXT_LINES } from "../verbatimWindows";
 
 export interface CallersOptions {
   target: string;
   usages: boolean;
+  context?: number;
   reach: boolean;
   maxCallers: number;
   noTests?: boolean;
@@ -177,6 +179,26 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
       "--max-callers must be a positive integer",
     );
   }
+  if (opts.context !== undefined) {
+    if (!opts.usages) {
+      return failure(
+        fallbackWorkspaceRoot,
+        started,
+        opts.processStartMs,
+        "usage",
+        "--context requires --usages on callers",
+      );
+    }
+    if (!Number.isInteger(opts.context) || opts.context < MIN_CONTEXT_LINES || opts.context > MAX_CONTEXT_LINES) {
+      return failure(
+        fallbackWorkspaceRoot,
+        started,
+        opts.processStartMs,
+        "usage",
+        `--context must be an integer between ${MIN_CONTEXT_LINES} and ${MAX_CONTEXT_LINES}`,
+      );
+    }
+  }
 
   const parsed = parseCallableTargetSpec(opts.target);
   if (parsed === undefined) {
@@ -235,6 +257,7 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
         file: targetFile,
         target: spec,
         usages: opts.usages,
+        ...(opts.context !== undefined ? { context: opts.context } : {}),
         reach: opts.reach,
         maxCallers: opts.maxCallers ?? DEFAULT_MAX_CALLERS,
         noTests: opts.noTests === true,

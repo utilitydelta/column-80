@@ -10,18 +10,508 @@
  * its referenced projects, because the Language Service built from the shell
  * alone loads zero files.
  */
+import * as fs from "fs";
+import * as path from "path";
+import { fileURLToPath, pathToFileURL } from "url";
 import { parentPort } from "worker_threads";
 import { TsLsExtractor } from "../core/tsLsExtractor";
 import type { CallHierarchyIncomingCall, CallHierarchyItem } from "../core/callHierarchyLsp";
 import type { QualifyEdit, ReferenceLocation, ReferenceQuery, SourceCursor } from "../core/extraction";
 import { callersWithExtractor } from "./callersCore";
 import type { CallersExtractor, CallersOutcomeData, CallersParams } from "./callersCore";
+import { canonicalRoot } from "./paths";
+import { refsWithExtractor } from "./refsCore";
+import type { RefsExtractor, RefsOutcomeData, RefsParams } from "./refsCore";
 import { DEFAULT_SHAPE_BUDGET, shapeWithExtractor } from "./shapeCore";
 import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
 import { disambiguateCandidatesByFile, preferWorkspaceTsCandidates } from "./addressing";
 import { remediateWithExtractor } from "./remediateCore";
 import type { RemediateParams, RemediateReply } from "./remediateCore";
 import { tsProjectSpecsFor } from "./tsConfigRefs";
+
+const VLQ_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const VLQ_LOOKUP = new Map<string, number>([...VLQ_CHARS].map((c, idx) => [c, idx]));
+
+interface InternalTsSourceFile {
+  fileName: string;
+  text: string;
+}
+
+interface InternalTsProgram {
+  getSourceFiles(): readonly InternalTsSourceFile[];
+  getFileIncludeReasons?(): Map<string, ReadonlyArray<{ kind?: number; file?: string }>>;
+}
+
+interface InternalTsEntry {
+  disposed?: boolean;
+  currentFileNames?: () => string[];
+  fileText?: (file: string) => string | undefined;
+  service?: {
+    getProgram?: () => InternalTsProgram | undefined;
+  };
+}
+
+function wordAtCol(line: string, col: number): string {
+  if (col < 0 || col >= line.length || !/[A-Za-z0-9_$]/.test(line[col])) {
+    return "";
+  }
+  let start = col;
+  let end = col;
+  while (start > 0 && /[A-Za-z0-9_$]/.test(line[start - 1])) {
+    start -= 1;
+  }
+  while (end < line.length && /[A-Za-z0-9_$]/.test(line[end])) {
+    end += 1;
+  }
+  return line.slice(start, end);
+}
+
+function canonicalFileForUri(uri: string): string | undefined {
+  if (!/^file:/i.test(uri)) {
+    return undefined;
+  }
+  try {
+    return canonicalRoot(fileURLToPath(uri));
+  } catch {
+    return undefined;
+  }
+}
+
+function readIdentAtCursor(cursor: SourceCursor, entries: readonly TsLsExtractor[]): string {
+  const filePath = canonicalFileForUri(cursor.uri);
+  if (filePath === undefined) {
+    return "";
+  }
+  let text: string | undefined;
+  for (const entry of entries) {
+    const raw = entry as unknown as InternalTsEntry;
+    if (typeof raw.fileText === "function") {
+      text = raw.fileText.call(entry, filePath);
+      if (text !== undefined) {
+        break;
+      }
+    }
+  }
+  if (text === undefined) {
+    try {
+      text = fs.readFileSync(filePath, "utf8");
+    } catch {
+      return "";
+    }
+  }
+  const lines = text.split(/\r?\n/);
+  const line = lines[cursor.line];
+  return line !== undefined ? wordAtCol(line, cursor.character) : "";
+}
+
+/** Pure Source Map v3 reverse lookup for any declaration cursor (callable or
+ *  non-callable). Returns the generated `(line, character)` inside the `.d.ts`
+ *  file without consulting `prepareCallHierarchy`, preferring exact identifier
+ *  matches and refusing unrelated segments on the same line. */
+function findGeneratedPosInSourceMap(
+  mappings: string,
+  targetSourceIdx: number,
+  targetLine0: number,
+  targetCol0: number,
+  dtsLines: readonly string[],
+  expectedIdent: string,
+): { line: number; character: number } | undefined {
+  let genLine = 0;
+  let genCol = 0;
+  let srcIdx = 0;
+  let origLine = 0;
+  let origCol = 0;
+  let i = 0;
+
+  const decodeVlq = (): number | undefined => {
+    let result = 0;
+    let shift = 0;
+    while (i < mappings.length) {
+      const digit = VLQ_LOOKUP.get(mappings[i++]);
+      if (digit === undefined) {
+        return undefined;
+      }
+      result += (digit & 31) << shift;
+      if ((digit & 32) === 0) {
+        const neg = (result & 1) === 1;
+        const val = result >> 1;
+        return neg ? -val : val;
+      }
+      shift += 5;
+    }
+    return undefined;
+  };
+
+  const segments: Array<{ genLine: number; genCol: number; origCol: number }> = [];
+  while (i < mappings.length) {
+    const ch = mappings[i];
+    if (ch === ";") {
+      genLine += 1;
+      genCol = 0;
+      i += 1;
+      continue;
+    }
+    if (ch === ",") {
+      i += 1;
+      continue;
+    }
+    const dGenCol = decodeVlq();
+    if (dGenCol === undefined) {
+      break;
+    }
+    genCol += dGenCol;
+    if (i < mappings.length && mappings[i] !== "," && mappings[i] !== ";") {
+      const dSrc = decodeVlq();
+      const dOrigLine = decodeVlq();
+      const dOrigCol = decodeVlq();
+      if (dSrc === undefined || dOrigLine === undefined || dOrigCol === undefined) {
+        break;
+      }
+      srcIdx += dSrc;
+      origLine += dOrigLine;
+      origCol += dOrigCol;
+      if (i < mappings.length && mappings[i] !== "," && mappings[i] !== ";") {
+        decodeVlq();
+      }
+      if (srcIdx === targetSourceIdx && origLine === targetLine0) {
+        segments.push({ genLine, genCol, origCol });
+      }
+    }
+  }
+
+  if (segments.length === 0) {
+    return undefined;
+  }
+
+  const exact = segments.filter((s) => s.origCol === targetCol0);
+  if (exact.length > 0) {
+    if (expectedIdent.length > 0) {
+      const identHit = exact.find((s) => wordAtCol(dtsLines[s.genLine] ?? "", s.genCol) === expectedIdent);
+      if (identHit !== undefined) {
+        return { line: identHit.genLine, character: identHit.genCol };
+      }
+    }
+    const wordStart = exact.find((s) => {
+      const line = dtsLines[s.genLine] ?? "";
+      return s.genCol >= 0 && s.genCol < line.length && /[A-Za-z0-9_$]/.test(line[s.genCol]);
+    });
+    const chosen = wordStart ?? exact[0];
+    return { line: chosen.genLine, character: chosen.genCol };
+  }
+
+  if (expectedIdent.length > 0) {
+    // Cursor fell inside a mapped token span (e.g., mid-identifier or coarse map).
+    let bestSpan: { line: number; character: number; delta: number } | undefined;
+    for (const seg of segments) {
+      if (seg.origCol > targetCol0) {
+        continue;
+      }
+      const line = dtsLines[seg.genLine] ?? "";
+      const delta = targetCol0 - seg.origCol;
+      const shiftedCol = seg.genCol + delta;
+      if (wordAtCol(line, shiftedCol) === expectedIdent) {
+        if (bestSpan === undefined || delta < bestSpan.delta) {
+          bestSpan = { line: seg.genLine, character: shiftedCol, delta };
+        }
+      } else if (wordAtCol(line, seg.genCol) === expectedIdent) {
+        if (bestSpan === undefined || delta < bestSpan.delta) {
+          bestSpan = { line: seg.genLine, character: seg.genCol, delta };
+        }
+      }
+    }
+    if (bestSpan !== undefined) {
+      return { line: bestSpan.line, character: bestSpan.character };
+    }
+
+    // Coarse line-level map: search the mapped `.d.ts` line(s) for the exact identifier
+    // closest to the mapped column (only on lines mapped from `targetLine0`).
+    let bestWord: { line: number; character: number; dist: number } | undefined;
+    const checkedLines = new Set<number>();
+    for (const seg of segments) {
+      if (checkedLines.has(seg.genLine)) {
+        continue;
+      }
+      checkedLines.add(seg.genLine);
+      const line = dtsLines[seg.genLine] ?? "";
+      let pos = 0;
+      while ((pos = line.indexOf(expectedIdent, pos)) >= 0) {
+        const before = pos > 0 ? line[pos - 1] : "";
+        const after = line[pos + expectedIdent.length] ?? "";
+        if (!/[A-Za-z0-9_$]/.test(before) && !/[A-Za-z0-9_$]/.test(after)) {
+          const dist = Math.abs(pos - seg.genCol);
+          if (bestWord === undefined || dist < bestWord.dist) {
+            bestWord = { line: seg.genLine, character: pos, dist };
+          }
+        }
+        pos += expectedIdent.length;
+      }
+    }
+    if (bestWord !== undefined) {
+      return { line: bestWord.line, character: bestWord.character };
+    }
+    return undefined;
+  }
+
+  let closest: { line: number; character: number; dist: number } | undefined;
+  for (const seg of segments) {
+    const dist = Math.abs(seg.origCol - targetCol0);
+    if (dist <= 2 && (closest === undefined || dist < closest.dist)) {
+      closest = { line: seg.genLine, character: seg.genCol, dist };
+    }
+  }
+  return closest !== undefined ? { line: closest.line, character: closest.character } : undefined;
+}
+
+function readDeclarationSourceMap(
+  sf: InternalTsSourceFile,
+): { mapDir: string; sourceRoot: string; sources: unknown[]; mappings: string } | undefined {
+  const marker = "sourceMappingURL=";
+  const markerIdx = sf.text.lastIndexOf(marker);
+  if (markerIdx < 0) {
+    return undefined;
+  }
+  const rawUrl = sf.text
+    .slice(markerIdx + marker.length)
+    .split(/\r?\n/)[0]
+    .replace(/\*\/\s*$/, "")
+    .trim();
+  if (rawUrl.length === 0) {
+    return undefined;
+  }
+
+  const sfDir = path.dirname(sf.fileName);
+  let mapDir = sfDir;
+  let mapJson: { sourceRoot?: unknown; sources?: unknown; mappings?: unknown };
+
+  if (rawUrl.startsWith("data:")) {
+    const base64Idx = rawUrl.indexOf(";base64,");
+    if (base64Idx < 0) {
+      return undefined;
+    }
+    try {
+      const jsonText = Buffer.from(rawUrl.slice(base64Idx + ";base64,".length), "base64").toString("utf8");
+      mapJson = JSON.parse(jsonText) as typeof mapJson;
+    } catch {
+      return undefined;
+    }
+  } else if (/^file:/i.test(rawUrl)) {
+    const mapPath = canonicalFileForUri(rawUrl);
+    if (mapPath === undefined) {
+      return undefined;
+    }
+    mapDir = path.dirname(mapPath);
+    try {
+      mapJson = JSON.parse(fs.readFileSync(mapPath, "utf8")) as typeof mapJson;
+    } catch {
+      return undefined;
+    }
+  } else {
+    let decodedUrl = rawUrl;
+    try {
+      decodedUrl = decodeURIComponent(rawUrl);
+    } catch {
+      decodedUrl = rawUrl;
+    }
+    const decodedMapPath = path.resolve(sfDir, decodedUrl);
+    const rawMapPath = path.resolve(sfDir, rawUrl);
+    const mapPath = fs.existsSync(decodedMapPath) ? decodedMapPath : rawMapPath;
+    mapDir = path.dirname(mapPath);
+    try {
+      mapJson = JSON.parse(fs.readFileSync(mapPath, "utf8")) as typeof mapJson;
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (!Array.isArray(mapJson.sources) || typeof mapJson.mappings !== "string") {
+    return undefined;
+  }
+  return {
+    mapDir,
+    sourceRoot: typeof mapJson.sourceRoot === "string" ? mapJson.sourceRoot : "",
+    sources: mapJson.sources,
+    mappings: mapJson.mappings,
+  };
+}
+
+export function resolveMapSourceToCanonical(mapDir: string, sourceRoot: string, sourceEntry: string): string[] {
+  const candidates: string[] = [];
+  const add = (p: string): void => {
+    const canon = canonicalRoot(p);
+    if (!candidates.includes(canon)) {
+      candidates.push(canon);
+    }
+  };
+  if (/^file:/i.test(sourceEntry)) {
+    const fromUri = canonicalFileForUri(sourceEntry);
+    if (fromUri !== undefined) {
+      add(fromUri);
+    }
+    return candidates;
+  }
+  let decodedEntry = sourceEntry;
+  try {
+    decodedEntry = decodeURIComponent(sourceEntry);
+  } catch {
+    decodedEntry = sourceEntry;
+  }
+  if (/^file:/i.test(sourceRoot)) {
+    try {
+      const base = sourceRoot.endsWith("/") ? sourceRoot : `${sourceRoot}/`;
+      const fromUrl = canonicalFileForUri(new URL(sourceEntry, base).href);
+      if (fromUrl !== undefined) {
+        add(fromUrl);
+      }
+    } catch {
+      // fall through to path resolution
+    }
+    const rootDir = canonicalFileForUri(sourceRoot);
+    if (rootDir !== undefined) {
+      add(path.resolve(rootDir, sourceEntry));
+      if (decodedEntry !== sourceEntry) {
+        add(path.resolve(rootDir, decodedEntry));
+      }
+    }
+    return candidates;
+  }
+  let decodedRoot = sourceRoot;
+  try {
+    decodedRoot = decodeURIComponent(sourceRoot);
+  } catch {
+    decodedRoot = sourceRoot;
+  }
+  add(path.resolve(mapDir, sourceRoot, sourceEntry));
+  if (decodedEntry !== sourceEntry) {
+    add(path.resolve(mapDir, sourceRoot, decodedEntry));
+  }
+  if (decodedRoot !== sourceRoot) {
+    add(path.resolve(mapDir, decodedRoot, sourceEntry));
+    if (decodedEntry !== sourceEntry) {
+      add(path.resolve(mapDir, decodedRoot, decodedEntry));
+    }
+  }
+  return candidates;
+}
+
+/** Map any source declaration position `(uri, line, character)` to every
+ *  corresponding `.d.ts`/`.d.mts`/`.d.cts` declaration position loaded in
+ *  `entry`'s TypeScript program via `.d.ts.map` reverse lookup. */
+function findMappedDeclarationCursors(
+  entry: TsLsExtractor,
+  cursor: SourceCursor,
+  expectedIdent: string,
+): Array<{ cursor: SourceCursor; dtsFile: string }> {
+  const raw = entry as unknown as InternalTsEntry;
+  if (raw.disposed === true) {
+    return [];
+  }
+  const targetFile = canonicalFileForUri(cursor.uri);
+  if (targetFile === undefined) {
+    return [];
+  }
+  const program = raw.service?.getProgram?.();
+  if (program === undefined) {
+    return [];
+  }
+  const out: Array<{ cursor: SourceCursor; dtsFile: string }> = [];
+  const seen = new Set<string>();
+  const tsLibSeg = `${path.sep}node_modules${path.sep}typescript${path.sep}`;
+
+  for (const sf of program.getSourceFiles()) {
+    if (!/\.d\.[cm]?ts$/i.test(sf.fileName) || sf.fileName.includes(tsLibSeg)) {
+      continue;
+    }
+    const map = readDeclarationSourceMap(sf);
+    if (map === undefined) {
+      continue;
+    }
+    const srcIdx = map.sources.findIndex(
+      (s) => typeof s === "string" && resolveMapSourceToCanonical(map.mapDir, map.sourceRoot, s).includes(targetFile),
+    );
+    if (srcIdx < 0) {
+      continue;
+    }
+    const dtsLines = sf.text.split(/\r?\n/);
+    const genPos = findGeneratedPosInSourceMap(
+      map.mappings,
+      srcIdx,
+      cursor.line,
+      cursor.character,
+      dtsLines,
+      expectedIdent,
+    );
+    if (genPos === undefined) {
+      continue;
+    }
+    const dtsFile = canonicalRoot(sf.fileName);
+    const key = `${dtsFile}\u0000${genPos.line}\u0000${genPos.character}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({
+        dtsFile,
+        cursor: { uri: pathToFileURL(dtsFile).href, line: genPos.line, character: genPos.character },
+      });
+    }
+  }
+  return out;
+}
+
+/** True when `uri` belongs to `entry`'s configured tsconfig/jsconfig program
+ *  (either listed/matched by the config's `fileNames` or transitively imported
+ *  by one of those configured root files), as opposed to existing in the
+ *  program solely because `ensureOpen` overlaid an unincluded file. */
+function isProgramOwnedFile(entry: TsLsExtractor, uri: string): boolean {
+  const targetFile = canonicalFileForUri(uri);
+  if (targetFile === undefined) {
+    return false;
+  }
+  const raw = entry as unknown as InternalTsEntry;
+  if (raw.disposed === true) {
+    return false;
+  }
+  if (typeof raw.currentFileNames !== "function") {
+    return entry.hasSourceFile(uri);
+  }
+  const configured = new Set(raw.currentFileNames.call(entry).map((f) => canonicalRoot(f)));
+  if (configured.has(targetFile)) {
+    return true;
+  }
+  const program = raw.service?.getProgram?.();
+  const reasonsMap = program?.getFileIncludeReasons?.();
+  if (reasonsMap === undefined) {
+    return false;
+  }
+  const byCanon = new Map<string, ReadonlyArray<{ kind?: number; file?: string }>>();
+  for (const [f, reasons] of reasonsMap.entries()) {
+    byCanon.set(canonicalRoot(f), reasons);
+  }
+  const visited = new Set<string>();
+  const stack = [targetFile];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (visited.has(cur)) {
+      continue;
+    }
+    visited.add(cur);
+    const reasons = byCanon.get(cur);
+    if (reasons === undefined) {
+      continue;
+    }
+    for (const reason of reasons) {
+      if (typeof reason.file !== "string" || reason.file.length === 0) {
+        continue;
+      }
+      const importer = canonicalRoot(reason.file);
+      if (configured.has(importer)) {
+        return true;
+      }
+      if (!visited.has(importer)) {
+        stack.push(importer);
+      }
+    }
+  }
+  return false;
+}
 
 interface WorkerRequest {
   id: number;
@@ -291,39 +781,47 @@ class TsHost {
       },
       references: async (cursor: SourceCursor, query?: ReferenceQuery): Promise<ReferenceLocation[]> => {
         const dedup = new Map<string, ReferenceLocation>();
-        const synthItem: CallHierarchyItem = {
-          name: "",
-          kind: 12,
-          uri: cursor.uri,
-          range: { start: { line: cursor.line, character: cursor.character }, end: { line: cursor.line, character: cursor.character } },
-          selectionRange: { start: { line: cursor.line, character: cursor.character }, end: { line: cursor.line, character: cursor.character } },
-        };
+        const expectedIdent = readIdentAtCursor(cursor, entries);
+        const mappedDtsFiles = new Set<string>();
+        let queriedConfigured = 0;
+
         for (const entry of entries) {
-          let targetCursor: SourceCursor | undefined;
-          if (entry.hasSourceFile(cursor.uri)) {
-            targetCursor = cursor;
+          const targets: Array<{ cursor: SourceCursor; dtsFile?: string }> = [];
+          const owned = isProgramOwnedFile(entry, cursor.uri);
+          if (owned) {
+            queriedConfigured += 1;
+            targets.push({ cursor });
           } else {
-            const mapped = entry.findMappedDeclarationItem(synthItem);
-            if (mapped !== undefined) {
-              targetCursor = {
-                uri: mapped.uri,
-                line: mapped.selectionRange.start.line,
-                character: mapped.selectionRange.start.character,
-              };
+            const mapped = findMappedDeclarationCursors(entry, cursor, expectedIdent);
+            if (mapped.length > 0) {
+              for (const m of mapped) {
+                mappedDtsFiles.add(m.dtsFile);
+                targets.push(m);
+              }
+            } else if (entry.hasSourceFile(cursor.uri)) {
+              targets.push({ cursor });
             }
           }
-          if (targetCursor === undefined) {
-            continue;
-          }
-          const refs = await entry.references(targetCursor, query);
-          for (const ref of refs) {
-            const key = `${ref.uri}\u0000${ref.line}\u0000${ref.character}`;
-            if (!dedup.has(key)) {
-              dedup.set(key, ref);
+          for (const target of targets) {
+            const refs = await entry.references(target.cursor, query);
+            for (const ref of refs) {
+              const refCanon = canonicalFileForUri(ref.uri);
+              const key = `${refCanon ?? ref.uri}\u0000${ref.line}\u0000${ref.character}`;
+              if (!dedup.has(key)) {
+                dedup.set(key, ref);
+              }
             }
           }
         }
-        const out = [...dedup.values()];
+        const out = [...dedup.values()].filter((ref) => {
+          if (queriedConfigured > 0 && mappedDtsFiles.size > 0) {
+            const refCanon = canonicalFileForUri(ref.uri);
+            if (refCanon !== undefined && mappedDtsFiles.has(refCanon)) {
+              return false;
+            }
+          }
+          return true;
+        });
         return query?.maxResults !== undefined && query.maxResults > 0 ? out.slice(0, query.maxResults) : out;
       },
       definition: async (cursor: SourceCursor) => {
@@ -356,6 +854,128 @@ class TsHost {
             ? `${outcome.result.unverifiedReason}; ${detail}`
             : detail;
       }
+    }
+    return outcome;
+  }
+
+  async refs(params: RefsParams): Promise<RefsOutcomeData> {
+    const entries = this.entries;
+    const labels = this.labels;
+    const partialFailures: string[] = [];
+    const recordFailure = (msg: string): void => {
+      if (!partialFailures.includes(msg)) {
+        partialFailures.push(msg);
+      }
+    };
+
+    const composite: RefsExtractor = {
+      documentSymbols: (uri) => this.documentSymbols(uri),
+      references: async (cursor: SourceCursor, query?: ReferenceQuery): Promise<ReferenceLocation[]> => {
+        const dedup = new Map<string, ReferenceLocation>();
+        const expectedIdent = readIdentAtCursor(cursor, entries);
+        const mappedDtsFiles = new Set<string>();
+        let lastErr: unknown;
+        let succeeded = false;
+        let queried = 0;
+        let queriedConfigured = 0;
+
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          const label = labels[i] ?? `project#${i}`;
+          const rawEntry = entry as unknown as InternalTsEntry;
+          if (rawEntry.disposed === true) {
+            recordFailure(`${label}: TypeScript language service is disposed`);
+            continue;
+          }
+
+          const targets: Array<{ cursor: SourceCursor; dtsFile?: string }> = [];
+          const owned = isProgramOwnedFile(entry, cursor.uri);
+          if (owned) {
+            queriedConfigured += 1;
+            targets.push({ cursor });
+            // Also check for emitted `.d.ts` files mapped from `cursor.uri` in
+            // hybrid configs that import both source and declaration builds.
+            for (const m of findMappedDeclarationCursors(entry, cursor, expectedIdent)) {
+              mappedDtsFiles.add(m.dtsFile);
+              targets.push(m);
+            }
+          } else {
+            const mapped = findMappedDeclarationCursors(entry, cursor, expectedIdent);
+            if (mapped.length > 0) {
+              for (const m of mapped) {
+                mappedDtsFiles.add(m.dtsFile);
+                targets.push(m);
+              }
+            } else if (entry.hasSourceFile(cursor.uri)) {
+              // File is only present via transient overlay (outside tsconfig
+              // include/files). Query for best-effort same-file visibility, but
+              // do NOT increment `queriedConfigured` so `provenZero` stays false.
+              targets.push({ cursor });
+            }
+          }
+
+          if (targets.length === 0) {
+            continue;
+          }
+
+          for (const target of targets) {
+            queried += 1;
+            try {
+              const program = rawEntry.service?.getProgram?.();
+              if (rawEntry.service !== undefined && program === undefined) {
+                throw new Error("TypeScript program unavailable");
+              }
+              const refs = await entry.references(target.cursor, query);
+              succeeded = true;
+              for (const ref of refs) {
+                const refCanon = canonicalFileForUri(ref.uri);
+                const key = `${refCanon ?? ref.uri}\u0000${ref.line}\u0000${ref.character}`;
+                if (!dedup.has(key)) {
+                  dedup.set(key, ref);
+                }
+              }
+            } catch (err) {
+              lastErr = err;
+              recordFailure(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        }
+        if (queried === 0) {
+          recordFailure("target file is not included in any loaded TypeScript project (0 projects queried)");
+        } else if (queriedConfigured === 0) {
+          recordFailure("target file is not included in any loaded tsconfig.json project");
+        }
+        if (queried > 0 && !succeeded && lastErr !== undefined) {
+          throw lastErr;
+        }
+        const out = [...dedup.values()].filter((ref) => {
+          if (queriedConfigured > 0 && mappedDtsFiles.size > 0) {
+            const refCanon = canonicalFileForUri(ref.uri);
+            if (refCanon !== undefined && mappedDtsFiles.has(refCanon)) {
+              return false;
+            }
+          }
+          return true;
+        });
+        return query?.maxResults !== undefined && query.maxResults > 0 ? out.slice(0, query.maxResults) : out;
+      },
+    };
+
+    const outcome = await refsWithExtractor(composite, params);
+    const allFailures: string[] = [];
+    if (this.startFailures.length > 0) {
+      allFailures.push(`failed to start referenced TypeScript project(s): ${this.startFailures.join("; ")}`);
+    }
+    for (const f of partialFailures) {
+      allFailures.push(f);
+    }
+    if (outcome.status === "ok" && allFailures.length > 0) {
+      const detail = allFailures.join("; ");
+      outcome.result.provenZero = false;
+      outcome.result.unverifiedReason =
+        outcome.result.unverifiedReason !== undefined && outcome.result.unverifiedReason.length > 0
+          ? `${outcome.result.unverifiedReason}; ${detail}`
+          : detail;
     }
     return outcome;
   }
@@ -459,6 +1079,12 @@ parentPort?.on("message", (message: WorkerRequest) => {
         case "callers": {
           if (!started) throw new Error("ts worker is not started");
           const result = await host.callers(params as unknown as CallersParams);
+          reply({ id: message.id, ok: true, result });
+          return;
+        }
+        case "refs": {
+          if (!started) throw new Error("ts worker is not started");
+          const result = await host.refs(params as unknown as RefsParams);
           reply({ id: message.id, ok: true, result });
           return;
         }
