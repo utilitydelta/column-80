@@ -26,6 +26,7 @@ import {
   parseCSharpDocSymbolWithSource,
   resolveCSharpDeclaratorContextInLines,
   skipCSharpStringOrChar,
+  statementSliceAtCol,
   stripCSharpLineComment,
   stripLeadingCSharpAttributes,
   stripLeadingRustAttributes,
@@ -34,6 +35,17 @@ import {
   type OutlineSymbolKind,
 } from "./addressing";
 import { canonicalRoot } from "./paths";
+import {
+  createTsRegexLexState,
+  skipTsRegexLiteral,
+  tsLexOnCloseParen,
+  tsLexOnIdent,
+  tsLexOnIncDec,
+  tsLexOnOpenParen,
+  tsLexOnPunct,
+  tsLexOnRegexPrefixPunct,
+  tsLexOnValueEnd,
+} from "./verbatimWindows";
 
 export type { OutlineSymbolKind };
 
@@ -1798,6 +1810,874 @@ export function allocateBatchOutlineBudgets(params: {
   return output;
 }
 
+function buildOutlineLineStarts(lines: readonly string[]): number[] {
+  const starts = new Array<number>(lines.length);
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    starts[i] = offset;
+    offset += lines[i].length + 1;
+  }
+  return starts;
+}
+
+function outlineLineIndexAt(lineStarts: readonly number[], offset: number): number {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lineStarts[mid] <= offset) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
+
+function skipRustRawStringOutline(text: string, start: number): number {
+  const prev = start > 0 ? text[start - 1] : "";
+  if (/[A-Za-z0-9_]/.test(prev)) {
+    return -1;
+  }
+  let rIdx = start;
+  if ((text[start] === "b" || text[start] === "c") && text[start + 1] === "r") {
+    rIdx = start + 1;
+  }
+  if (text[rIdx] !== "r") {
+    return -1;
+  }
+  let k = rIdx + 1;
+  while (k < text.length && text[k] === "#") {
+    k += 1;
+  }
+  if (text[k] !== '"') {
+    return -1;
+  }
+  const hashes = k - (rIdx + 1);
+  let i = k + 1;
+  while (i < text.length) {
+    if (text[i] === '"') {
+      let matched = true;
+      for (let h = 1; h <= hashes; h++) {
+        if (text[i + h] !== "#") {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        return i + hashes + 1;
+      }
+    }
+    i += 1;
+  }
+  return text.length;
+}
+
+function skipQuotedOutlineString(text: string, start: number): number {
+  const quote = text[start];
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return text.length;
+}
+
+function hasLineBreakBetween(text: string, start: number, end: number): boolean {
+  const nl = text.indexOf("\n", start);
+  if (nl >= 0 && nl < end) {
+    return true;
+  }
+  const cr = text.indexOf("\r", start);
+  return cr >= 0 && cr < end;
+}
+
+function skipTsTemplateOutline(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      return i + 1;
+    }
+    if (ch === "$" && text[i + 1] === "{") {
+      i += 2;
+      let depth = 1;
+      const lex = createTsRegexLexState();
+      while (i < text.length && depth > 0) {
+        const inner = text[i];
+        if (inner === " " || inner === "\t" || inner === "\n" || inner === "\r" || inner === "\f" || inner === "\v") {
+          if (inner === "\n" || inner === "\r") {
+            lex.sawNewline = true;
+          }
+          i += 1;
+          continue;
+        }
+        if (inner === "/" && text[i + 1] === "/") {
+          const nl = text.indexOf("\n", i + 2);
+          i = nl < 0 ? text.length : nl + 1;
+          lex.sawNewline = true;
+          continue;
+        }
+        if (inner === "/" && text[i + 1] === "*") {
+          const end = skipBlockComment(text, i, false) + 1;
+          if (hasLineBreakBetween(text, i, end)) {
+            lex.sawNewline = true;
+          }
+          i = end;
+          continue;
+        }
+        if (inner === "/" && lex.allowRegex) {
+          const regexEnd = skipTsRegexLiteral(text, i);
+          if (regexEnd > i) {
+            tsLexOnValueEnd(lex);
+            i = regexEnd;
+            continue;
+          }
+        }
+        if (inner === '"' || inner === "'") {
+          i = skipQuotedOutlineString(text, i);
+          tsLexOnValueEnd(lex);
+          continue;
+        }
+        if (inner === "`") {
+          i = skipTsTemplateOutline(text, i);
+          tsLexOnValueEnd(lex);
+          continue;
+        }
+        if (inner === "{") {
+          depth += 1;
+          tsLexOnRegexPrefixPunct(lex);
+          i += 1;
+          continue;
+        }
+        if (inner === "}") {
+          depth -= 1;
+          tsLexOnRegexPrefixPunct(lex);
+          i += 1;
+          continue;
+        }
+        const wordTok = readOutlineWord(text, i, true);
+        if (wordTok !== undefined) {
+          tsLexOnIdent(lex, wordTok.word);
+          i = wordTok.end;
+          continue;
+        }
+        if (/[0-9]/.test(inner)) {
+          let j = i + 1;
+          while (j < text.length && /[0-9A-Za-z_]/.test(text[j])) {
+            j += 1;
+          }
+          tsLexOnValueEnd(lex);
+          i = j;
+          continue;
+        }
+        if ((inner === "+" && text[i + 1] === "+") || (inner === "-" && text[i + 1] === "-")) {
+          tsLexOnIncDec(lex);
+          i += 2;
+          continue;
+        }
+        tsLexOnPunct(lex, inner, text[i + 1] ?? "");
+        i += 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return text.length;
+}
+
+function skipOutlineTrivia(text: string, start: number, nestedBlock: boolean): number {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i = skipBlockComment(text, i, nestedBlock) + 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function skipOutlineSameLineHorizTrivia(text: string, start: number): number {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close < 0 || text.slice(i + 2, close).includes("\n")) {
+        break;
+      }
+      i = close + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readOutlineWord(text: string, pos: number, allowDollar: boolean): { word: string; end: number } | undefined {
+  const ch = text[pos];
+  if (ch === undefined) {
+    return undefined;
+  }
+  const startRe = allowDollar ? /[A-Za-z_$]/ : /[A-Za-z_]/;
+  if (!startRe.test(ch)) {
+    return undefined;
+  }
+  const partRe = allowDollar ? /[A-Za-z0-9_$]/ : /[A-Za-z0-9_]/;
+  let end = pos + 1;
+  while (end < text.length && partRe.test(text[end])) {
+    end += 1;
+  }
+  return { word: text.slice(pos, end), end };
+}
+
+function skipRustDelimitedOutline(text: string, openIdx: number, openCh: string, closeCh: string): number {
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < text.length && depth > 0) {
+    const ch = text[i];
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i = skipBlockComment(text, i, true) + 1;
+      continue;
+    }
+    if (ch === "r" || ch === "b" || ch === "c") {
+      const rawEnd = skipRustRawStringOutline(text, i);
+      if (rawEnd >= 0) {
+        i = rawEnd;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      i = skipQuotedOutlineString(text, i);
+      continue;
+    }
+    if (ch === "'") {
+      const m = RUST_CHAR_LIT_RE.exec(text.slice(i, i + 16));
+      if (m !== null) {
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === openCh) {
+      depth += 1;
+    } else if (ch === closeCh) {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return depth === 0 ? i : -1;
+}
+
+function skipRustAttrOutline(text: string, hashIdx: number): number {
+  if (text[hashIdx] !== "#") {
+    return -1;
+  }
+  let i = skipOutlineTrivia(text, hashIdx + 1, true);
+  if (text[i] === "!") {
+    i = skipOutlineTrivia(text, i + 1, true);
+  }
+  if (text[i] !== "[") {
+    return -1;
+  }
+  return skipRustDelimitedOutline(text, i, "[", "]");
+}
+
+function scanRustReexportSemi(text: string, start: number): number {
+  let braceDepth = 0;
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i = skipBlockComment(text, i, true) + 1;
+      continue;
+    }
+    if (ch === "r" || ch === "b" || ch === "c") {
+      const rawEnd = skipRustRawStringOutline(text, i);
+      if (rawEnd >= 0) {
+        i = rawEnd;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      i = skipQuotedOutlineString(text, i);
+      continue;
+    }
+    if (ch === "'") {
+      const m = RUST_CHAR_LIT_RE.exec(text.slice(i, i + 16));
+      if (m !== null) {
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}") {
+      if (braceDepth === 0) {
+        return -1;
+      }
+      braceDepth -= 1;
+    } else if (ch === ";" && braceDepth === 0) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function compactReexportSignature(raw: string, languageId: string): string {
+  const scrubbed = scrubHeaderPrefixComments(raw, languageId);
+  const collapsed = scrubbed
+    .replace(/\s+/g, " ")
+    .replace(/\(\s+/g, "(")
+    .replace(/\s+\)/g, ")")
+    .replace(/\s+,/g, ",")
+    .replace(/,\s*\}/g, " }")
+    .replace(/\s+;/g, ";")
+    .trim();
+  if (languageId === "rust") {
+    return collapsed
+      .replace(/\s*::\s*/g, "::")
+      .replace(/\{\s+/g, "{ ")
+      .replace(/\s+\}/g, " }")
+      .replace(/\{\s*\}/g, "{}");
+  }
+  return collapsed.replace(/\{\s+/g, "{ ").replace(/\s+\}/g, " }").replace(/\{\s*\}/g, "{}");
+}
+
+function clampReexportName(name: string): string {
+  const cleaned = name.trim();
+  if (cleaned.length <= 120) {
+    return cleaned;
+  }
+  return `${sliceUtf16Safe(cleaned, 117).trimEnd()}...`;
+}
+
+function deriveRustReexportName(signature: string): string {
+  const expr = signature
+    .replace(/^pub(?:\s*\([^)]*\))?\s+use\s+/, "")
+    .replace(/;\s*$/, "")
+    .trim();
+  if (expr.length === 0) {
+    return signature;
+  }
+  if (expr.includes("{")) {
+    return clampReexportName(expr);
+  }
+  const aliasMatch = /\bas\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(expr);
+  if (aliasMatch !== null) {
+    return aliasMatch[1];
+  }
+  if (expr.endsWith("::*") || expr === "*") {
+    return clampReexportName(expr);
+  }
+  const segs = expr.split("::").filter((s) => s.length > 0);
+  return clampReexportName(segs[segs.length - 1] ?? expr);
+}
+
+function deriveTsReexportName(signature: string): string {
+  const starAs = /^export\s+(?:type\s+)?\*\s+as\s+([^\s]+)\s+from\b/.exec(signature);
+  if (starAs !== null) {
+    return clampReexportName(starAs[1]);
+  }
+  const starFrom = /^export\s+(?:type\s+)?\*\s+from\s+((?:"[^"]*"|'[^']*'))/.exec(signature);
+  if (starFrom !== null) {
+    return clampReexportName(`* from ${starFrom[1]}`);
+  }
+  const braceMatch = /^export\s+(?:type\s+)?(\{[^}]*\})\s+from\b/.exec(signature);
+  if (braceMatch !== null) {
+    return clampReexportName(braceMatch[1]);
+  }
+  return clampReexportName(signature);
+}
+
+function extractRustPublicReexports(lines: readonly string[]): BuiltOutlineNode[] {
+  if (lines.length === 0) {
+    return [];
+  }
+  const text = lines.join("\n");
+  const lineStarts = buildOutlineLineStarts(lines);
+  const out: BuiltOutlineNode[] = [];
+  let braceDepth = 0;
+  let atItemStart = true;
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i = skipBlockComment(text, i, true) + 1;
+      continue;
+    }
+    if (ch === "r" || ch === "b" || ch === "c") {
+      const rawEnd = skipRustRawStringOutline(text, i);
+      if (rawEnd >= 0) {
+        if (braceDepth === 0) {
+          atItemStart = false;
+        }
+        i = rawEnd;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      if (braceDepth === 0) {
+        atItemStart = false;
+      }
+      i = skipQuotedOutlineString(text, i);
+      continue;
+    }
+    if (ch === "'") {
+      const m = RUST_CHAR_LIT_RE.exec(text.slice(i, i + 16));
+      if (m !== null) {
+        if (braceDepth === 0) {
+          atItemStart = false;
+        }
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === "#") {
+      const attrEnd = skipRustAttrOutline(text, i);
+      if (attrEnd > i) {
+        i = attrEnd;
+        continue;
+      }
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      atItemStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (braceDepth === 0) {
+        atItemStart = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === ";") {
+      if (braceDepth === 0) {
+        atItemStart = true;
+      }
+      i += 1;
+      continue;
+    }
+    const wordTok = readOutlineWord(text, i, false);
+    if (wordTok !== undefined) {
+      if (braceDepth === 0 && atItemStart && wordTok.word === "pub") {
+        let cur = skipOutlineTrivia(text, wordTok.end, true);
+        if (text[cur] === "(") {
+          const visEnd = skipRustDelimitedOutline(text, cur, "(", ")");
+          if (visEnd < 0) {
+            atItemStart = false;
+            i = wordTok.end;
+            continue;
+          }
+          cur = skipOutlineTrivia(text, visEnd, true);
+        }
+        const nextTok = readOutlineWord(text, cur, false);
+        if (nextTok !== undefined && nextTok.word === "use") {
+          const semi = scanRustReexportSemi(text, nextTok.end);
+          if (semi >= 0) {
+            const startLine0 = outlineLineIndexAt(lineStarts, i);
+            const endLine0 = outlineLineIndexAt(lineStarts, semi);
+            const signature = compactReexportSignature(text.slice(i, semi + 1), "rust");
+            const name = deriveRustReexportName(signature);
+            const doc = extractAttachedDocSummary(lines, startLine0, endLine0, "rust");
+            out.push({
+              sym: {
+                name,
+                qualifiedName: name,
+                kind: "reexport",
+                signature,
+                startLine: startLine0 + 1,
+                endLine: endLine0 + 1,
+                defLine: startLine0 + 1,
+                exported: true,
+                ...(doc !== undefined ? { doc } : {}),
+              },
+              rawName: name,
+              startChar: i - lineStarts[startLine0],
+              children: [],
+            });
+            i = semi + 1;
+            atItemStart = true;
+            continue;
+          }
+        }
+      }
+      if (braceDepth === 0) {
+        atItemStart = false;
+      }
+      i = wordTok.end;
+      continue;
+    }
+    if (braceDepth === 0) {
+      atItemStart = false;
+    }
+    i += 1;
+  }
+
+  return out;
+}
+
+function skipTsDelimitedOutline(text: string, openIdx: number, openCh: string, closeCh: string): number {
+  let depth = 1;
+  let i = openIdx + 1;
+  const lex = createTsRegexLexState();
+  while (i < text.length && depth > 0) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") {
+      if (ch === "\n" || ch === "\r") {
+        lex.sawNewline = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl + 1;
+      lex.sawNewline = true;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = skipBlockComment(text, i, false) + 1;
+      if (hasLineBreakBetween(text, i, end)) {
+        lex.sawNewline = true;
+      }
+      i = end;
+      continue;
+    }
+    if (ch === "/" && lex.allowRegex) {
+      const regexEnd = skipTsRegexLiteral(text, i);
+      if (regexEnd > i) {
+        tsLexOnValueEnd(lex);
+        i = regexEnd;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      i = skipQuotedOutlineString(text, i);
+      tsLexOnValueEnd(lex);
+      continue;
+    }
+    if (ch === "`") {
+      i = skipTsTemplateOutline(text, i);
+      tsLexOnValueEnd(lex);
+      continue;
+    }
+    if (ch === openCh) {
+      depth += 1;
+      if (openCh === "(") {
+        tsLexOnOpenParen(lex);
+      } else {
+        tsLexOnRegexPrefixPunct(lex);
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === closeCh) {
+      depth -= 1;
+      if (closeCh === ")") {
+        tsLexOnCloseParen(lex);
+      } else if (closeCh === "]") {
+        tsLexOnValueEnd(lex);
+      } else {
+        tsLexOnRegexPrefixPunct(lex);
+      }
+      i += 1;
+      continue;
+    }
+    const wordTok = readOutlineWord(text, i, true);
+    if (wordTok !== undefined) {
+      tsLexOnIdent(lex, wordTok.word);
+      i = wordTok.end;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < text.length && /[0-9A-Za-z_]/.test(text[j])) {
+        j += 1;
+      }
+      tsLexOnValueEnd(lex);
+      i = j;
+      continue;
+    }
+    if ((ch === "+" && text[i + 1] === "+") || (ch === "-" && text[i + 1] === "-")) {
+      tsLexOnIncDec(lex);
+      i += 2;
+      continue;
+    }
+    tsLexOnPunct(lex, ch, text[i + 1] ?? "");
+    i += 1;
+  }
+  return depth === 0 ? i : -1;
+}
+
+function consumeTsReexportTail(text: string, afterSpecifier: number): { endPos: number; nextPos: number } {
+  let endPos = afterSpecifier - 1;
+  let pos = afterSpecifier;
+  const peek = skipOutlineTrivia(text, pos, false);
+  const attrTok = readOutlineWord(text, peek, true);
+  if (attrTok !== undefined && (attrTok.word === "with" || attrTok.word === "assert")) {
+    const bracePos = skipOutlineTrivia(text, attrTok.end, false);
+    if (text[bracePos] === "{") {
+      const closed = skipTsDelimitedOutline(text, bracePos, "{", "}");
+      if (closed > bracePos) {
+        endPos = closed - 1;
+        pos = closed;
+      }
+    }
+  }
+  const semiCheck = skipOutlineSameLineHorizTrivia(text, pos);
+  if (text[semiCheck] === ";") {
+    endPos = semiCheck;
+    pos = semiCheck + 1;
+  }
+  return { endPos, nextPos: pos };
+}
+
+function extractTsPublicReexports(lines: readonly string[], languageId: string): BuiltOutlineNode[] {
+  if (lines.length === 0) {
+    return [];
+  }
+  const text = lines.join("\n");
+  const lineStarts = buildOutlineLineStarts(lines);
+  const out: BuiltOutlineNode[] = [];
+  let braceDepth = 0;
+  const lex = createTsRegexLexState();
+  let i = 0;
+  if (text.startsWith("#!")) {
+    const nl = text.indexOf("\n");
+    i = nl < 0 ? text.length : nl + 1;
+  }
+
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") {
+      if (ch === "\n" || ch === "\r") {
+        lex.sawNewline = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl + 1;
+      lex.sawNewline = true;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = skipBlockComment(text, i, false) + 1;
+      if (hasLineBreakBetween(text, i, end)) {
+        lex.sawNewline = true;
+      }
+      i = end;
+      continue;
+    }
+    if (ch === "/" && lex.allowRegex) {
+      const regexEnd = skipTsRegexLiteral(text, i);
+      if (regexEnd > i) {
+        tsLexOnValueEnd(lex);
+        i = regexEnd;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      i = skipQuotedOutlineString(text, i);
+      tsLexOnValueEnd(lex);
+      continue;
+    }
+    if (ch === "`") {
+      i = skipTsTemplateOutline(text, i);
+      tsLexOnValueEnd(lex);
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      tsLexOnRegexPrefixPunct(lex);
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      tsLexOnRegexPrefixPunct(lex);
+      i += 1;
+      continue;
+    }
+    const wordTok = readOutlineWord(text, i, true);
+    if (wordTok !== undefined) {
+      if (braceDepth === 0 && wordTok.word === "export" && !lex.prevWasDot) {
+        let cur = skipOutlineTrivia(text, wordTok.end, false);
+        const maybeType = readOutlineWord(text, cur, true);
+        if (maybeType !== undefined && maybeType.word === "type") {
+          const afterType = skipOutlineTrivia(text, maybeType.end, false);
+          if (text[afterType] === "{" || text[afterType] === "*") {
+            cur = afterType;
+          }
+        }
+        let fromPos = -1;
+        if (text[cur] === "*") {
+          cur = skipOutlineTrivia(text, cur + 1, false);
+          const maybeAs = readOutlineWord(text, cur, true);
+          if (maybeAs !== undefined && maybeAs.word === "as") {
+            cur = skipOutlineTrivia(text, maybeAs.end, false);
+            if (text[cur] === '"' || text[cur] === "'") {
+              cur = skipQuotedOutlineString(text, cur);
+            } else {
+              const nsTok = readOutlineWord(text, cur, true);
+              if (nsTok !== undefined) {
+                cur = nsTok.end;
+              }
+            }
+            cur = skipOutlineTrivia(text, cur, false);
+          }
+          const fromTok = readOutlineWord(text, cur, true);
+          if (fromTok !== undefined && fromTok.word === "from") {
+            fromPos = fromTok.end;
+          }
+        } else if (text[cur] === "{") {
+          const closeEnd = skipTsDelimitedOutline(text, cur, "{", "}");
+          if (closeEnd > cur) {
+            const afterClose = skipOutlineTrivia(text, closeEnd, false);
+            const fromTok = readOutlineWord(text, afterClose, true);
+            if (fromTok !== undefined && fromTok.word === "from") {
+              fromPos = fromTok.end;
+            } else {
+              // Local `export { A, B };` without `from` is handled by
+              // `extractTsExplicitExports`; skip past `{ ... }`.
+              i = closeEnd;
+              tsLexOnRegexPrefixPunct(lex);
+              continue;
+            }
+          }
+        }
+        if (fromPos >= 0) {
+          const specPos = skipOutlineTrivia(text, fromPos, false);
+          if (text[specPos] === '"' || text[specPos] === "'") {
+            const strEnd = skipQuotedOutlineString(text, specPos);
+            const { endPos, nextPos } = consumeTsReexportTail(text, strEnd);
+            const startLine0 = outlineLineIndexAt(lineStarts, i);
+            const endLine0 = outlineLineIndexAt(lineStarts, endPos);
+            const signature = compactReexportSignature(text.slice(i, endPos + 1), languageId);
+            const name = deriveTsReexportName(signature);
+            const doc = extractAttachedDocSummary(lines, startLine0, endLine0, languageId);
+            out.push({
+              sym: {
+                name,
+                qualifiedName: name,
+                kind: "reexport",
+                signature,
+                startLine: startLine0 + 1,
+                endLine: endLine0 + 1,
+                defLine: startLine0 + 1,
+                exported: true,
+                ...(doc !== undefined ? { doc } : {}),
+              },
+              rawName: name,
+              startChar: i - lineStarts[startLine0],
+              children: [],
+            });
+            i = nextPos;
+            tsLexOnRegexPrefixPunct(lex);
+            continue;
+          }
+        }
+      }
+      tsLexOnIdent(lex, wordTok.word);
+      i = wordTok.end;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < text.length && /[0-9A-Za-z_]/.test(text[j])) {
+        j += 1;
+      }
+      tsLexOnValueEnd(lex);
+      i = j;
+      continue;
+    }
+    if ((ch === "+" && text[i + 1] === "+") || (ch === "-" && text[i + 1] === "-")) {
+      tsLexOnIncDec(lex);
+      i += 2;
+      continue;
+    }
+    tsLexOnPunct(lex, ch, text[i + 1] ?? "");
+    i += 1;
+  }
+
+  return out;
+}
+
+/** Extract top-level public re-export statements for Rust (`pub [(*)] use ...;`)
+ *  and TypeScript/JavaScript (`export [type] { ... } from "..."`,
+ *  `export [type] * [as ns] from "..."`) while keeping private `use` and plain
+ *  `import` statements filtered out. */
+export function extractPublicReexports(lines: readonly string[], languageId: string): OutlineSymbol[] {
+  if (languageId === "rust") {
+    return extractRustPublicReexports(lines).map((n) => n.sym);
+  }
+  if (isTsLike(languageId)) {
+    return extractTsPublicReexports(lines, languageId).map((n) => n.sym);
+  }
+  return [];
+}
+
+function extractPublicReexportNodes(lines: readonly string[], languageId: string): BuiltOutlineNode[] {
+  if (languageId === "rust") {
+    return extractRustPublicReexports(lines);
+  }
+  if (isTsLike(languageId)) {
+    return extractTsPublicReexports(lines, languageId);
+  }
+  return [];
+}
+
 function pruneToDepth(node: BuiltOutlineNode, currentDepth: number, maxDepth: number): OutlineSymbol {
   const base: OutlineSymbol = { ...node.sym };
   delete base.children;
@@ -1879,7 +2759,15 @@ export async function outlineWithExtractor(
         node.selectionRange !== undefined && node.selectionRange.start.line >= s0 ? node.selectionRange.start.line : e0;
       const nameHint = Math.min(e0, Math.max(s0, rawNameHint));
       const def0 = declarationHeadLine(getLine, s0, nameHint, lineComments);
-      rustTopExported.set(node.name.trim(), isRustPubLine(lines[def0] ?? ""));
+      const rawDefLine = lines[def0] ?? "";
+      const defCol0 =
+        node.selectionRange !== undefined && node.selectionRange.start.line === def0
+          ? adjustLine0Char(def0, node.selectionRange.start.character)
+          : node.range.start.line === def0
+            ? adjustLine0Char(def0, node.range.start.character)
+            : undefined;
+      const stmtLine = statementSliceAtCol(rawDefLine, defCol0, "rust") ?? rawDefLine;
+      rustTopExported.set(node.name.trim(), isRustPubLine(stmtLine));
     }
   }
 
@@ -1955,7 +2843,12 @@ export async function outlineWithExtractor(
       const defLine0 = Math.min(clampedEnd0, Math.max(clampedStart0, cursor.line));
       const fullHeadLine = lines[defLine0] ?? "";
 
-      if (isImportOrReexportNode(lines, defLine0, clampedStart0, params.languageId)) {
+      const defChar0 = cursor.line === defLine0 ? cursor.character : undefined;
+      const nodeStartChar0 =
+        node.range.start.line === clampedStart0
+          ? adjustLine0Char(clampedStart0, node.range.start.character)
+          : undefined;
+      if (isImportOrReexportNode(lines, defLine0, clampedStart0, params.languageId, defChar0, nodeStartChar0)) {
         continue;
       }
 
@@ -2013,6 +2906,17 @@ export async function outlineWithExtractor(
         }
       }
 
+      let hasStatementSlice = false;
+      if (!isInlineChild && csMultiLineHeader === undefined) {
+        const stmtCol0 = defChar0 ?? (node.range.start.line === defLine0 ? rangeStartChar : undefined);
+        const stmtSlice = statementSliceAtCol(fullHeadLine, stmtCol0, params.languageId);
+        if (stmtSlice !== undefined && stmtSlice !== fullHeadLine) {
+          hasStatementSlice = true;
+          headLine = stmtSlice.trim();
+          visibilityLine = headLine;
+        }
+      }
+
       const kind = mapOutlineSymbolKind({
         lspKind: node.kind,
         kindScheme,
@@ -2028,7 +2932,7 @@ export async function outlineWithExtractor(
             : undefined,
         languageId: params.languageId,
         parentKind: parent?.kind,
-        ...(isInlineChild || csMultiLineHeader !== undefined ? { headLineOverride: headLine } : {}),
+        ...(isInlineChild || csMultiLineHeader !== undefined || hasStatementSlice ? { headLineOverride: headLine } : {}),
       });
 
       const qualifiedName =
@@ -2067,7 +2971,22 @@ export async function outlineWithExtractor(
               params.languageId,
               name,
             )
-          : extractCompactSignature(lines, defLine0, clampedEnd0, kind, params.languageId, name);
+          : hasStatementSlice
+            ? extractCompactSignature(
+                [
+                  headLine,
+                  ...lines.slice(
+                    defLine0 + 1,
+                    Math.min(lines.length, clampedEnd0 + 1, defLine0 + MAX_HEADER_SCAN_LINES + 1),
+                  ),
+                ],
+                0,
+                Math.min(clampedEnd0 - defLine0, MAX_HEADER_SCAN_LINES),
+                kind,
+                params.languageId,
+                name,
+              )
+            : extractCompactSignature(lines, defLine0, clampedEnd0, kind, params.languageId, name);
       const doc = isInlineChild ? undefined : extractAttachedDocSummary(lines, docAnchorLine0, clampedEnd0, params.languageId);
 
       let children: BuiltOutlineNode[] = [];
@@ -2164,6 +3083,28 @@ export async function outlineWithExtractor(
   };
 
   let built = buildNodes(rawTop);
+  const reexports = extractPublicReexportNodes(lines, params.languageId);
+  if (reexports.length > 0) {
+    for (const node of reexports) {
+      const covered = built.some(
+        (existing) =>
+          existing.sym.kind === "reexport" &&
+          existing.sym.startLine === node.sym.startLine &&
+          existing.sym.endLine === node.sym.endLine &&
+          existing.startChar === node.startChar,
+      );
+      if (!covered) {
+        built.push(node);
+      }
+    }
+    built.sort(
+      (a, b) =>
+        a.sym.startLine - b.sym.startLine ||
+        a.sym.defLine - b.sym.defLine ||
+        a.startChar - b.startChar ||
+        a.sym.endLine - b.sym.endLine,
+    );
+  }
   if (params.exportedOnly) {
     built = filterExportedNodes(built);
   }

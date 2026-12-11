@@ -23,6 +23,8 @@ import { isPrimitiveAliasHover } from "../core/tsExtraction";
 import { isGoExportedName, parseGoPackageClause } from "../core/goExtraction";
 import { MEMBER_CAP, type CompletionMember, type SourceCursor, type SurfaceExtractor } from "../core/extraction";
 import { canonicalRoot } from "./paths";
+import { extractRustLeadingCfgAttributes, findEnclosingRustBlockCfgs } from "./bodyCore";
+import { isInsideWorkspace } from "./callersCore";
 import {
   inspectCSharpTypeAtLine,
   narrowRustIdentifierCursor,
@@ -37,6 +39,8 @@ import {
 
 const FRONTIER_SHAPE_BOUNDS = contextBoundsFor("frontier");
 export const DEFAULT_SHAPE_BUDGET = FRONTIER_SHAPE_BOUNDS.surfaceBudgetTok;
+const UNLIMITED_SHAPE_TOKENS = 1_000_000_000;
+const MAX_CROSS_MODULE_IMPL_FILES = 24;
 
 export interface ShapeResult {
   typeName: string;
@@ -51,8 +55,12 @@ export interface ShapeResult {
   macroGenerated?: string[];
 }
 
+/** Shell-safe default combined token budget for multi-type `c80 shape` batches
+ *  (>= 2 types when `--budget` is omitted), keeping output well under 10,240B. */
+export const DEFAULT_SHAPE_BATCH_BUDGET = 2200;
+
 export type ShapeOutcomeData =
-  | { status: "ok"; shape: ShapeResult }
+  | { status: "ok"; shape: ShapeResult; emittedDefKeys?: string[] }
   | { status: "not-found" }
   | { status: "ambiguous"; candidates: AmbiguousCandidate[] };
 
@@ -74,6 +82,35 @@ export interface ShapeParams {
   targetFile?: string;
   budget: number;
   projectRoot?: string;
+  /** Canonical keys (`canonicalDefFile\0TypeName` or `TypeName`) already rendered
+   *  earlier in the same multi-type batch; transitive hits emit a 1-line
+   *  `// <TypeName> (shown above)` note instead of repeating the full body. */
+  seenTransitive?: readonly string[];
+  /** True when invoked as a budgeted slot of `shapeBatch`: allows the data-shape
+   *  walk to use full slot budget minus actual method reserve (instead of
+   *  reserving 1/3 even for method-less types). */
+  batchSlot?: boolean;
+}
+
+function canonicalUriKey(uri: string): string {
+  if (uri.startsWith("file:")) {
+    try {
+      return canonicalRoot(fileURLToPath(uri));
+    } catch {
+      return uri;
+    }
+  }
+  return uri;
+}
+
+/** Canonical deduplication key for a rendered shape definition within a batch. */
+export function shapeDefKey(name: string, defUri?: string): string {
+  return defUri !== undefined && defUri.length > 0 ? `${canonicalUriKey(defUri)}\u0000${name}` : name;
+}
+
+function isShownAbovePlaceholder(def: string): boolean {
+  const trimmed = def.trim();
+  return trimmed.startsWith("// ") && trimmed.endsWith(" (shown above)");
 }
 
 function readText(p: string): string | undefined {
@@ -561,9 +598,17 @@ function isCallableMethodLine(line: string): boolean {
 }
 
 function leadingMemberIdent(line: string): string | undefined {
+  let rest = line.trim();
+  while (rest.startsWith("#[")) {
+    const end = skipRustAttrBrackets(rest, 1);
+    if (end < 0) {
+      break;
+    }
+    rest = rest.slice(end).trimStart();
+  }
   const m =
-    /^(?:(?:pub(?:\s*\([^)]*\))?|public|protected|private|static|readonly|async|unsafe|override|abstract)\s+)*(?:(?:fn|func|def)\s+)?([\p{L}_$][\p{L}\p{Nd}_$]*)/u.exec(
-      line.trim(),
+    /^(?:(?:pub(?:\s*\([^)]*\))?|public|protected|private|static|readonly|default|const|async|unsafe|override|abstract)\s+)*(?:(?:fn|func|def)\s+)?([\p{L}_$][\p{L}\p{Nd}_$]*)/u.exec(
+      rest,
     );
   return m?.[1];
 }
@@ -701,7 +746,8 @@ function shapeHooksForCli(
 }
 
 /** Fit `Methods of \`typeName\`:` into the remaining character budget so a
- *  tight `--budget` never appends an unbounded method list. */
+ *  tight `--budget` never appends an unbounded method list or an orphan
+ *  `// in <path>` provenance comment with zero methods underneath. */
 function renderBudgetedMethods(typeName: string, methods: readonly string[], remainingChars: number): string {
   if (methods.length === 0 || remainingChars <= 0) {
     return "";
@@ -712,7 +758,21 @@ function renderBudgetedMethods(typeName: string, methods: readonly string[], rem
   }
   const kept: string[] = [];
   let used = header.length;
-  for (const line of methods) {
+  for (let i = 0; i < methods.length; i++) {
+    const line = methods[i];
+    if (line.startsWith("// in ")) {
+      const next = methods[i + 1];
+      if (next === undefined || next.startsWith("// in ")) {
+        continue;
+      }
+      const pairCost = 1 + line.length + 1 + next.length;
+      if (used + pairCost > remainingChars) {
+        break;
+      }
+      kept.push(line);
+      used += 1 + line.length;
+      continue;
+    }
     const cost = 1 + line.length;
     if (used + cost > remainingChars) {
       break;
@@ -720,7 +780,1351 @@ function renderBudgetedMethods(typeName: string, methods: readonly string[], rem
     kept.push(line);
     used += cost;
   }
+  while (kept.length > 0 && kept[kept.length - 1].startsWith("// in ")) {
+    kept.pop();
+  }
   return kept.length > 0 ? `${header}\n${kept.join("\n")}` : "";
+}
+
+// ---------------------------------------------------------------------------
+// Rust method visibility, `#[cfg(...)]` fidelity, and cross-module inherent impls
+// ---------------------------------------------------------------------------
+
+interface RustMethodEntry {
+  baseSig: string;
+  cfgs: readonly string[];
+}
+
+function stripRustCommentsText(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      out += " ";
+      if (nl < 0) {
+        break;
+      }
+      i = nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += " ";
+      i = skipRustBlockComment(text, i);
+      continue;
+    }
+    if (ch === "r" || ch === "b" || ch === "c") {
+      const rawEnd = skipRustRawStringAt(text, i);
+      if (rawEnd >= 0) {
+        out += text.slice(i, rawEnd);
+        i = rawEnd;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      const end = skipRustString(text, i);
+      out += text.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "'") {
+      const m = RUST_CHAR_LIT_RE.exec(text.slice(i, i + 16));
+      if (m !== null) {
+        out += m[0];
+        i += m[0].length;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function skipRustRawStringAt(src: string, start: number): number {
+  const prev = start > 0 ? src[start - 1] : "";
+  if (/[A-Za-z0-9_]/.test(prev)) {
+    return -1;
+  }
+  let rIdx = start;
+  if ((src[start] === "b" || src[start] === "c") && src[start + 1] === "r") {
+    rIdx = start + 1;
+  }
+  if (src[rIdx] !== "r") {
+    return -1;
+  }
+  let k = rIdx + 1;
+  while (k < src.length && src[k] === "#") {
+    k += 1;
+  }
+  if (src[k] !== '"') {
+    return -1;
+  }
+  const hashes = k - (rIdx + 1);
+  let i = k + 1;
+  while (i < src.length) {
+    if (src[i] === '"') {
+      let matched = true;
+      for (let h = 1; h <= hashes; h++) {
+        if (src[i + h] !== "#") {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        return i + hashes + 1;
+      }
+    }
+    i += 1;
+  }
+  return src.length;
+}
+
+function normalizeRustVisibility(rawVis: string): string {
+  const collapsed = rawVis.replace(/\s+/g, " ").trim();
+  if (!collapsed.startsWith("pub")) {
+    return "";
+  }
+  const parenMatch = /^pub\s*\(\s*(.+?)\s*\)$/.exec(collapsed);
+  if (parenMatch === null) {
+    return collapsed === "pub" ? "pub" : "";
+  }
+  const inner = parenMatch[1].replace(/\s*::\s*/g, "::").replace(/\s+/g, " ").trim();
+  return `pub(${inner})`;
+}
+
+function parseRustFnQualifiersBeforeFn(prefixRaw: string): { vis: string; quals: string } {
+  let rest = stripRustCommentsText(prefixRaw);
+  // Strip any outer attributes (`#[inline]`, `#[cfg(...)]`) sitting inline on the
+  // same line before the visibility/fn keywords.
+  let cleaned = "";
+  let i = 0;
+  while (i < rest.length) {
+    if (rest[i] === "#" && rest[i + 1] === "[") {
+      const end = skipRustAttrBrackets(rest, i + 1);
+      if (end > i) {
+        cleaned += " ";
+        i = end;
+        continue;
+      }
+    }
+    cleaned += rest[i];
+    i += 1;
+  }
+  // If multiple statements/blocks share a line, keep only the tail after `{` or `;`.
+  const lastSep = Math.max(cleaned.lastIndexOf("{"), cleaned.lastIndexOf(";"));
+  rest = (lastSep >= 0 ? cleaned.slice(lastSep + 1) : cleaned).replace(/\s+/g, " ").trim();
+
+  let vis = "";
+  const visMatch = /^pub(?:\s*\([^)]*\))?(?=\s|$)/.exec(rest);
+  if (visMatch !== null) {
+    vis = normalizeRustVisibility(visMatch[0]);
+    rest = rest.slice(visMatch[0].length).trimStart();
+  }
+
+  const quals: string[] = [];
+  for (;;) {
+    const qMatch = /^(default|const|async|unsafe|extern(?:\s+"[^"]*")?)(?=\s|$)/.exec(rest);
+    if (qMatch === null) {
+      break;
+    }
+    quals.push(qMatch[1].replace(/\s+/g, " ").trim());
+    rest = rest.slice(qMatch[0].length).trimStart();
+  }
+  return { vis, quals: quals.join(" ") };
+}
+
+function extractRustFnPrefixAtLine(
+  lines: readonly string[],
+  declLine0: number,
+  fnName: string,
+): { vis: string; quals: string } | undefined {
+  if (declLine0 < 0 || declLine0 >= lines.length) {
+    return undefined;
+  }
+  const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const fnRe = new RegExp(`\\bfn\\s+${escaped}\\b`);
+
+  let start0 = declLine0;
+  for (let back = 1; back <= 3 && start0 > 0; back++) {
+    const prev = (lines[start0 - 1] ?? "").trim();
+    if (
+      prev.length === 0 ||
+      prev.startsWith("#[") ||
+      prev.startsWith("//") ||
+      prev.endsWith(";") ||
+      prev.endsWith("{") ||
+      prev.endsWith("}") ||
+      prev.endsWith("]")
+    ) {
+      break;
+    }
+    start0 -= 1;
+  }
+  const chunk = lines.slice(start0, Math.min(lines.length, declLine0 + 2)).join("\n");
+  const match = fnRe.exec(chunk);
+  if (match === null) {
+    return undefined;
+  }
+  return parseRustFnQualifiersBeforeFn(chunk.slice(0, match.index));
+}
+
+function stripLeadingRustFnHeader(sig: string): string {
+  let rest = sig.trim();
+  while (rest.startsWith("#[")) {
+    const end = skipRustAttrBrackets(rest, 1);
+    if (end < 0) {
+      break;
+    }
+    rest = rest.slice(end).trimStart();
+  }
+  rest = rest.replace(/^pub(?:\s*\([^)]*\))?\s+/, "");
+  rest = rest.replace(/^(?:(?:default|const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*/, "");
+  rest = rest.replace(/^fn\s+/, "");
+  return rest.trim();
+}
+
+function findBalancedRustParenClose(text: string, openIdx: number): number {
+  if (text[openIdx] !== "(") {
+    return -1;
+  }
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < text.length && depth > 0) {
+    const ch = text[i];
+    if (ch === '"') {
+      i = skipRustString(text, i);
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        return i;
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function normalizeRustCfgPredicate(raw: string): string {
+  return raw
+    .replace(/\s+/g, " ")
+    .replace(/\(\s+/g, "(")
+    .replace(/\s+\)/g, ")")
+    .replace(/\s*=\s*/g, " = ")
+    .replace(/\s+,/g, ",")
+    .replace(/,\s+/g, ", ")
+    .replace(/,\s*\)/g, ")")
+    .trim();
+}
+
+function extractSingleRustCfgInner(rawCfg: string): string | undefined {
+  const normalized = normalizeRustCfgAttrText(rawCfg);
+  const head = /^#\[\s*cfg\s*\(/.exec(normalized);
+  if (head === null || !normalized.endsWith("]")) {
+    return undefined;
+  }
+  const openParen = head[0].length - 1;
+  const closeParen = findBalancedRustParenClose(normalized, openParen);
+  if (closeParen < 0) {
+    return undefined;
+  }
+  // Reject stacked attributes such as `#[cfg(a)] #[cfg(b)]` where the first `)`
+  // closes before the final `]`.
+  if (normalized.slice(closeParen + 1).trim() !== "]") {
+    return undefined;
+  }
+  return normalizeRustCfgPredicate(normalized.slice(openParen + 1, closeParen));
+}
+
+function unwrapRustCfgNot(pred: string): string | undefined {
+  const head = /^not\s*\(/.exec(pred);
+  if (head === null) {
+    return undefined;
+  }
+  const openParen = head[0].length - 1;
+  const closeParen = findBalancedRustParenClose(pred, openParen);
+  if (closeParen !== pred.length - 1) {
+    return undefined;
+  }
+  return normalizeRustCfgPredicate(pred.slice(openParen + 1, closeParen));
+}
+
+/** True ONLY when either `#[cfg]` key is empty (unconditional) or the two keys
+ *  are exact logical complements `#[cfg(X)]` and `#[cfg(not(X))]` (normalized
+ *  whitespace). Distinct non-complementary guards like `feature = "feat_a"` vs
+ *  `feature = "feat_b"` return `false`. */
+export function areComplementaryRustCfgs(a: string, b: string): boolean {
+  const ta = a.trim();
+  const tb = b.trim();
+  if (ta.length === 0 || tb.length === 0) {
+    return true;
+  }
+  const innerA = extractSingleRustCfgInner(ta);
+  const innerB = extractSingleRustCfgInner(tb);
+  if (innerA === undefined || innerB === undefined) {
+    return false;
+  }
+  const negA = unwrapRustCfgNot(innerA);
+  if (negA !== undefined && negA === innerB) {
+    return true;
+  }
+  const negB = unwrapRustCfgNot(innerB);
+  if (negB !== undefined && negB === innerA) {
+    return true;
+  }
+  return false;
+}
+
+function dedupeRustMethodEntries(entries: readonly RustMethodEntry[]): string[] {
+  const byBase = new Map<string, { baseSig: string; unconditional: boolean; cfgKeys: string[] }>();
+  for (const entry of entries) {
+    const baseSig = entry.baseSig.trim();
+    if (baseSig.length === 0) {
+      continue;
+    }
+    const cfgKey = entry.cfgs.join(" ").trim();
+    const existing = byBase.get(baseSig);
+    if (existing === undefined) {
+      byBase.set(baseSig, {
+        baseSig,
+        unconditional: cfgKey.length === 0,
+        cfgKeys: cfgKey.length === 0 ? [] : [cfgKey],
+      });
+      continue;
+    }
+    if (existing.unconditional) {
+      continue;
+    }
+    if (cfgKey.length === 0) {
+      existing.unconditional = true;
+      existing.cfgKeys = [];
+      continue;
+    }
+    if (existing.cfgKeys.includes(cfgKey)) {
+      continue;
+    }
+    if (existing.cfgKeys.some((prev) => areComplementaryRustCfgs(prev, cfgKey))) {
+      existing.unconditional = true;
+      existing.cfgKeys = [];
+      continue;
+    }
+    existing.cfgKeys.push(cfgKey);
+  }
+  const out: string[] = [];
+  for (const group of byBase.values()) {
+    if (group.unconditional) {
+      out.push(group.baseSig);
+    } else {
+      for (const cfgKey of group.cfgKeys) {
+        out.push(`${cfgKey} ${group.baseSig}`);
+      }
+    }
+  }
+  return out;
+}
+
+/** Decorate same-file Rust methods with their exact source visibility prefix
+ *  (`pub`, `pub(crate)`, `pub(super)`, `pub(in ...)`, or private) and leading
+ *  `#[cfg(...)]` attributes, deduplicating identical or complementary-cfg arms
+ *  in first-seen order. Leaves synthetic members without `declLine` untouched. */
+export function decorateRustSameFileMethods(
+  rootMethods: readonly string[],
+  rootMembers: readonly CompletionMember[] | undefined,
+  fileLines: readonly string[] | undefined,
+): string[] {
+  if (rootMethods.length === 0) {
+    return [];
+  }
+  const callables = (rootMembers ?? []).filter((m) => m.kind === "method" || m.kind === "function");
+  const used = new Set<number>();
+
+  const takeMatchingMember = (line: string): CompletionMember | undefined => {
+    const trimmed = line.trim();
+    for (let i = 0; i < callables.length; i++) {
+      if (!used.has(i) && callables[i].signature?.trim() === trimmed) {
+        used.add(i);
+        return callables[i];
+      }
+    }
+    const ident = leadingMemberIdent(trimmed);
+    if (ident !== undefined) {
+      for (let i = 0; i < callables.length; i++) {
+        if (!used.has(i) && callables[i].name === ident) {
+          used.add(i);
+          return callables[i];
+        }
+      }
+    }
+    return undefined;
+  };
+
+  const entries: RustMethodEntry[] = [];
+  for (const line of rootMethods) {
+    const member = takeMatchingMember(line);
+    if (member === undefined || member.declLine === undefined || fileLines === undefined) {
+      entries.push({ baseSig: line.trim(), cfgs: [] });
+      continue;
+    }
+    const prefix = extractRustFnPrefixAtLine(fileLines, member.declLine, member.name);
+    if (prefix === undefined) {
+      entries.push({ baseSig: line.trim(), cfgs: [] });
+      continue;
+    }
+    const itemCfgs = extractRustLeadingCfgAttributes(fileLines, member.declLine, member.declLine);
+    const blockCfgs = findEnclosingRustBlockCfgs(
+      fileLines,
+      member.declLine,
+      member.selectionRange?.start.character,
+    );
+    const cfgs: string[] = [];
+    for (const c of [...blockCfgs, ...itemCfgs]) {
+      if (!cfgs.includes(c)) {
+        cfgs.push(c);
+      }
+    }
+    const bareSig = stripLeadingRustFnHeader(line);
+    const baseSig = [prefix.vis, prefix.quals, "fn", bareSig].filter((p) => p.length > 0).join(" ");
+    entries.push({ baseSig, cfgs });
+  }
+  return dedupeRustMethodEntries(entries);
+}
+
+function skipRustBalanced(src: string, openIdx: number, openCh: string, closeCh: string): number {
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < src.length && depth > 0) {
+    const ch = src[i];
+    const next = src[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl < 0 ? src.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i = skipRustBlockComment(src, i);
+      continue;
+    }
+    if (ch === "r" || ch === "b" || ch === "c") {
+      const rawEnd = skipRustRawStringAt(src, i);
+      if (rawEnd >= 0) {
+        i = rawEnd;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      i = skipRustString(src, i);
+      continue;
+    }
+    if (ch === "'") {
+      const m = RUST_CHAR_LIT_RE.exec(src.slice(i, i + 16));
+      if (m !== null) {
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === openCh) {
+      depth += 1;
+    } else if (ch === closeCh) {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function skipRustAngleExpr(src: string, openIdx: number): number {
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < src.length && depth > 0) {
+    const ch = src[i];
+    const next = src[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl < 0 ? src.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i = skipRustBlockComment(src, i);
+      continue;
+    }
+    if (ch === "r" || ch === "b" || ch === "c") {
+      const rawEnd = skipRustRawStringAt(src, i);
+      if (rawEnd >= 0) {
+        i = rawEnd;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      i = skipRustString(src, i);
+      continue;
+    }
+    if (ch === "'") {
+      const m = RUST_CHAR_LIT_RE.exec(src.slice(i, i + 16));
+      if (m !== null) {
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === "(") {
+      i = skipRustBalanced(src, i, "(", ")");
+      continue;
+    }
+    if (ch === "[") {
+      i = skipRustBalanced(src, i, "[", "]");
+      continue;
+    }
+    if (ch === "{") {
+      i = skipRustBalanced(src, i, "{", "}");
+      continue;
+    }
+    if (ch === "<") {
+      depth += 1;
+    } else if (ch === ">" && src[i - 1] !== "-" && src[i - 1] !== "=") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function isRustCfgAttrText(rawAttr: string): boolean {
+  return /^#\[\s*cfg\s*\(/.test(rawAttr);
+}
+
+function normalizeRustCfgAttrText(rawAttr: string): string {
+  return stripRustCommentsText(rawAttr)
+    .replace(/\s+/g, " ")
+    .replace(/^#\[\s*/, "#[")
+    .replace(/\s*\]$/, "]")
+    .replace(/\(\s+/g, "(")
+    .replace(/\s+\)/g, ")")
+    .replace(/\s+,/g, ",")
+    .replace(/,\s*\)/g, ")")
+    .trim();
+}
+
+function skipRustHeaderTrivia(src: string, start: number): number {
+  let i = start;
+  while (i < src.length) {
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    const next = src[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl < 0 ? src.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i = skipRustBlockComment(src, i);
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readRustHeaderIdent(src: string, pos: number): { word: string; start: number; end: number } | undefined {
+  let i = pos;
+  if (src[i] === "r" && src[i + 1] === "#" && /[A-Za-z_]/.test(src[i + 2] ?? "")) {
+    const start = i;
+    i += 2;
+    let end = i + 1;
+    while (end < src.length && /[A-Za-z0-9_]/.test(src[end])) {
+      end += 1;
+    }
+    return { word: src.slice(i, end), start, end };
+  }
+  if (!/[A-Za-z_]/.test(src[i] ?? "")) {
+    return undefined;
+  }
+  let end = i + 1;
+  while (end < src.length && /[A-Za-z0-9_]/.test(src[end])) {
+    end += 1;
+  }
+  return { word: src.slice(i, end), start: i, end };
+}
+
+export interface RustSelfTypeSpan {
+  /** 0-based raw character offset in `rawHeader` where the self-type path starts. */
+  startOffset: number;
+  /** 0-based exclusive raw character offset in `rawHeader` where the self-type path ends (before `<typeArgs>` and `where`). */
+  endOffset: number;
+}
+
+/** Locate the exact raw self-type path span `[startOffset, endOffset)` inside
+ *  an inherent `impl` header (`impl [generics] SelfPath [typeArgs] [where ...]`)
+ *  targeting `typeName`, preserving raw offsets while skipping `//` and `/* *\/`
+ *  comments. Returns `undefined` for trait impls (`impl Trait for Type`),
+ *  unrelated structs, and wrapper types (`impl Wrapper<TypeName>`). */
+export function findRustInherentImplSelfTypeSpan(rawHeader: string, typeName: string): RustSelfTypeSpan | undefined {
+  let pos = skipRustHeaderTrivia(rawHeader, 0);
+  for (;;) {
+    const tok = readRustHeaderIdent(rawHeader, pos);
+    if (tok === undefined) {
+      return undefined;
+    }
+    if (tok.word === "unsafe" || tok.word === "default") {
+      pos = skipRustHeaderTrivia(rawHeader, tok.end);
+      continue;
+    }
+    if (tok.word !== "impl") {
+      return undefined;
+    }
+    pos = skipRustHeaderTrivia(rawHeader, tok.end);
+    break;
+  }
+
+  // Skip impl-level generic binder (`impl<T: Clone> ...`).
+  if (rawHeader[pos] === "<") {
+    const afterGen = skipRustAngleExpr(rawHeader, pos);
+    if (afterGen <= pos || afterGen > rawHeader.length) {
+      return undefined;
+    }
+    pos = skipRustHeaderTrivia(rawHeader, afterGen);
+  }
+
+  // Scan top-level header tokens after impl generics to reject trait-impl `for`
+  // and locate any trailing `where` clause without shifting raw offsets.
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let whereOffset = -1;
+  for (let i = pos; i < rawHeader.length; ) {
+    const ch = rawHeader[i];
+    const next = rawHeader[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      const nl = rawHeader.indexOf("\n", i + 2);
+      i = nl < 0 ? rawHeader.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i = skipRustBlockComment(rawHeader, i);
+      continue;
+    }
+    if (ch === "r" || ch === "b" || ch === "c") {
+      const rawEnd = skipRustRawStringAt(rawHeader, i);
+      if (rawEnd >= 0) {
+        i = rawEnd;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      i = skipRustString(rawHeader, i);
+      continue;
+    }
+    if (ch === "'") {
+      const m = RUST_CHAR_LIT_RE.exec(rawHeader.slice(i, i + 16));
+      if (m !== null) {
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (ch === "{") brace += 1;
+    else if (ch === "}" && brace > 0) brace -= 1;
+    else if (ch === "<") angle += 1;
+    else if (ch === ">" && angle > 0 && rawHeader[i - 1] !== "-" && rawHeader[i - 1] !== "=") angle -= 1;
+    else if (angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
+      const wordTok = readRustHeaderIdent(rawHeader, i);
+      if (wordTok !== undefined) {
+        if (wordTok.word === "for") {
+          return undefined;
+        }
+        if (wordTok.word === "where") {
+          whereOffset = wordTok.start;
+          break;
+        }
+        i = wordTok.end;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  const selfEndBound = whereOffset >= 0 ? whereOffset : rawHeader.length;
+  pos = skipRustHeaderTrivia(rawHeader, pos);
+  if (pos >= selfEndBound) {
+    return undefined;
+  }
+
+  const pathStart = pos;
+  if (pos + 1 < selfEndBound && rawHeader[pos] === ":" && rawHeader[pos + 1] === ":") {
+    pos = skipRustHeaderTrivia(rawHeader, pos + 2);
+  }
+  const firstSeg = readRustHeaderIdent(rawHeader, pos);
+  if (firstSeg === undefined || firstSeg.end > selfEndBound) {
+    return undefined;
+  }
+  let lastIdent = firstSeg.word;
+  let pathEnd = firstSeg.end;
+  pos = firstSeg.end;
+
+  for (;;) {
+    const next = skipRustHeaderTrivia(rawHeader, pos);
+    if (next + 1 < selfEndBound && rawHeader[next] === ":" && rawHeader[next + 1] === ":") {
+      const segPos = skipRustHeaderTrivia(rawHeader, next + 2);
+      const seg = readRustHeaderIdent(rawHeader, segPos);
+      if (seg === undefined || seg.end > selfEndBound) {
+        return undefined;
+      }
+      lastIdent = seg.word;
+      pathEnd = seg.end;
+      pos = seg.end;
+      continue;
+    }
+    pos = next;
+    break;
+  }
+
+  if (pos < selfEndBound) {
+    if (rawHeader[pos] !== "<") {
+      return undefined;
+    }
+    const afterArgs = skipRustAngleExpr(rawHeader, pos);
+    if (afterArgs > selfEndBound) {
+      return undefined;
+    }
+    const afterTail = skipRustHeaderTrivia(rawHeader, afterArgs);
+    if (afterTail < selfEndBound) {
+      return undefined;
+    }
+  }
+
+  if (lastIdent !== typeName) {
+    return undefined;
+  }
+  return { startOffset: pathStart, endOffset: pathEnd };
+}
+
+/** True iff `rawHeader` (text from `impl` up to `{`) is an inherent `impl`
+ *  targeting `typeName` — excluding trait impls (`impl Trait for TypeName`),
+ *  unrelated structs, and wrapper types (`impl Wrapper<TypeName>`). */
+export function isRustInherentImplForType(rawHeader: string, typeName: string): boolean {
+  return findRustInherentImplSelfTypeSpan(rawHeader, typeName) !== undefined;
+}
+
+function compactRustFnSignature(rawSig: string): string {
+  const cleaned = stripRustCommentsText(rawSig).replace(/\s+/g, " ").trim();
+  const normalizedVis = cleaned.replace(/^pub\s*\(\s*([^)]+?)\s*\)/, (_, inner: string) =>
+    `pub(${inner.replace(/\s*::\s*/g, "::").replace(/\s+/g, " ").trim()})`,
+  );
+  return normalizedVis
+    .replace(/\(\s+/g, "(")
+    .replace(/\s+\)/g, ")")
+    .replace(/,\s*\)/g, ")")
+    .replace(/\s+,/g, ",")
+    .trim();
+}
+
+function extractDirectRustImplMethods(bodyText: string, implCfgs: readonly string[]): RustMethodEntry[] {
+  const entries: RustMethodEntry[] = [];
+  let pendingCfgs: string[] = [];
+  let declStart = -1;
+  let atItemStart = true;
+  let allowPubVis = false;
+  let i = 0;
+
+  while (i < bodyText.length) {
+    const ch = bodyText[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    const next = bodyText[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      const nl = bodyText.indexOf("\n", i + 2);
+      i = nl < 0 ? bodyText.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i = skipRustBlockComment(bodyText, i);
+      continue;
+    }
+    if (ch === "#") {
+      if (next === "[") {
+        const end = skipRustAttrBrackets(bodyText, i + 1);
+        if (end > i) {
+          const rawAttr = bodyText.slice(i, end);
+          if (isRustCfgAttrText(rawAttr)) {
+            pendingCfgs.push(normalizeRustCfgAttrText(rawAttr));
+          }
+          allowPubVis = false;
+          i = end;
+          continue;
+        }
+      }
+      if (next === "!" && bodyText[i + 2] === "[") {
+        const end = skipRustAttrBrackets(bodyText, i + 2);
+        if (end > i) {
+          pendingCfgs = [];
+          declStart = -1;
+          allowPubVis = false;
+          i = end;
+          continue;
+        }
+      }
+    }
+    if (ch === "r" || ch === "b" || ch === "c") {
+      const rawEnd = skipRustRawStringAt(bodyText, i);
+      if (rawEnd >= 0) {
+        allowPubVis = false;
+        atItemStart = false;
+        i = rawEnd;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      allowPubVis = false;
+      atItemStart = false;
+      i = skipRustString(bodyText, i);
+      continue;
+    }
+    if (ch === "(" && allowPubVis) {
+      i = skipRustBalanced(bodyText, i, "(", ")");
+      allowPubVis = false;
+      continue;
+    }
+    if (ch === "{" || ch === "(" || ch === "[") {
+      i = skipRustBalanced(bodyText, i, ch, ch === "{" ? "}" : ch === "(" ? ")" : "]");
+      if (ch === "{") {
+        pendingCfgs = [];
+        declStart = -1;
+        atItemStart = true;
+      } else {
+        atItemStart = false;
+      }
+      allowPubVis = false;
+      continue;
+    }
+    if (ch === ";") {
+      pendingCfgs = [];
+      declStart = -1;
+      atItemStart = true;
+      allowPubVis = false;
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < bodyText.length && /[A-Za-z0-9_]/.test(bodyText[j])) {
+        j += 1;
+      }
+      const word = bodyText.slice(i, j);
+      allowPubVis = false;
+      if (atItemStart) {
+        if (word === "pub") {
+          if (declStart < 0) declStart = i;
+          allowPubVis = true;
+          i = j;
+          continue;
+        }
+        if (word === "default" || word === "const" || word === "async" || word === "unsafe") {
+          if (declStart < 0) declStart = i;
+          i = j;
+          continue;
+        }
+        if (word === "extern") {
+          if (declStart < 0) declStart = i;
+          let k = j;
+          while (k < bodyText.length && /\s/.test(bodyText[k])) k += 1;
+          if (bodyText[k] === '"') {
+            k = skipRustString(bodyText, k);
+          }
+          i = k;
+          continue;
+        }
+        if (word === "fn") {
+          const sigStart = declStart >= 0 ? declStart : i;
+          let k = j;
+          while (k < bodyText.length) {
+            const c = bodyText[k];
+            const n = bodyText[k + 1] ?? "";
+            if (c === "/" && n === "/") {
+              const nl = bodyText.indexOf("\n", k + 2);
+              k = nl < 0 ? bodyText.length : nl + 1;
+              continue;
+            }
+            if (c === "/" && n === "*") {
+              k = skipRustBlockComment(bodyText, k);
+              continue;
+            }
+            if (c === "r" || c === "b" || c === "c") {
+              const rawEnd = skipRustRawStringAt(bodyText, k);
+              if (rawEnd >= 0) {
+                k = rawEnd;
+                continue;
+              }
+            }
+            if (c === '"') {
+              k = skipRustString(bodyText, k);
+              continue;
+            }
+            if (c === "'") {
+              const m = RUST_CHAR_LIT_RE.exec(bodyText.slice(k, k + 16));
+              if (m !== null) {
+                k += m[0].length;
+                continue;
+              }
+            }
+            if (c === "(") {
+              k = skipRustBalanced(bodyText, k, "(", ")");
+              continue;
+            }
+            if (c === "[") {
+              k = skipRustBalanced(bodyText, k, "[", "]");
+              continue;
+            }
+            if (c === "<") {
+              k = skipRustAngleExpr(bodyText, k);
+              continue;
+            }
+            if (c === "{" || c === ";") {
+              break;
+            }
+            k += 1;
+          }
+          const sigText = compactRustFnSignature(bodyText.slice(sigStart, k));
+          if (sigText.length > 0) {
+            const cfgs: string[] = [];
+            for (const c of [...implCfgs, ...pendingCfgs]) {
+              if (!cfgs.includes(c)) {
+                cfgs.push(c);
+              }
+            }
+            entries.push({ baseSig: sigText, cfgs });
+          }
+          if (bodyText[k] === "{") {
+            i = skipRustBalanced(bodyText, k, "{", "}");
+          } else {
+            i = Math.min(bodyText.length, k + 1);
+          }
+          pendingCfgs = [];
+          declStart = -1;
+          atItemStart = true;
+          continue;
+        }
+        // Any other item (`type`, `const X = ...`, macro call, etc.): clear pending.
+        pendingCfgs = [];
+        declStart = -1;
+        atItemStart = false;
+      }
+      i = j;
+      continue;
+    }
+    allowPubVis = false;
+    atItemStart = false;
+    i += 1;
+  }
+  return entries;
+}
+
+function buildShapeLineStarts(src: string): number[] {
+  const starts: number[] = [0];
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] === "\n") {
+      starts.push(i + 1);
+    }
+  }
+  return starts;
+}
+
+function shapeOffsetToLineCol(lineStarts: readonly number[], offset: number): { line: number; character: number } {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lineStarts[mid] <= offset) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return { line: lo, character: offset - lineStarts[lo] };
+}
+
+function isCursorInHalfOpenSpan(
+  cursor: { line: number; character: number },
+  start: { line: number; character: number },
+  endExcl: { line: number; character: number },
+): boolean {
+  const geStart =
+    cursor.line > start.line || (cursor.line === start.line && cursor.character >= start.character);
+  const ltEnd =
+    cursor.line < endExcl.line || (cursor.line === endExcl.line && cursor.character < endExcl.character);
+  return geStart && ltEnd;
+}
+
+/** Extract method signatures from same-file or sibling-module inherent
+ *  `impl [generics] TypeName [generics] [where ...] { ... }` blocks, preserving
+ *  exact visibility prefixes and leading `#[cfg(...)]` attributes while
+ *  excluding trait impls (`impl Trait for TypeName`) and unrelated types. */
+export function extractRustInherentImplMethodsForType(
+  source: string,
+  typeName: string,
+  matchLines0?: ReadonlySet<number>,
+  matchCursors?: ReadonlyArray<{ line: number; character: number }>,
+): string[] {
+  const src = source.replace(/\r\n/g, "\n");
+  const lineStarts = buildShapeLineStarts(src);
+  const entries: RustMethodEntry[] = [];
+  let line0 = 0;
+  let braceDepth = 0;
+  const pendingCfgsByDepth = new Map<number, string[]>();
+  const atItemStartByDepth = new Map<number, boolean>();
+  const modStack: Array<{ depth: number; cfgs: string[] }> = [];
+  let allowPubVis = false;
+  let pendingBlock:
+    | { kind: "impl" | "mod"; depth: number; startOffset: number; startLine0: number; cfgs: string[] }
+    | undefined;
+
+  const isAtItemStart = (): boolean => atItemStartByDepth.get(braceDepth) ?? true;
+  const currentModCfgs = (): string[] => modStack.flatMap((m) => m.cfgs);
+  const advanceLines = (from: number, to: number): void => {
+    for (let k = from; k < to; k++) {
+      if (src[k] === "\n") {
+        line0 += 1;
+      }
+    }
+  };
+
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\n") {
+      line0 += 1;
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    const next = src[i + 1] ?? "";
+    if (ch === "/" && next === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      if (nl < 0) {
+        break;
+      }
+      line0 += 1;
+      i = nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = skipRustBlockComment(src, i);
+      advanceLines(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "r" || ch === "b" || ch === "c") {
+      const rawEnd = skipRustRawStringAt(src, i);
+      if (rawEnd >= 0) {
+        allowPubVis = false;
+        advanceLines(i, rawEnd);
+        i = rawEnd;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      const end = skipRustString(src, i);
+      allowPubVis = false;
+      advanceLines(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "'") {
+      const m = RUST_CHAR_LIT_RE.exec(src.slice(i, i + 16));
+      if (m !== null) {
+        allowPubVis = false;
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === "#") {
+      if (next === "[") {
+        const end = skipRustAttrBrackets(src, i + 1);
+        if (end > i) {
+          const rawAttr = src.slice(i, end);
+          if (isRustCfgAttrText(rawAttr)) {
+            const list = pendingCfgsByDepth.get(braceDepth) ?? [];
+            list.push(normalizeRustCfgAttrText(rawAttr));
+            pendingCfgsByDepth.set(braceDepth, list);
+          }
+          allowPubVis = false;
+          advanceLines(i, end);
+          i = end;
+          continue;
+        }
+      }
+      if (next === "!" && src[i + 2] === "[") {
+        const end = skipRustAttrBrackets(src, i + 2);
+        if (end > i) {
+          pendingCfgsByDepth.delete(braceDepth);
+          allowPubVis = false;
+          advanceLines(i, end);
+          i = end;
+          continue;
+        }
+      }
+    }
+    if (ch === "(" && allowPubVis && pendingBlock === undefined) {
+      const end = skipRustBalanced(src, i, "(", ")");
+      allowPubVis = false;
+      advanceLines(i, end);
+      i = end;
+      continue;
+    }
+    if ((ch === "(" || ch === "[") && pendingBlock !== undefined && pendingBlock.depth === braceDepth) {
+      const end = skipRustBalanced(src, i, ch, ch === "(" ? ")" : "]");
+      allowPubVis = false;
+      advanceLines(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "<" && pendingBlock !== undefined && pendingBlock.depth === braceDepth) {
+      const end = skipRustAngleExpr(src, i);
+      allowPubVis = false;
+      advanceLines(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "{") {
+      allowPubVis = false;
+      if (pendingBlock !== undefined && pendingBlock.depth === braceDepth) {
+        const blk = pendingBlock;
+        pendingBlock = undefined;
+        pendingCfgsByDepth.delete(braceDepth);
+        if (blk.kind === "mod") {
+          modStack.push({ depth: braceDepth, cfgs: blk.cfgs });
+          atItemStartByDepth.set(braceDepth, false);
+          braceDepth += 1;
+          atItemStartByDepth.set(braceDepth, true);
+          i += 1;
+          continue;
+        }
+        const closeEnd = skipRustBalanced(src, i, "{", "}");
+        const headerText = src.slice(blk.startOffset, i);
+        const selfSpan = findRustInherentImplSelfTypeSpan(headerText, typeName);
+        let targetMatches = false;
+        if (selfSpan !== undefined) {
+          const selfStart = shapeOffsetToLineCol(lineStarts, blk.startOffset + selfSpan.startOffset);
+          const selfEndExcl = shapeOffsetToLineCol(lineStarts, blk.startOffset + selfSpan.endOffset);
+          const selfEndIncl = shapeOffsetToLineCol(
+            lineStarts,
+            blk.startOffset + Math.max(selfSpan.startOffset, selfSpan.endOffset - 1),
+          );
+          if (matchCursors !== undefined) {
+            targetMatches = matchCursors.some((c) => isCursorInHalfOpenSpan(c, selfStart, selfEndExcl));
+          } else if (matchLines0 !== undefined) {
+            for (const refLine of matchLines0) {
+              if (refLine >= selfStart.line && refLine <= selfEndIncl.line) {
+                targetMatches = true;
+                break;
+              }
+            }
+          } else {
+            targetMatches = true;
+          }
+        }
+        if (targetMatches && closeEnd > i + 1) {
+          const implCfgs = [...currentModCfgs(), ...blk.cfgs];
+          const bodySlice = src.slice(i + 1, src[closeEnd - 1] === "}" ? closeEnd - 1 : closeEnd);
+          entries.push(...extractDirectRustImplMethods(bodySlice, implCfgs));
+        }
+        advanceLines(i, closeEnd);
+        i = closeEnd;
+        atItemStartByDepth.set(braceDepth, true);
+        continue;
+      }
+      // Non-mod, non-impl block (`fn`, `struct`, `enum`, `trait`, macro): skip whole body.
+      const closeEnd = skipRustBalanced(src, i, "{", "}");
+      pendingCfgsByDepth.delete(braceDepth);
+      advanceLines(i, closeEnd);
+      i = closeEnd;
+      atItemStartByDepth.set(braceDepth, true);
+      continue;
+    }
+    if (ch === "}") {
+      allowPubVis = false;
+      atItemStartByDepth.delete(braceDepth);
+      braceDepth = Math.max(0, braceDepth - 1);
+      while (modStack.length > 0 && modStack[modStack.length - 1].depth >= braceDepth) {
+        modStack.pop();
+      }
+      if (pendingBlock !== undefined && pendingBlock.depth >= braceDepth) {
+        pendingBlock = undefined;
+      }
+      pendingCfgsByDepth.delete(braceDepth);
+      atItemStartByDepth.set(braceDepth, true);
+      i += 1;
+      continue;
+    }
+    if (ch === ";") {
+      allowPubVis = false;
+      if (pendingBlock !== undefined && pendingBlock.depth === braceDepth) {
+        pendingBlock = undefined;
+      }
+      pendingCfgsByDepth.delete(braceDepth);
+      atItemStartByDepth.set(braceDepth, true);
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < src.length && /[A-Za-z0-9_]/.test(src[j])) {
+        j += 1;
+      }
+      const word = src.slice(i, j);
+      allowPubVis = false;
+      if (pendingBlock === undefined) {
+        if (isAtItemStart()) {
+          if (word === "impl" || word === "mod") {
+            const pending = pendingCfgsByDepth.get(braceDepth) ?? [];
+            pendingCfgsByDepth.delete(braceDepth);
+            pendingBlock = {
+              kind: word === "impl" ? "impl" : "mod",
+              depth: braceDepth,
+              startOffset: i,
+              startLine0: line0,
+              cfgs: pending,
+            };
+            atItemStartByDepth.set(braceDepth, false);
+          } else if (word === "pub") {
+            allowPubVis = true;
+          } else if (word !== "unsafe" && word !== "default") {
+            pendingCfgsByDepth.delete(braceDepth);
+            atItemStartByDepth.set(braceDepth, false);
+          }
+        } else {
+          pendingCfgsByDepth.delete(braceDepth);
+        }
+      }
+      i = j;
+      continue;
+    }
+    allowPubVis = false;
+    if (pendingBlock === undefined) {
+      pendingCfgsByDepth.delete(braceDepth);
+      atItemStartByDepth.set(braceDepth, false);
+    }
+    i += 1;
+  }
+
+  return dedupeRustMethodEntries(entries);
+}
+
+async function collectRustCrossModuleInherentMethods(
+  extractor: SurfaceExtractor,
+  cursor: SourceCursor,
+  walkRootName: string,
+  definedInFile: string,
+  rootSignature: string | undefined,
+  projectRoot: string | undefined,
+  fileLineCache: Map<string, string[] | undefined>,
+): Promise<string[]> {
+  if (typeof extractor.references !== "function") {
+    return [];
+  }
+  const defLines = readLinesCached(definedInFile, fileLineCache);
+  const declLineText = defLines?.[cursor.line] ?? "";
+  const isDataType =
+    /\b(?:struct|enum|union)\b/.test(rootSignature ?? "") || /\b(?:struct|enum|union)\b/.test(declLineText);
+  if (!isDataType) {
+    return [];
+  }
+
+  const identCursor = narrowRustIdentifierCursor(
+    cursor.uri,
+    cursor.line,
+    cursor.character,
+    cursor.line + 2,
+    walkRootName,
+    fileLineCache,
+  );
+  let refs;
+  try {
+    refs = await extractor.references(identCursor, { includeDeclaration: false, maxResults: 200 });
+  } catch {
+    return [];
+  }
+  if (refs.length === 0) {
+    return [];
+  }
+
+  const workspaceRoot = projectRoot !== undefined ? canonicalRoot(projectRoot) : undefined;
+  const fallbackRoot = workspaceRoot ?? path.dirname(definedInFile);
+  const defCrateRoot = canonicalRoot(rustCrateRootFor(definedInFile, fallbackRoot));
+  const relBase = workspaceRoot ?? defCrateRoot;
+
+  const cursorsByFile = new Map<string, Array<{ line: number; character: number }>>();
+  for (const ref of refs) {
+    if (!ref.uri.startsWith("file:")) {
+      continue;
+    }
+    let refFile: string;
+    try {
+      refFile = canonicalRoot(fileURLToPath(ref.uri));
+    } catch {
+      continue;
+    }
+    if (refFile === definedInFile || !refFile.endsWith(".rs")) {
+      continue;
+    }
+    if (workspaceRoot !== undefined && !isInsideWorkspace(refFile, workspaceRoot)) {
+      continue;
+    }
+    if (canonicalRoot(rustCrateRootFor(refFile, fallbackRoot)) !== defCrateRoot) {
+      continue;
+    }
+    let list = cursorsByFile.get(refFile);
+    if (list === undefined) {
+      list = [];
+      cursorsByFile.set(refFile, list);
+    }
+    list.push({ line: ref.line, character: ref.character });
+  }
+  if (cursorsByFile.size === 0) {
+    return [];
+  }
+
+  const candidates = [...cursorsByFile.entries()]
+    .map(([file, cursors]) => {
+      const rawRel = path.relative(relBase, file);
+      const relPath =
+        rawRel.length > 0 && !rawRel.startsWith("..") && !path.isAbsolute(rawRel)
+          ? rawRel.split(path.sep).join("/")
+          : path.basename(file);
+      return { file, relPath, cursors };
+    })
+    .sort((a, b) => a.relPath.localeCompare(b.relPath))
+    .slice(0, MAX_CROSS_MODULE_IMPL_FILES);
+
+  const out: string[] = [];
+  for (const candidate of candidates) {
+    const src = readText(candidate.file);
+    if (src === undefined) {
+      continue;
+    }
+    const methods = extractRustInherentImplMethodsForType(src, walkRootName, undefined, candidate.cursors);
+    if (methods.length === 0) {
+      continue;
+    }
+    out.push(`// in ${candidate.relPath}`);
+    out.push(...methods);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1799,13 +3203,118 @@ export async function shapeWithExtractor(
     hooks,
     walkRootName,
   );
-  const walkTokMax = walkTokMaxFor(params.budget);
-  const walkCharBudget = walkTokMax * 4;
+
+  let definedInFile: string | undefined;
+  try {
+    definedInFile = canonicalRoot(fileURLToPath(cursor.uri));
+  } catch {
+    definedInFile = undefined;
+  }
+  const definedIn = definedInFile ?? cursor.uri;
+  const definedLine = cursor.line + 1;
+
+  // Only genuine callable methods belong under `Methods of ...`, never
+  // function-typed property/struct fields (already rendered inside the def body),
+  // and never `String.prototype`/`Number.prototype`/`Boolean.prototype` noise
+  // on TypeScript primitive/literal-union type aliases.
+  const rootType = shape.types.get(walkRootName);
+  const suppressTsPrimitiveMethods =
+    TS_LANGUAGES.has(languageId) &&
+    (isPrimitiveAliasHover(rootType?.signature) ||
+      (typeof extractor.isPrimitiveAliasType === "function" && extractor.isPrimitiveAliasType(cursor)));
+  const tsPrimitiveProtoNames =
+    !suppressTsPrimitiveMethods &&
+    TS_LANGUAGES.has(languageId) &&
+    typeof extractor.primitivePrototypeMemberNames === "function"
+      ? extractor.primitivePrototypeMemberNames(cursor)
+      : undefined;
+
+  const rootFieldNames = new Set<string>([
+    ...(rootMembers ?? []).filter((m) => m.kind === "field").map((m) => m.name),
+    ...(rootType?.fields ?? []).map((f) => f.name),
+  ]);
+  const rootCallableNames = new Set<string>(
+    (rootMembers ?? []).filter((m) => m.kind === "method" || m.kind === "function").map((m) => m.name),
+  );
+  let rootMethods = suppressTsPrimitiveMethods
+    ? []
+    : (rootType?.methods ?? []).filter((line) => {
+        if (!isCallableMethodLine(line)) {
+          return false;
+        }
+        const ident = leadingMemberIdent(line);
+        if (ident !== undefined && tsPrimitiveProtoNames !== undefined && tsPrimitiveProtoNames.has(ident)) {
+          return false;
+        }
+        return ident === undefined || !rootFieldNames.has(ident) || rootCallableNames.has(ident);
+      });
+
+  if (languageId === "rust") {
+    const defLines = definedInFile !== undefined ? readLinesCached(definedInFile, fileLineCache) : undefined;
+    rootMethods = decorateRustSameFileMethods(rootMethods, rootMembers, defLines);
+    if (definedInFile !== undefined) {
+      const externalMethods = await collectRustCrossModuleInherentMethods(
+        extractor,
+        cursor,
+        walkRootName,
+        definedInFile,
+        rootType?.signature,
+        params.projectRoot,
+        fileLineCache,
+      );
+      if (externalMethods.length > 0) {
+        rootMethods = [...rootMethods, ...externalMethods];
+      }
+    }
+  } else if (rootMethods.length > 1) {
+    const seenMethodLines = new Set<string>();
+    rootMethods = rootMethods.filter((line) => {
+      const key = line.trim();
+      if (seenMethodLines.has(key)) {
+        return false;
+      }
+      seenMethodLines.add(key);
+      return true;
+    });
+  }
+  if (languageId === "go" && rootMethods.length > 0) {
+    rootMethods = prioritizeGoMethods(rootMethods, MEMBER_CAP);
+  }
+
+  const unlimitedBudget = params.budget === 0;
+  let walkTokMax: number;
+  if (unlimitedBudget) {
+    walkTokMax = UNLIMITED_SHAPE_TOKENS;
+  } else if (params.batchSlot === true) {
+    const methodsCharNeed =
+      rootMethods.length > 0
+        ? `Methods of \`${walkRootName}\`:`.length +
+          rootMethods.reduce((sum, m) => sum + 1 + m.length, 0) +
+          2
+        : 0;
+    const methodReserveTok =
+      methodsCharNeed > 0 ? Math.min(Math.floor(params.budget / 3), Math.ceil(methodsCharNeed / 4)) : 0;
+    walkTokMax = Math.max(1, params.budget - methodReserveTok);
+  } else {
+    walkTokMax = walkTokMaxFor(params.budget);
+  }
+  const walkCharBudget = unlimitedBudget ? UNLIMITED_SHAPE_TOKENS * 4 : walkTokMax * 4;
+  const seenTransitiveSet =
+    params.seenTransitive !== undefined && params.seenTransitive.length > 0
+      ? new Set(params.seenTransitive)
+      : undefined;
   const baseResolveStruct = toResolveStruct(shape, hooks);
   const resolveStruct = (typeName: string) => {
     const res = baseResolveStruct(typeName);
     if (res === undefined) {
       return undefined;
+    }
+    if (seenTransitiveSet !== undefined && typeName !== walkRootName) {
+      const defUri = shape.types.get(typeName)?.defUri ?? defPosByType.get(typeName)?.uri;
+      const key = shapeDefKey(typeName, defUri);
+      if (seenTransitiveSet.has(key) || (defUri === undefined && seenTransitiveSet.has(typeName))) {
+        return { def: `// ${typeName} (shown above)`, fields: [] };
+      }
     }
     if (languageId !== "rust") {
       return res;
@@ -1847,6 +3356,9 @@ export async function shapeWithExtractor(
     let currentBlockLen = finalWalkBlock.length;
     let changed = false;
     for (const entry of expandedDefs) {
+      if (isShownAbovePlaceholder(entry.def)) {
+        continue;
+      }
       const scalarName = isGoScalarTypeDef(entry.def);
       const defUri = shape.types.get(entry.name)?.defUri ?? (entry.name === walkRootName ? cursor.uri : undefined);
       if (scalarName === undefined || defUri === undefined) {
@@ -1881,6 +3393,9 @@ export async function shapeWithExtractor(
     let currentBlockLen = finalWalkBlock.length;
     let changed = false;
     for (const entry of expandedDefs) {
+      if (isShownAbovePlaceholder(entry.def)) {
+        continue;
+      }
       const pos = defPosByType.get(entry.name);
       const defUri =
         pos?.uri ?? shape.types.get(entry.name)?.defUri ?? (entry.name === walkRootName ? cursor.uri : undefined);
@@ -1921,14 +3436,6 @@ export async function shapeWithExtractor(
     }
   }
 
-  let definedInFile: string | undefined;
-  try {
-    definedInFile = canonicalRoot(fileURLToPath(cursor.uri));
-  } catch {
-    definedInFile = undefined;
-  }
-  const definedIn = definedInFile ?? cursor.uri;
-  const definedLine = cursor.line + 1;
   const explicitTarget = params.targetFile !== undefined ? canonicalRoot(params.targetFile) : undefined;
   const readForImport =
     languageId === "csharp" ? (p: string) => readText(p)?.replace(/^\uFEFF/, "") : readText;
@@ -2051,60 +3558,13 @@ export async function shapeWithExtractor(
     imported = resolveCSharpImportLine("");
   }
 
-  // Only genuine callable methods belong under `Methods of ...`, never
-  // function-typed property/struct fields (already rendered inside the def body),
-  // and never `String.prototype`/`Number.prototype`/`Boolean.prototype` noise
-  // on TypeScript primitive/literal-union type aliases.
-  const rootType = shape.types.get(walkRootName);
-  const suppressTsPrimitiveMethods =
-    TS_LANGUAGES.has(languageId) &&
-    (isPrimitiveAliasHover(rootType?.signature) ||
-      (typeof extractor.isPrimitiveAliasType === "function" && extractor.isPrimitiveAliasType(cursor)));
-  const tsPrimitiveProtoNames =
-    !suppressTsPrimitiveMethods &&
-    TS_LANGUAGES.has(languageId) &&
-    typeof extractor.primitivePrototypeMemberNames === "function"
-      ? extractor.primitivePrototypeMemberNames(cursor)
-      : undefined;
-
-  const rootFieldNames = new Set<string>([
-    ...(rootMembers ?? []).filter((m) => m.kind === "field").map((m) => m.name),
-    ...(rootType?.fields ?? []).map((f) => f.name),
-  ]);
-  const rootCallableNames = new Set<string>(
-    (rootMembers ?? []).filter((m) => m.kind === "method" || m.kind === "function").map((m) => m.name),
-  );
-  let rootMethods = suppressTsPrimitiveMethods
-    ? []
-    : (rootType?.methods ?? []).filter((line) => {
-        if (!isCallableMethodLine(line)) {
-          return false;
-        }
-        const ident = leadingMemberIdent(line);
-        if (ident !== undefined && tsPrimitiveProtoNames !== undefined && tsPrimitiveProtoNames.has(ident)) {
-          return false;
-        }
-        return ident === undefined || !rootFieldNames.has(ident) || rootCallableNames.has(ident);
-      });
-  if (rootMethods.length > 1) {
-    const seenMethodLines = new Set<string>();
-    rootMethods = rootMethods.filter((line) => {
-      const key = line.trim();
-      if (seenMethodLines.has(key)) {
-        return false;
-      }
-      seenMethodLines.add(key);
-      return true;
-    });
-  }
-  if (languageId === "go" && rootMethods.length > 0) {
-    rootMethods = prioritizeGoMethods(rootMethods, MEMBER_CAP);
-  }
   const rootRendered = finalDefs.length > 0 || finalWalkBlock.length > 0;
-  // Honor `--budget` across both data defs and root methods (~4 chars/token).
-  const totalCharBudget = Math.max(0, params.budget * 4);
+  // Honor `--budget` across both data defs and root methods (~4 chars/token); 0 = unlimited.
+  const totalCharBudget = unlimitedBudget ? UNLIMITED_SHAPE_TOKENS * 4 : Math.max(0, params.budget * 4);
   const remainingForMethods = rootRendered
-    ? Math.max(0, totalCharBudget - finalWalkBlock.length - (finalWalkBlock.length > 0 ? 2 : 0))
+    ? unlimitedBudget
+      ? UNLIMITED_SHAPE_TOKENS * 4
+      : Math.max(0, totalCharBudget - finalWalkBlock.length - (finalWalkBlock.length > 0 ? 2 : 0))
     : 0;
   const methodBlock = renderBudgetedMethods(walkRootName, rootMethods, remainingForMethods);
   const block = [methodBlock, finalWalkBlock].filter((part) => part.length > 0).join("\n\n");
@@ -2120,8 +3580,21 @@ export async function shapeWithExtractor(
         )
       : walk.droppedBy;
 
+  const emittedDefKeys: string[] = [];
+  for (const entry of finalDefs) {
+    if (isShownAbovePlaceholder(entry.def)) {
+      continue;
+    }
+    const defUri =
+      shape.types.get(entry.name)?.defUri ??
+      defPosByType.get(entry.name)?.uri ??
+      (entry.name === walkRootName ? cursor.uri : undefined);
+    emittedDefKeys.push(shapeDefKey(entry.name, defUri));
+  }
+
   return {
     status: "ok",
+    emittedDefKeys,
     shape: {
       typeName: params.typeName,
       languageId,

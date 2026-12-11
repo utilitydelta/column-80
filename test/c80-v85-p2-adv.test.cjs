@@ -656,8 +656,8 @@ test("P2-F7: usage errors on recorded verbs targeting a repo from external cwd m
     assert.strictEqual(r1.status, 2);
     assert.strictEqual(r1.json.error?.code, "usage");
 
-    // 2. c80 pack <absFile>::computeTotal --no-tests --no-callers from external cwd
-    const r2 = await runC80(["pack", `${absFile}::computeTotal`, "--no-tests", "--no-callers", "--json"], {
+    // 2. c80 pack <absFile>::computeTotal --usages --no-callers from external cwd (session-v88 Amendment 1)
+    const r2 = await runC80(["pack", `${absFile}::computeTotal`, "--usages", "--no-callers", "--json"], {
       cwd: externalCwd,
       runtimeDir: sb.runtimeDir,
       envExtra: { C80_AGENT_ID: "ext-usage-agent" },

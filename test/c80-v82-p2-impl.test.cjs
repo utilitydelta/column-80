@@ -1458,7 +1458,7 @@ test("TsLsExtractor (Loop 3): .d.ts declare const rejects unused imports/typeof/
   }
 });
 
-test("addressing (Loop 3): separate same-line and nested same-name TS/JS functions stay ambiguous", async () => {
+test("addressing (Loop 3): separate same-line functions stay ambiguous; nested resolves outer top-level (session-v88 Amendment 1)", async () => {
   const dir = mkTempDir("c80p2-l3-ambig-");
   const sepFile = path.join(dir, "sep.js");
   const nestedFile = path.join(dir, "nested.js");
@@ -1519,7 +1519,8 @@ test("addressing (Loop 3): separate same-line and nested same-name TS/JS functio
     "lsp",
     "javascript",
   );
-  assert.strictEqual(sameLineNestedRes.status, "ambiguous", "same-line nested function without `=` must stay ambiguous");
+  assert.strictEqual(sameLineNestedRes.status, "ok", "outer top-level helper must win over nested inner helper");
+  assert.strictEqual(sameLineNestedRes.target.defLine, 1);
 
   const ex = await mod.TsLsExtractor.start({ projectRoot: dir, ts });
   try {
@@ -1530,7 +1531,8 @@ test("addressing (Loop 3): separate same-line and nested same-name TS/JS functio
       "lsp",
       "javascript",
     );
-    assert.strictEqual(nestedRes.status, "ambiguous", "multi-line nested functions must stay ambiguous");
+    assert.strictEqual(nestedRes.status, "ok", "outer top-level helper must win over multi-line nested inner helper");
+    assert.strictEqual(nestedRes.target.defLine, 1);
   } finally {
     ex.dispose();
   }

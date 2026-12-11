@@ -7,14 +7,14 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { canonicalRoot, repoRootFor } from "../paths";
+import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
 import { ensureDaemon, requestOnce } from "../daemonClient";
 import { languagesAtRoot, projectRootForFile, projectRootForLanguage } from "../projectPool";
-import { languageForFile } from "../language";
+import { languageForFile, parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
 import { formatCandidateSummary, type AmbiguousCandidate } from "../addressing";
 import { isInsideWorkspace } from "../callersCore";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
-import type { ShapeResult } from "../shapeCore";
+import { DEFAULT_SHAPE_BATCH_BUDGET, type ShapeResult } from "../shapeCore";
 import type { BatchShapeItem, BatchShapeResult, CliEnvelope, CliErrorCode } from "../protocol";
 import { EXIT_OK, EXIT_REFUSAL } from "../protocol";
 
@@ -23,7 +23,11 @@ export interface ShapeOptions {
   typeNames?: string[];
   file?: string;
   lang?: string;
+  root?: string;
   budget: number;
+  /** True when `--budget` was explicitly passed on the CLI; omitted/false on
+   *  multi-type batches applies the shell-safe `DEFAULT_SHAPE_BATCH_BUDGET`. */
+  budgetSpecified?: boolean;
   /** How long to wait for cold indexing; 0 means `--no-wait`. */
   waitReadyMs: number;
   noWait: boolean;
@@ -80,6 +84,230 @@ export function formatShapeText(shape: ShapeResult, workspaceRoot?: string): str
     .join("\n");
 }
 
+const DEFAULT_SHAPE_BATCH_BYTE_CEILING = 10_000;
+const BATCH_SHAPE_TRUNC_MARKER = "// ... truncated by batch budget";
+
+function enforceDefaultBatchShapeByteCap(
+  items: BatchShapeItem[],
+  textSections: string[],
+  workspaceRoot: string,
+  byteCeiling: number,
+): string {
+  const initialJoined = textSections.join("\n---\n");
+  if (Buffer.byteLength(initialJoined, "utf8") <= byteCeiling) {
+    return initialJoined;
+  }
+
+  interface TrimState {
+    baseLines: string[];
+    keptCount: number;
+    hasMarker: boolean;
+  }
+  const states = new Map<number, TrimState>();
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    if (item.ok && item.result !== undefined) {
+      const baseLines = item.result.block.trimEnd().split("\n");
+      states.set(idx, { baseLines, keptCount: baseLines.length, hasMarker: false });
+    }
+  }
+
+  const rebuildItem = (idx: number): void => {
+    const st = states.get(idx);
+    const item = items[idx];
+    if (st === undefined || !item.ok || item.result === undefined) {
+      return;
+    }
+    const lines = st.baseLines.slice(0, st.keptCount);
+    if (st.hasMarker) {
+      lines.push(BATCH_SHAPE_TRUNC_MARKER);
+    }
+    const updatedShape: ShapeResult = { ...item.result, block: lines.join("\n") };
+    items[idx] = { ...item, result: updatedShape };
+    textSections[idx] = formatShapeText(updatedShape, workspaceRoot);
+  };
+
+  const sectionBytes = textSections.map((s) => Buffer.byteLength(s, "utf8"));
+  const sepBytes = Buffer.byteLength("\n---\n", "utf8");
+  let totalBytes =
+    sectionBytes.reduce((sum, n) => sum + n, 0) + Math.max(0, sectionBytes.length - 1) * sepBytes;
+
+  const syncSectionBytes = (idx: number): void => {
+    const nextLen = Buffer.byteLength(textSections[idx], "utf8");
+    totalBytes += nextLen - sectionBytes[idx];
+    sectionBytes[idx] = nextLen;
+  };
+
+  // Pass 1: Fairly water-fill trim the longest multi-line blocks at line boundaries.
+  while (totalBytes > byteCeiling) {
+    let bestIdx = -1;
+    let bestBlockBytes = -1;
+    for (const [idx, st] of states.entries()) {
+      if (st.keptCount <= 1) {
+        continue;
+      }
+      const blockBytes = Buffer.byteLength(items[idx].result!.block, "utf8");
+      if (blockBytes > bestBlockBytes) {
+        bestBlockBytes = blockBytes;
+        bestIdx = idx;
+      }
+    }
+    if (bestIdx < 0) {
+      break;
+    }
+    const st = states.get(bestIdx)!;
+    const prevBytes = sectionBytes[bestIdx];
+    st.keptCount -= 1;
+    st.hasMarker = true;
+    rebuildItem(bestIdx);
+    syncSectionBytes(bestIdx);
+    // If adding the truncation marker made the section no shorter, drop extra
+    // trailing lines until the section actually shrinks (or reaches 1 line).
+    while (st.keptCount > 1 && sectionBytes[bestIdx] >= prevBytes) {
+      st.keptCount -= 1;
+      rebuildItem(bestIdx);
+      syncSectionBytes(bestIdx);
+    }
+  }
+
+  // Dedupe integrity pass: strip any `// <T> (shown above)` note whose referent
+  // declaration was trimmed out of earlier items during Pass 1 water-fill.
+  const SHOWN_ABOVE_LINE_RE = /^\/\/\s+(.+?)\s+\(shown above\)$/;
+  const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const findDeclLine = (name: string, defText: string): string | undefined => {
+    const nameRe = new RegExp(`\\b${escapeRegExp(name)}\\b`);
+    for (const rawLine of defText.split("\n")) {
+      const trimmed = rawLine.trim();
+      if (
+        trimmed.length === 0 ||
+        trimmed.startsWith("//") ||
+        trimmed.startsWith("/*") ||
+        trimmed.startsWith("*") ||
+        trimmed.startsWith("#") ||
+        trimmed.startsWith("@") ||
+        trimmed.startsWith("[")
+      ) {
+        continue;
+      }
+      if (nameRe.test(trimmed)) {
+        return trimmed;
+      }
+    }
+    return undefined;
+  };
+  const shownDefs = new Set<string>();
+  for (let idx = 0; idx < items.length; idx++) {
+    const st = states.get(idx);
+    const item = items[idx];
+    if (st === undefined || !item.ok || item.result === undefined) {
+      continue;
+    }
+    const keptLines = st.baseLines.slice(0, st.keptCount);
+    const removedPlaceholders = new Set<string>();
+    const filteredLines: string[] = [];
+    for (const line of keptLines) {
+      const m = SHOWN_ABOVE_LINE_RE.exec(line.trim());
+      if (m !== null && !shownDefs.has(m[1])) {
+        removedPlaceholders.add(m[1]);
+        continue;
+      }
+      filteredLines.push(line);
+    }
+    if (removedPlaceholders.size > 0) {
+      const collapsed: string[] = [];
+      for (const line of filteredLines) {
+        if (line.trim() === "") {
+          if (collapsed.length === 0 || collapsed[collapsed.length - 1].trim() === "") {
+            continue;
+          }
+          collapsed.push("");
+        } else {
+          collapsed.push(line);
+        }
+      }
+      while (collapsed.length > 0 && collapsed[collapsed.length - 1].trim() === "") {
+        collapsed.pop();
+      }
+      st.baseLines = collapsed;
+      st.keptCount = collapsed.length;
+      const nextDefs = item.result.defs.filter((d) => {
+        const m = SHOWN_ABOVE_LINE_RE.exec(d.def.trim());
+        return !(m !== null && (removedPlaceholders.has(d.name) || removedPlaceholders.has(m[1])));
+      });
+      const nextDropped = [...item.result.dropped];
+      for (const name of removedPlaceholders) {
+        if (!nextDropped.includes(name)) {
+          nextDropped.push(name);
+        }
+      }
+      items[idx] = {
+        ...item,
+        result: { ...item.result, defs: nextDefs, dropped: nextDropped },
+      };
+      rebuildItem(idx);
+      syncSectionBytes(idx);
+    }
+
+    const curResult = items[idx].result!;
+    const survivingLines = new Set(
+      curResult.block
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0),
+    );
+    for (const d of curResult.defs) {
+      if (SHOWN_ABOVE_LINE_RE.test(d.def.trim())) {
+        continue;
+      }
+      const declLine = findDeclLine(d.name, d.def);
+      if (declLine !== undefined && survivingLines.has(declLine)) {
+        shownDefs.add(d.name);
+      }
+    }
+  }
+
+  // Pass 2: If even 1-line blocks + markers exceed the cap, drop markers first.
+  while (totalBytes > byteCeiling) {
+    let bestIdx = -1;
+    let bestBytes = -1;
+    for (const [idx, st] of states.entries()) {
+      if (!st.hasMarker) {
+        continue;
+      }
+      if (sectionBytes[idx] > bestBytes) {
+        bestBytes = sectionBytes[idx];
+        bestIdx = idx;
+      }
+    }
+    if (bestIdx < 0) {
+      break;
+    }
+    const st = states.get(bestIdx)!;
+    st.hasMarker = false;
+    rebuildItem(bestIdx);
+    syncSectionBytes(bestIdx);
+  }
+
+  // Pass 3: Extreme fallback when minimal 1-line blocks + headers still exceed
+  // `byteCeiling`: omit trailing items with a concise footer.
+  let omittedCount = 0;
+  const formatFooter = (count: number): string =>
+    count > 0 ? `\n... (+${count} more ${count === 1 ? "type" : "types"} omitted by batch budget)` : "";
+  while (items.length > 1) {
+    const footerBytes = Buffer.byteLength(formatFooter(omittedCount), "utf8");
+    if (totalBytes + footerBytes <= byteCeiling) {
+      break;
+    }
+    const removedBytes = sectionBytes.pop() ?? 0;
+    items.pop();
+    textSections.pop();
+    totalBytes -= removedBytes + sepBytes;
+    omittedCount += 1;
+  }
+
+  return `${textSections.join("\n---\n")}${formatFooter(omittedCount)}`;
+}
+
 /** Assemble the batch CLI envelope, text sections (`\n---\n`), and exit code
  *  (`0` when at least one symbol resolved, `2` when all failed). */
 export function buildBatchShapeOutcome(params: {
@@ -90,8 +318,11 @@ export function buildBatchShapeOutcome(params: {
   started: number;
   processStartMs?: number;
   warnings?: string[];
+  budgetSpecified?: boolean;
+  budget?: number;
 }): ShapeOutcome {
-  const { rawItems, languageId, projectRoot, workspaceRoot, started, processStartMs, warnings } = params;
+  const { rawItems, languageId, projectRoot, workspaceRoot, started, processStartMs, warnings, budgetSpecified, budget } =
+    params;
   const items: BatchShapeItem[] = [];
   const textSections: string[] = [];
 
@@ -133,6 +364,17 @@ export function buildBatchShapeOutcome(params: {
     }
   }
 
+  const byteCeiling =
+    items.length > 1 && budgetSpecified === false
+      ? DEFAULT_SHAPE_BATCH_BYTE_CEILING
+      : items.length > 1 && budget !== undefined && budget > 0
+        ? budget * 4
+        : undefined;
+  const joinedText =
+    byteCeiling !== undefined
+      ? enforceDefaultBatchShapeByteCap(items, textSections, workspaceRoot, byteCeiling)
+      : textSections.join("\n---\n");
+
   const anyOk = items.some((item) => item.ok);
   const batchResult: BatchShapeResult = { batch: true, results: items };
   const meta = {
@@ -147,7 +389,7 @@ export function buildBatchShapeOutcome(params: {
   if (anyOk) {
     return {
       exitCode: EXIT_OK,
-      text: textSections.join("\n---\n"),
+      text: joinedText,
       envelope: {
         ok: true,
         command: "shape",
@@ -160,7 +402,7 @@ export function buildBatchShapeOutcome(params: {
   const firstCode: CliErrorCode = items[0]?.error?.code ?? "not-found";
   return {
     exitCode: EXIT_REFUSAL,
-    text: textSections.join("\n---\n"),
+    text: joinedText,
     envelope: {
       ok: false,
       command: "shape",
@@ -173,14 +415,6 @@ export function buildBatchShapeOutcome(params: {
       meta,
     },
   };
-}
-
-function realPath(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
 }
 
 function failure(
@@ -274,13 +508,21 @@ function languagesAgree(fileLang: string, explicitLang: string): boolean {
   );
 }
 
+function resolveShapeFilePath(rawFile: string, cwd: string, explicitRoot?: string): string {
+  return resolveCommandFilePath(rawFile, cwd, explicitRoot);
+}
+
 export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
   const started = Date.now();
   const cwdRoot = canonicalRoot(process.cwd());
-  // Daemon keying uses the enclosing repo root (so nested packages share one
-  // c80d), while project discovery stays anchored at `cwdRoot` first so a
-  // package subdirectory resolves its own manifest instead of a sibling.
-  const workspaceRoot = repoRootFor(opts.file !== undefined ? path.resolve(opts.file) : cwdRoot, cwdRoot);
+  const explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
+  const anchorRoot = explicitRoot ?? cwdRoot;
+  const resolvedFile = opts.file !== undefined ? resolveShapeFilePath(opts.file, cwdRoot, explicitRoot) : undefined;
+  // Daemon keying uses the explicit `--root` when provided or the enclosing
+  // repo root (so nested packages share one c80d), while project discovery
+  // stays anchored at `anchorRoot` first so a package subdirectory resolves
+  // its own manifest instead of a sibling.
+  const workspaceRoot = explicitRoot ?? repoRootFor(resolvedFile ?? cwdRoot, cwdRoot);
 
   const typeNames =
     opts.typeNames !== undefined
@@ -294,22 +536,39 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
   if (typeNames.some((n) => typeof n !== "string" || n.trim().length === 0)) {
     return failure(workspaceRoot, started, opts.processStartMs, "usage", "shape type name must not be empty");
   }
+  if (!Number.isInteger(opts.budget) || opts.budget < 0) {
+    return failure(workspaceRoot, started, opts.processStartMs, "usage", "--budget must be a non-negative integer");
+  }
+
+  let normalizedLang: string | undefined;
+  if (opts.lang !== undefined) {
+    normalizedLang = parseLanguageFlag(opts.lang);
+    if (normalizedLang === undefined) {
+      return failure(
+        workspaceRoot,
+        started,
+        opts.processStartMs,
+        "usage",
+        `invalid --lang '${opts.lang}'; expected one of: ${VALID_LANGUAGE_FLAG_LIST}`,
+      );
+    }
+  }
 
   let languageId: string | undefined;
   let projectRoot: string | undefined;
   let targetFile: string | undefined;
 
   if (opts.file !== undefined) {
-    targetFile = realPath(opts.file);
+    targetFile = resolvedFile!;
     const inferred = languageForFile(targetFile);
-    if (opts.lang !== undefined && inferred !== undefined && !languagesAgree(inferred, opts.lang)) {
+    if (normalizedLang !== undefined && inferred !== undefined && !languagesAgree(inferred, normalizedLang)) {
       return failure(
         workspaceRoot,
         started,
         opts.processStartMs,
         "usage",
-        `--file (${inferred}) conflicts with --lang ${opts.lang}; pass one or ensure they agree`,
-        { file: targetFile, fileLanguageId: inferred, lang: opts.lang },
+        `--file (${inferred}) conflicts with --lang ${normalizedLang}; pass one or ensure they agree`,
+        { file: targetFile, fileLanguageId: inferred, lang: normalizedLang },
       );
     }
     if (!fs.existsSync(targetFile)) {
@@ -328,37 +587,37 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
     projectRoot =
       projectRootForFile(targetFile, languageId) ??
       (isSameOrInside(targetFile, workspaceRoot) ? workspaceRoot : path.dirname(targetFile));
-  } else if (opts.lang !== undefined) {
-    if (!SHAPE_LANGUAGES.has(opts.lang)) {
+  } else if (normalizedLang !== undefined) {
+    if (!SHAPE_LANGUAGES.has(normalizedLang)) {
       return failure(
         workspaceRoot,
         started,
         opts.processStartMs,
         "unsupported-language",
-        `no shape pipeline for ${opts.lang}`,
+        `no shape pipeline for ${normalizedLang}`,
       );
     }
-    languageId = opts.lang;
-    const wanted = projectKind(opts.lang);
-    const localNearest = projectRootForLanguage(cwdRoot, opts.lang);
-    const localEntries = languagesAtRoot(cwdRoot).filter((entry) => entry.languageId === wanted);
+    languageId = normalizedLang;
+    const wanted = projectKind(normalizedLang);
+    const localNearest = projectRootForLanguage(anchorRoot, normalizedLang);
+    const localEntries = languagesAtRoot(anchorRoot).filter((entry) => entry.languageId === wanted);
     const repoEntries = languagesAtRoot(workspaceRoot).filter((entry) => entry.languageId === wanted);
     projectRoot =
       localNearest ??
       localEntries[0]?.projectRoot ??
       repoEntries[0]?.projectRoot ??
-      projectRootForLanguage(workspaceRoot, opts.lang);
+      projectRootForLanguage(workspaceRoot, normalizedLang);
     if (projectRoot === undefined) {
       return failure(
         workspaceRoot,
         started,
         opts.processStartMs,
         "not-found",
-        `no ${opts.lang} project manifest at or above ${cwdRoot}`,
+        `no ${normalizedLang} project manifest at or above ${anchorRoot}`,
       );
     }
   } else {
-    const cwdEntries = narrowToCwd(languagesAtRoot(cwdRoot), cwdRoot);
+    const cwdEntries = narrowToCwd(languagesAtRoot(anchorRoot), anchorRoot);
     const entries = cwdEntries.length > 0 ? cwdEntries : languagesAtRoot(workspaceRoot);
     const langs = [...new Set(entries.map((entry) => entry.languageId))];
     if (langs.length > 1) {
@@ -377,7 +636,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
         started,
         opts.processStartMs,
         "not-found",
-        `no language project detected at or below ${cwdRoot}`,
+        `no language project detected at or below ${anchorRoot}`,
       );
     }
     languageId = entries[0].languageId;
@@ -397,14 +656,18 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
   try {
     await ensureDaemon(workspaceRoot);
     if (typeNames.length > 1) {
+      const budgetSpecified = opts.budgetSpecified !== false;
+      const effectiveBatchBudget = budgetSpecified ? opts.budget : DEFAULT_SHAPE_BATCH_BUDGET;
       const batchReply = (await requestOnce(
         workspaceRoot,
         "shapeBatch",
         {
           projectRoot: root,
+          workspaceRoot,
           languageId,
           typeNames,
-          budget: opts.budget,
+          budget: effectiveBatchBudget,
+          budgetSpecified,
           waitReadyMs: opts.waitReadyMs,
           noWait: opts.noWait,
           ...(targetFile !== undefined ? { targetFile } : {}),
@@ -429,6 +692,8 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
         started,
         processStartMs: opts.processStartMs,
         warnings: csharpWarningsFor(languageId, root, targetFile),
+        budgetSpecified,
+        budget: effectiveBatchBudget,
       });
     }
 

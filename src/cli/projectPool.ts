@@ -23,7 +23,13 @@ import type {
   CallHierarchyIncomingCall,
   CallHierarchyItem,
 } from "../core/callHierarchyLsp";
-import { toReferenceLocations, type SourceCursor, type SurfaceExtractor, type QualifyEdit } from "../core/extraction";
+import {
+  toReferenceLocations,
+  type DefinitionLocation,
+  type QualifyEdit,
+  type SourceCursor,
+  type SurfaceExtractor,
+} from "../core/extraction";
 import type { ExtractorState, ExtractorStatus } from "./protocol";
 import { TsWorkerClient } from "./tsWorkerClient";
 import { tsconfigReferencesLeaf } from "./tsConfigRefs";
@@ -68,6 +74,7 @@ export interface WarmExtractor {
   notifyWatchedFiles?(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): Promise<void>;
   invalidateDiskVersions?(): Promise<void>;
   documentSymbols(uri: string): Promise<unknown>;
+  definition?(cursor: SourceCursor): Promise<DefinitionLocation | undefined>;
   resolveType(name: string): Promise<SourceCursor | undefined>;
   supportsCallHierarchy?(): boolean;
   prepareCallHierarchy?(cursor: SourceCursor): Promise<CallHierarchyItem[]>;
@@ -272,6 +279,9 @@ class StdioHandle implements WarmExtractor {
   }
   async documentSymbols(uri: string): Promise<unknown> {
     return await this.ex.documentSymbols(uri);
+  }
+  async definition(cursor: SourceCursor): Promise<DefinitionLocation | undefined> {
+    return await this.ex.definition(cursor);
   }
   async resolveType(name: string): Promise<SourceCursor | undefined> {
     if (this.languageId === "rust" && typeof this.ex.workspaceSymbols === "function") {
@@ -686,7 +696,7 @@ export function languagesAtRoot(repoRoot: string): Array<{ projectRoot: string; 
   if (rust !== undefined) {
     add(rust, "rust");
   }
-  const ts = nearestNamed(repoRoot, ["tsconfig.json"]);
+  const ts = nearestNamed(repoRoot, ["tsconfig.json", "jsconfig.json"]);
   if (ts !== undefined) {
     add(ts, "typescript");
   }
@@ -721,7 +731,7 @@ export function languagesAtRoot(repoRoot: string): Array<{ projectRoot: string; 
         continue;
       }
       const child = path.join(dir, entry.name);
-      if (fs.existsSync(path.join(child, "tsconfig.json"))) {
+      if (fs.existsSync(path.join(child, "tsconfig.json")) || fs.existsSync(path.join(child, "jsconfig.json"))) {
         add(child, "typescript");
       }
       if (fs.existsSync(path.join(child, "Cargo.toml"))) {

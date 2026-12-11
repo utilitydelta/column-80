@@ -277,12 +277,12 @@ test("GUARD: diamond-shaped transitive graph emits the shared type once", () => 
 // VERIFIED GOOD (green guard): invalid budgets are refused honestly (no silent
 // coercion to a default, no empty success).
 // ===========================================================================
-test("GUARD: --budget 0/-1/3.5/abc refuse with exit 2 usage", () => {
+test("GUARD: --budget -1/3.5/abc refuse with exit 2 usage (session-v88 Amendment 1: 0 is unlimited)", () => {
   const root = multiFile("badbudget");
   const runtimeDir = mkRuntime("badbudget");
   track(root, runtimeDir);
   try {
-    for (const value of ["0", "-1", "3.5", "abc"]) {
+    for (const value of ["-1", "3.5", "abc"]) {
       const res = runCli(["shape", "Order", "--file", "src/main.ts", "--budget", value, "--json"], { cwd: root, runtimeDir });
       assert.strictEqual(res.status, 2, `--budget ${value} is a usage refusal; stdout=${JSON.stringify(res.stdout)}`);
       const env = parseEnvelope(res, `budget ${value}`);

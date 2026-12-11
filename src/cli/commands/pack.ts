@@ -17,9 +17,10 @@ import {
   type PackOutcomeData,
   type PackResult,
 } from "../packCore";
-import { canonicalRoot, repoRootFor } from "../paths";
+import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
+import { formatInactiveCfgCandidatesLines, inactiveFeatureWarningsFor } from "../rustFeatures";
 import { EXIT_OK, EXIT_REFUSAL, type CliEnvelope, type CliErrorCode } from "../protocol";
 import type { ShapeResult } from "../shapeCore";
 import { MAX_CONTEXT_LINES, MIN_CONTEXT_LINES } from "../verbatimWindows";
@@ -74,15 +75,7 @@ function displayPath(absPath: string, workspaceRoot: string): string {
 }
 
 function resolveTargetFilePath(rawFile: string, cwd: string, explicitRoot?: string): string {
-  if (path.isAbsolute(rawFile)) {
-    return canonicalRoot(rawFile);
-  }
-  const fromCwd = path.resolve(cwd, rawFile);
-  if (fs.existsSync(fromCwd) || explicitRoot === undefined) {
-    return canonicalRoot(fromCwd);
-  }
-  const fromRoot = path.resolve(explicitRoot, rawFile);
-  return canonicalRoot(fs.existsSync(fromRoot) ? fromRoot : fromCwd);
+  return resolveCommandFilePath(rawFile, cwd, explicitRoot);
 }
 
 function formatPackShape(shape: ShapeResult, workspaceRoot: string): string {
@@ -163,6 +156,10 @@ export function formatPackText(result: PackResult, workspaceRoot: string): strin
         lines.push(entry.snippet !== undefined ? `  ${loc}  ${entry.name}  | ${entry.snippet}` : `  ${loc}  ${entry.name}`);
       }
     }
+    const inactiveLines = formatInactiveCfgCandidatesLines(c.inactiveCfgCandidates, workspaceRoot);
+    if (inactiveLines.length > 0) {
+      lines.push(...inactiveLines);
+    }
     sections.push(`=== callers ===\n${lines.join("\n")}`);
 
     if (c.usages !== undefined) {
@@ -232,15 +229,9 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
       "--usages cannot be combined with --no-callers",
     );
   }
-  if (opts.noTests && opts.noCallers) {
-    return failure(
-      fallbackWorkspaceRoot,
-      started,
-      opts.processStartMs,
-      "usage",
-      "--no-tests cannot be combined with --no-callers",
-    );
-  }
+  const ignoredNoTestsWarnings =
+    opts.noTests && opts.noCallers ? ["--no-tests ignored because --no-callers is set"] : [];
+  const effectiveNoTests = opts.noTests === true && !opts.noCallers;
   if (!Number.isInteger(opts.budget) || opts.budget < 0) {
     return failure(
       fallbackWorkspaceRoot,
@@ -354,7 +345,7 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
         noShapes: opts.noShapes,
         noReach: opts.noReach,
         noCallers: opts.noCallers,
-        noTests: opts.noTests === true,
+        noTests: effectiveNoTests,
         usages: opts.usages,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
@@ -406,6 +397,11 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
     }
 
     const result = outcome.result;
+    const warnings = [
+      ...csharpWarningsFor(languageId, projectRoot, targetFile),
+      ...ignoredNoTestsWarnings,
+      ...inactiveFeatureWarningsFor(result.callers?.inactiveCfgCandidates, result.callers?.unverifiedReason),
+    ];
     return {
       exitCode: EXIT_OK,
       text: formatPackText(result, workspaceRoot),
@@ -419,7 +415,7 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
           languageId,
           ...(opts.processStartMs !== undefined ? { coldStartMs: Math.max(0, started - opts.processStartMs) } : {}),
           queryMs: Date.now() - started,
-          warnings: csharpWarningsFor(languageId, projectRoot, targetFile),
+          warnings,
         },
       },
     };

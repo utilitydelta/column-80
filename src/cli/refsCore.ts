@@ -30,11 +30,22 @@ import {
 import { canonicalRoot } from "./paths";
 import { csharpRestoreHealthFor, type CSharpRestoreHealth } from "./roslynDiscovery";
 import {
+  discoverCargoOptionalFeatures,
+  extractCandidateFeatureNames,
+  isSiteInDefiniteInactiveRustCfg,
+  scanInactiveRustFeatureCandidates,
+  type CargoOptionalFeatures,
+  type InactiveCfgCandidate,
+  type RustInactiveCfgSpan,
+} from "./rustFeatures";
+import {
   collectVerbatimWindows,
   MAX_CONTEXT_LINES,
   MIN_CONTEXT_LINES,
   splitNormalizedLines,
 } from "./verbatimWindows";
+
+export type { InactiveCfgCandidate };
 
 export const DEFAULT_REFS_BUDGET = 2_000;
 export const DEFAULT_REFS_MAX = 25;
@@ -73,6 +84,8 @@ export interface RefsResult {
   externalCount: number;
   /** Count of test references excluded when `--no-tests` was passed (omitted when 0 or not passed). */
   filteredTestCount?: number;
+  /** Rust reference candidates found inside inactive `#[cfg(feature = "...")]` spans. */
+  inactiveCfgCandidates?: InactiveCfgCandidate[];
   /** True ONLY when `references()` succeeded cleanly with 0 workspace refs, 0 failed LSP
    *  requests, `truncated === false`, zero `--no-tests` exclusions, and non-C# Roslyn. */
   provenZero: boolean;
@@ -312,6 +325,9 @@ export async function refsWithExtractor(
   const seenUnmapped = new Set<string>();
   const rustCfgTestCache = new Map<string, LineSpan0[]>();
   const csharpTestSpanCache = new Map<string, LineSpan0[]>();
+  const rustCargoFeatures: CargoOptionalFeatures | undefined =
+    params.languageId === "rust" ? discoverCargoOptionalFeatures(workspaceRoot, params.projectRoot) : undefined;
+  const rustInactiveSpanCache = new Map<string, RustInactiveCfgSpan[]>();
   let externalCount = 0;
   let unmappedCount = 0;
 
@@ -358,6 +374,23 @@ export async function refsWithExtractor(
     seenWorkspace.add(wsKey);
 
     const diskLines = readDiskLines(refPath, lineCache);
+    // Rust-analyzer sometimes emits syntactic references for type aliases inside
+    // disabled `#[cfg(feature = "...")]` bodies that `cargo check` does not compile;
+    // route definitely-inactive sites to `inactiveCfgCandidates` so they carry
+    // their `[featureExpr]` guard and are never double-reported.
+    if (
+      rustCargoFeatures !== undefined &&
+      isSiteInDefiniteInactiveRustCfg({
+        filePath: refPath,
+        lines: diskLines,
+        line0: ref.line,
+        char0: ref.character,
+        cargoFeatures: rustCargoFeatures,
+        spanCache: rustInactiveSpanCache,
+      })
+    ) {
+      continue;
+    }
     const isTest = isTestReferenceSite({
       languageId: params.languageId,
       filePath: refPath,
@@ -415,18 +448,19 @@ export async function refsWithExtractor(
   let windows: UsageWindowEntry[] = [];
   let windowsTruncated = false;
 
+  const headerOverhead =
+    budget > 0
+      ? estimateRefsHeaderOverheadBytes(
+          target.symbol,
+          target.kind,
+          params.languageId,
+          file,
+          target.defLine,
+          workspaceRoot,
+        )
+      : 0;
+
   if (capped.length > 0) {
-    const headerOverhead =
-      budget > 0
-        ? estimateRefsHeaderOverheadBytes(
-            target.symbol,
-            target.kind,
-            params.languageId,
-            file,
-            target.defLine,
-            workspaceRoot,
-          )
-        : 0;
     const maxWindowBytes = budget > 0 ? budget * 4 - headerOverhead : 0;
 
     if (budget > 0 && maxWindowBytes <= 0) {
@@ -468,7 +502,12 @@ export async function refsWithExtractor(
   }
 
   const shownRefs = refs.length;
-  const truncated = hitMaxRefs || windowsTruncated || shownRefs < totalWorkspaceRefs;
+  let truncated = hitMaxRefs || windowsTruncated || shownRefs < totalWorkspaceRefs;
+
+  const activeSiteKeys = new Set<string>();
+  for (const entry of allWorkspace) {
+    activeSiteKeys.add(`${entry.file}\u0000${entry.line}`);
+  }
 
   let provenZero = false;
   let unverifiedReason: string | undefined;
@@ -510,6 +549,95 @@ export async function refsWithExtractor(
     }
   }
 
+  let inactiveCfgCandidates: InactiveCfgCandidate[] | undefined;
+  if (params.languageId === "rust") {
+    let activeWindowsBytes = 0;
+    for (const w of windows) {
+      activeWindowsBytes += Buffer.byteLength(
+        `${displayRelPath(w.file, workspaceRoot)}:${w.startLine}-${w.endLine}\n${w.text}\n`,
+        "utf8",
+      );
+    }
+    const inactiveMaxBytes =
+      budget > 0
+        ? Math.max(
+            1,
+            Math.min(
+              Math.max(1, budget * 4 - headerOverhead - activeWindowsBytes),
+              Math.max(1024, Math.floor((budget * 4) / 2)),
+            ),
+          )
+        : 0;
+    const inactiveScan = scanInactiveRustFeatureCandidates({
+      workspaceRoot,
+      projectRoot: params.projectRoot,
+      targetFile: file,
+      targetDefLine0: defLine0,
+      targetSymbol: target.symbol,
+      mode: "refs",
+      activeSites: activeSiteKeys,
+      noTests: params.noTests === true,
+      includeWindows: true,
+      contextLines: context,
+      maxWindowBytes: inactiveMaxBytes,
+      lineCache,
+      cargoFeatures: rustCargoFeatures,
+    });
+    if (inactiveScan.candidates.length > 0) {
+      inactiveCfgCandidates = inactiveScan.candidates;
+    }
+    if (inactiveScan.truncatedCount > 0) {
+      truncated = true;
+    }
+    const totalInactive = inactiveScan.candidates.length + inactiveScan.truncatedCount;
+    const candidateFeatures = extractCandidateFeatureNames(inactiveScan.candidates);
+    const allInactiveFeatures = [
+      ...new Set([
+        ...(inactiveScan.targetInactiveGuard?.features ?? []),
+        ...candidateFeatures,
+        ...inactiveScan.truncatedFeatures,
+        ...inactiveScan.filteredTestFeatures,
+      ]),
+    ].sort(compareCodeUnit);
+    const shownLabel =
+      inactiveScan.truncatedCount > 0
+        ? `${inactiveScan.candidates.length} of ${totalInactive} inactive #[cfg(feature)] candidate(s) (truncated)`
+        : `${inactiveScan.candidates.length} inactive #[cfg(feature)] candidate(s)`;
+
+    if (inactiveScan.targetInactiveGuard !== undefined) {
+      provenZero = false;
+      const guardExpr = inactiveScan.targetInactiveGuard.featureExpr;
+      unverifiedReason =
+        inactiveScan.candidates.length > 0
+          ? `target is gated by inactive #[cfg(${guardExpr})]; found ${shownLabel}`
+          : inactiveScan.filteredTestCount > 0
+            ? `target is gated by inactive #[cfg(${guardExpr})] (${inactiveScan.filteredTestCount} inactive test candidate(s) excluded by --no-tests)`
+            : `target is gated by inactive #[cfg(${guardExpr})] (rust-analyzer indexes default Cargo features only)`;
+    } else if (inactiveScan.candidates.length > 0) {
+      provenZero = false;
+      const featList = allInactiveFeatures.join(", ");
+      const candReason =
+        totalWorkspaceRefs === 0
+          ? `0 active refs, but ${shownLabel}: ${featList}`
+          : `${totalWorkspaceRefs} active ref(s), plus ${shownLabel}: ${featList}`;
+      unverifiedReason =
+        unverifiedReason !== undefined && !unverifiedReason.includes("inactive #[cfg(feature)]")
+          ? `${unverifiedReason}; ${candReason}`
+          : candReason;
+    } else if (params.noTests === true && inactiveScan.filteredTestCount > 0) {
+      provenZero = false;
+      if (totalWorkspaceRefs === 0) {
+        const featList = inactiveScan.filteredTestFeatures.join(", ");
+        const testReason = `0 active refs (${inactiveScan.filteredTestCount} inactive #[cfg(feature)] test candidate(s) excluded by --no-tests: ${featList})`;
+        unverifiedReason =
+          unverifiedReason !== undefined ? `${unverifiedReason}; ${testReason}` : testReason;
+      }
+    } else if (inactiveScan.skippedFiles > 0 && provenZero) {
+      provenZero = false;
+      unverifiedReason = `inactive #[cfg(feature)] scan skipped ${inactiveScan.skippedFiles} large or unreadable Rust file(s)`;
+    }
+  }
+
   const result: RefsResult = {
     symbol: target.symbol,
     kind: target.kind,
@@ -523,6 +651,7 @@ export async function refsWithExtractor(
     truncated,
     externalCount,
     ...(params.noTests === true && filteredTestCount > 0 ? { filteredTestCount } : {}),
+    ...(inactiveCfgCandidates !== undefined ? { inactiveCfgCandidates } : {}),
     provenZero,
     ...(unverifiedReason !== undefined ? { unverifiedReason } : {}),
   };

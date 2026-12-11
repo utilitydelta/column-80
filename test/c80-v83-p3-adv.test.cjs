@@ -467,7 +467,7 @@ test("P3-F3: packaged @utilitydelta/c80@0.2.0 package.json description documents
   });
   assert.strictEqual(stageRes.status, 0, `stage-cli-pkg failed: ${stageRes.stderr}\n${stageRes.stdout}`);
 
-  const tgzPath = path.join(stageDir, "utilitydelta-c80-0.4.0.tgz");
+  const tgzPath = path.join(stageDir, "utilitydelta-c80-0.5.0.tgz");
   assert.ok(fs.existsSync(tgzPath), `expected tarball at ${tgzPath}`);
 
   const tarPkg = spawnSync("tar", ["-xOzf", tgzPath, "package/package.json"], {
@@ -476,7 +476,7 @@ test("P3-F3: packaged @utilitydelta/c80@0.2.0 package.json description documents
   });
   assert.strictEqual(tarPkg.status, 0, tarPkg.stderr);
   const pkgJson = JSON.parse(tarPkg.stdout);
-  assert.strictEqual(pkgJson.version, "0.4.0");
+  assert.strictEqual(pkgJson.version, "0.5.0");
 
   for (const term of [/\boutline\b/i, /\bbody\b|\bbodies\b/i, /\bpack\b/i, /\bshape/i, /\bcaller/i, /\bverify\b/i]) {
     assert.match(

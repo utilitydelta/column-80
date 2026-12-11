@@ -12,7 +12,9 @@ import {
   type CallableSpec,
 } from "../addressing";
 import {
+  DEFAULT_BODY_BUDGET,
   DEFAULT_BODY_MAX_LINES,
+  applyBatchBodyBudget,
   type BodyOutcomeData,
   type BodyResult,
 } from "../bodyCore";
@@ -20,7 +22,7 @@ import { isInsideWorkspace } from "../callersCore";
 import { ensureDaemon, requestOnce } from "../daemonClient";
 import type { ImportsSlice } from "../importsSlice";
 import { languageForFile } from "../language";
-import { canonicalRoot, repoRootFor } from "../paths";
+import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import {
@@ -40,6 +42,8 @@ export interface BodyOptions {
   context?: number;
   raw?: boolean;
   withImports?: boolean;
+  /** Non-negative token budget cap (0 = unlimited, default 0). */
+  budget?: number;
   root?: string;
   waitReadyMs: number;
   noWait: boolean;
@@ -84,15 +88,7 @@ function displayPath(absPath: string, workspaceRoot: string): string {
 }
 
 function resolveTargetFilePath(rawFile: string, cwd: string, explicitRoot?: string): string {
-  if (path.isAbsolute(rawFile)) {
-    return canonicalRoot(rawFile);
-  }
-  const fromCwd = path.resolve(cwd, rawFile);
-  if (fs.existsSync(fromCwd) || explicitRoot === undefined) {
-    return canonicalRoot(fromCwd);
-  }
-  const fromRoot = path.resolve(explicitRoot, rawFile);
-  return canonicalRoot(fs.existsSync(fromRoot) ? fromRoot : fromCwd);
+  return resolveCommandFilePath(rawFile, cwd, explicitRoot);
 }
 
 function appendFormattedCodeLines(
@@ -129,36 +125,89 @@ export function formatBodyText(
 ): string {
   const raw = opts?.raw === true;
   const shownPath = displayPath(result.file, workspaceRoot);
-  if (result.variants !== undefined && result.variants.length > 1) {
+  const reexportSuffix =
+    result.reexportedFrom !== undefined
+      ? ` (re-exported from ${displayPath(result.reexportedFrom.file, workspaceRoot)}:${result.reexportedFrom.line})`
+      : "";
+  const hasMultiVariants =
+    result.variants !== undefined &&
+    (result.variants.length > 1 || (result.totalVariants !== undefined && result.totalVariants > 1));
+  if (hasMultiVariants && result.variants !== undefined) {
+    const totalVariantCount = result.totalVariants ?? result.variants.length;
     const out = [
-      `${result.symbol} (${result.kind}, ${result.languageId}, ${result.variants.length} #[cfg] variants) in ${shownPath}`,
+      `${result.symbol} (${result.kind}, ${result.languageId}, ${totalVariantCount} #[cfg] variants) in ${shownPath}${reexportSuffix}`,
     ];
     if (result.imports !== undefined) {
       appendImportsSection(out, shownPath, result.imports, raw);
     }
+    let anyVariantTruncated = false;
     for (const variant of result.variants) {
       out.push(`--- ${variant.cfg} (${shownPath}:${variant.startLine}-${variant.endLine}) ---`);
       appendFormattedCodeLines(out, variant.body, variant.startLine, variant.endLine, raw);
       if (variant.truncated) {
+        anyVariantTruncated = true;
         const shown =
           (variant.symbolEndLine ?? variant.endLine) - (variant.symbolStartLine ?? variant.startLine) + 1;
-        out.push(
-          `... (truncated: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
-        );
+        const byBudget = (variant.truncatedBy ?? result.truncatedBy) === "budget";
+        if (byBudget) {
+          out.push(
+            shown < variant.totalSymbolLines
+              ? `... (truncated by --budget: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --budget 0 for full body)`
+              : "... (truncated by --budget; re-run with --budget 0 for full body)",
+          );
+        } else {
+          out.push(
+            `... (truncated: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
+          );
+        }
       }
+    }
+    const omittedVariants =
+      result.totalVariants !== undefined ? Math.max(0, result.totalVariants - result.variants.length) : 0;
+    if (omittedVariants > 0) {
+      out.push(
+        `... (+${omittedVariants} more #[cfg] ${omittedVariants === 1 ? "variant" : "variants"} omitted by --budget)`,
+      );
+    } else if (
+      result.truncated &&
+      result.truncatedBy === "budget" &&
+      !anyVariantTruncated &&
+      result.importsTruncated === true
+    ) {
+      out.push(
+        result.imports === undefined
+          ? "... (imports omitted by --budget; re-run with --budget 0 for full output)"
+          : "... (imports truncated by --budget; re-run with --budget 0 for full output)",
+      );
     }
     return out.join("\n");
   }
 
   const loc = `${shownPath}:${result.startLine}-${result.endLine}`;
-  const out = [`${result.symbol} (${result.kind}, ${result.languageId}) in ${loc}`];
+  const out = [`${result.symbol} (${result.kind}, ${result.languageId}) in ${loc}${reexportSuffix}`];
   appendFormattedCodeLines(out, result.body, result.startLine, result.endLine, raw);
   if (result.truncated) {
     const shown =
       (result.symbolEndLine ?? result.endLine) - (result.symbolStartLine ?? result.startLine) + 1;
-    out.push(
-      `... (truncated: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
-    );
+    if (result.truncatedBy === "budget") {
+      if (shown < result.totalSymbolLines) {
+        out.push(
+          `... (truncated by --budget: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --budget 0 for full body)`,
+        );
+      } else if (result.importsTruncated === true) {
+        out.push(
+          result.imports === undefined
+            ? "... (imports omitted by --budget; re-run with --budget 0 for full output)"
+            : "... (imports truncated by --budget; re-run with --budget 0 for full output)",
+        );
+      } else {
+        out.push("... (truncated by --budget; re-run with --budget 0 for full body)");
+      }
+    } else {
+      out.push(
+        `... (truncated: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
+      );
+    }
   }
   if (result.imports !== undefined) {
     appendImportsSection(out, shownPath, result.imports, raw);
@@ -201,8 +250,10 @@ export function buildBatchBodyOutcome(params: {
   processStartMs?: number;
   warnings?: string[];
   raw?: boolean;
+  truncated?: boolean;
+  omittedCount?: number;
 }): BodyOutcome {
-  const { items, workspaceRoot, started, processStartMs, warnings, raw } = params;
+  const { items, workspaceRoot, started, processStartMs, warnings, raw, truncated, omittedCount } = params;
   const textSections = items.map((item) => {
     if (item.ok && item.result !== undefined) {
       return formatBodyText(item.result, workspaceRoot, { raw: raw === true });
@@ -212,7 +263,17 @@ export function buildBatchBodyOutcome(params: {
   });
 
   const anyOk = items.some((item) => item.ok);
-  const batchResult: BatchBodyResult = { batch: true, results: [...items] };
+  const hasOmitted = omittedCount !== undefined && omittedCount > 0;
+  const batchResult: BatchBodyResult = {
+    batch: true,
+    results: [...items],
+    ...(truncated === true ? { truncated: true } : {}),
+    ...(hasOmitted ? { omittedCount } : {}),
+  };
+  const omittedFooter = hasOmitted
+    ? `\n... (+${omittedCount} more ${omittedCount === 1 ? "target" : "targets"} omitted by --budget)`
+    : "";
+  const joinedText = `${textSections.join("\n---\n")}${omittedFooter}`;
   const meta = {
     workspaceRoot,
     ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
@@ -223,7 +284,7 @@ export function buildBatchBodyOutcome(params: {
   if (anyOk) {
     return {
       exitCode: EXIT_OK,
-      text: textSections.join("\n---\n"),
+      text: joinedText,
       envelope: {
         ok: true,
         command: "body",
@@ -236,7 +297,7 @@ export function buildBatchBodyOutcome(params: {
   const firstCode: CliErrorCode = items[0]?.error?.code ?? "not-found";
   return {
     exitCode: EXIT_REFUSAL,
-    text: textSections.join("\n---\n"),
+    text: joinedText,
     envelope: {
       ok: false,
       command: "body",
@@ -336,6 +397,16 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       `--context must be an integer between ${MIN_CONTEXT_LINES} and ${MAX_CONTEXT_LINES}`,
     );
   }
+  if (opts.budget !== undefined && (!Number.isInteger(opts.budget) || opts.budget < 0)) {
+    return failure(
+      fallbackWorkspaceRoot,
+      started,
+      opts.processStartMs,
+      "usage",
+      "--budget must be a non-negative integer",
+    );
+  }
+  const budget = opts.budget ?? DEFAULT_BODY_BUDGET;
   const context = opts.context ?? 0;
   const withImports = opts.withImports === true;
   const raw = opts.raw === true;
@@ -394,6 +465,7 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
         "body",
         {
           projectRoot,
+          workspaceRoot,
           languageId,
           file: targetFile,
           target: spec,
@@ -401,6 +473,8 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
           maxLines: opts.maxLines ?? DEFAULT_BODY_MAX_LINES,
           context,
           withImports,
+          budget,
+          raw,
           waitReadyMs: opts.waitReadyMs,
           noWait: opts.noWait,
         },
@@ -625,13 +699,32 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       }
     }
 
+    const capped =
+      budget > 0
+        ? applyBatchBodyBudget(slots, budget, {
+            measureItemChars: (item) => {
+              const rendered =
+                item.ok && item.result !== undefined
+                  ? formatBodyText(item.result, workspaceRoot, { raw })
+                  : `${item.target}: ${item.error?.code ?? "internal"}: ${item.error?.message ?? "body failed"}`;
+              return Buffer.byteLength(rendered, "utf8");
+            },
+            separatorChars: Buffer.byteLength("\n---\n", "utf8"),
+            footerReserveChars: 64,
+            raw,
+            headerPathFor: (file) => displayPath(file, workspaceRoot),
+          })
+        : { items: slots, truncated: false, omittedCount: 0 };
+
     return buildBatchBodyOutcome({
-      items: slots,
+      items: capped.items,
       workspaceRoot,
       started,
       processStartMs: opts.processStartMs,
       warnings: [...warningSet],
       raw,
+      truncated: capped.truncated,
+      omittedCount: capped.omittedCount,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

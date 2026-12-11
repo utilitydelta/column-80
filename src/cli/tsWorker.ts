@@ -1056,6 +1056,10 @@ parentPort?.on("message", (message: WorkerRequest) => {
             ...(typeof params.languageId === "string" ? { languageId: params.languageId } : {}),
             ...(typeof params.targetFile === "string" ? { targetFile: params.targetFile } : {}),
             ...(typeof params.projectRoot === "string" ? { projectRoot: params.projectRoot } : {}),
+            ...(Array.isArray(params.seenTransitive)
+              ? { seenTransitive: params.seenTransitive.filter((s): s is string => typeof s === "string") }
+              : {}),
+            ...(params.batchSlot === true ? { batchSlot: true } : {}),
           });
           reply({ id: message.id, ok: true, result });
           return;

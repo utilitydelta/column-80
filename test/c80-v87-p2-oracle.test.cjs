@@ -871,7 +871,7 @@ test("Section 1.2: CLI help & table-driven invalid flags/targets/bounds refuse w
       { label: "line 0", args: ["refs", "src/sample.ts:0", "--json"] },
       { label: "negative line", args: ["refs", "src/sample.ts:-3", "--json"] },
       { label: "non-numeric line", args: ["refs", "src/sample.ts:abc", "--json"] },
-      { label: "unexpected second positional target", args: ["refs", "src/sample.ts::alpha", "src/sample.ts::COUNT", "--json"] },
+      // session-v88 Amendment 1: multi-target `c80 refs <t1> <t2>` is now valid batch syntax.
 
       // Unknown flags
       { label: "unknown flag --bogus", args: ["refs", "src/sample.ts::alpha", "--bogus", "--json"] },

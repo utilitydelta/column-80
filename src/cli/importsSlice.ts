@@ -18,6 +18,20 @@ export interface ImportsSlice {
   truncated?: boolean;
 }
 
+/** One contiguous top-of-file import statement in 0-based line coordinates. */
+export interface ImportStatementSpan {
+  /** 0-based start line including any attached leading outer attributes. */
+  startIdx: number;
+  /** 0-based line of the import keyword (`use`/`import`/`from`/`using`/`extern`). */
+  headIdx: number;
+  /** 0-based inclusive end line of the statement. */
+  endIdx: number;
+  /** 0-based inclusive start column on `startIdx`. */
+  startCol0?: number;
+  /** 0-based inclusive end column on `endIdx`. */
+  endCol0?: number;
+}
+
 export const MAX_IMPORT_LINES = 120;
 
 interface LineRange0 {
@@ -49,6 +63,24 @@ function lineIndexAt(lineStarts: readonly number[], offset: number): number {
     }
   }
   return lo;
+}
+
+function makeStatementSpan(
+  lineStarts: readonly number[],
+  startPos: number,
+  headPos: number,
+  endPos: number,
+): ImportStatementSpan {
+  const startIdx = lineIndexAt(lineStarts, startPos);
+  const headIdx = lineIndexAt(lineStarts, headPos);
+  const endIdx = lineIndexAt(lineStarts, endPos);
+  return {
+    startIdx,
+    headIdx,
+    endIdx,
+    startCol0: startPos - lineStarts[startIdx],
+    endCol0: endPos - lineStarts[endIdx],
+  };
 }
 
 function isIdentStart(ch: string | undefined): boolean {
@@ -302,7 +334,11 @@ function scanRustToSemicolon(text: string, start: number): number {
   return -1;
 }
 
-function scanRustImports(text: string, lineStarts: readonly number[]): LineRange0 | undefined {
+function scanRustImports(
+  text: string,
+  lineStarts: readonly number[],
+  statements?: ImportStatementSpan[],
+): LineRange0 | undefined {
   let pos = 0;
   let pendingAttrStart: number | undefined;
   let firstPos: number | undefined;
@@ -364,6 +400,7 @@ function scanRustImports(text: string, lineStarts: readonly number[]): LineRange
         firstPos = itemStartPos;
       }
       lastEndPos = semi;
+      statements?.push(makeStatementSpan(lineStarts, itemStartPos, pos, semi));
       pendingAttrStart = undefined;
       pos = semi + 1;
       continue;
@@ -381,6 +418,7 @@ function scanRustImports(text: string, lineStarts: readonly number[]): LineRange
           firstPos = itemStartPos;
         }
         lastEndPos = semi;
+        statements?.push(makeStatementSpan(lineStarts, itemStartPos, pos, semi));
         pendingAttrStart = undefined;
         pos = semi + 1;
         continue;
@@ -545,7 +583,11 @@ function scanTsImportEquals(text: string, eqPos: number): { endPos: number; next
   return lastNonWs > eqPos ? { endPos: lastNonWs, nextPos: i } : undefined;
 }
 
-function scanTsImports(text: string, lineStarts: readonly number[]): LineRange0 | undefined {
+function scanTsImports(
+  text: string,
+  lineStarts: readonly number[],
+  statements?: ImportStatementSpan[],
+): LineRange0 | undefined {
   let pos = 0;
   if (text.startsWith("#!")) {
     const nl = text.indexOf("\n");
@@ -605,6 +647,7 @@ function scanTsImports(text: string, lineStarts: readonly number[]): LineRange0 
         firstPos = stmtStartPos;
       }
       lastEndPos = endPos;
+      statements?.push(makeStatementSpan(lineStarts, stmtStartPos, stmtStartPos, endPos));
       pos = nextPos;
       continue;
     }
@@ -665,6 +708,7 @@ function scanTsImports(text: string, lineStarts: readonly number[]): LineRange0 
       firstPos = stmtStartPos;
     }
     lastEndPos = matched.endPos;
+    statements?.push(makeStatementSpan(lineStarts, stmtStartPos, stmtStartPos, matched.endPos));
     pos = matched.nextPos;
   }
 
@@ -689,7 +733,11 @@ function skipGoString(text: string, start: number): number {
   return skipDoubleOrSingleString(text, start);
 }
 
-function scanGoImports(text: string, lineStarts: readonly number[]): LineRange0 | undefined {
+function scanGoImports(
+  text: string,
+  lineStarts: readonly number[],
+  statements?: ImportStatementSpan[],
+): LineRange0 | undefined {
   let pos = skipCStyleTrivia(text, 0);
   let packageStartPos: number | undefined;
   let firstImportPos: number | undefined;
@@ -755,6 +803,7 @@ function scanGoImports(text: string, lineStarts: readonly number[]): LineRange0 
         firstImportPos = impStart;
       }
       lastImportEndPos = closePos;
+      statements?.push(makeStatementSpan(lineStarts, impStart, impStart, closePos));
       pos = closePos + 1;
       continue;
     }
@@ -783,6 +832,7 @@ function scanGoImports(text: string, lineStarts: readonly number[]): LineRange0 
       nextPos += 1;
     }
     lastImportEndPos = endPos;
+    statements?.push(makeStatementSpan(lineStarts, impStart, impStart, endPos));
     pos = nextPos;
   }
 
@@ -932,7 +982,7 @@ function scanPythonImportStatementEnd(lines: readonly string[], startIdx: number
   return expectImportAfterSemi ? -1 : Math.min(lineIdx, lines.length - 1);
 }
 
-function scanPythonImports(lines: readonly string[]): LineRange0 | undefined {
+function scanPythonImports(lines: readonly string[], statements?: ImportStatementSpan[]): LineRange0 | undefined {
   let i = 0;
   let seenDocstring = false;
   let firstIdx = -1;
@@ -969,6 +1019,13 @@ function scanPythonImports(lines: readonly string[]): LineRange0 | undefined {
         firstIdx = i;
       }
       lastEndIdx = endIdx;
+      statements?.push({
+        startIdx: i,
+        headIdx: i,
+        endIdx,
+        startCol0: 0,
+        endCol0: Math.max(0, (lines[endIdx]?.length ?? 1) - 1),
+      });
       i = endIdx + 1;
       continue;
     }
@@ -1209,7 +1266,11 @@ function scanCSharpUsingEnd(text: string, afterUsing: number): number {
   return -1;
 }
 
-function scanCSharpImports(text: string, lineStarts: readonly number[]): LineRange0 | undefined {
+function scanCSharpImports(
+  text: string,
+  lineStarts: readonly number[],
+  statements?: ImportStatementSpan[],
+): LineRange0 | undefined {
   let pos = 0;
   // Per-block preprocessor stack starting at a synthetic root frame: statements
   // mutate only the active frame, and an `#if`/`#region` block commits its full
@@ -1309,6 +1370,7 @@ function scanCSharpImports(text: string, lineStarts: readonly number[]): LineRan
         break;
       }
       recordCSharpUsingSpan(top, stmtStart, semi);
+      statements?.push(makeStatementSpan(lineStarts, stmtStart, stmtStart, semi));
       pos = semi + 1;
       continue;
     }
@@ -1363,6 +1425,51 @@ function scanCSharpImports(text: string, lineStarts: readonly number[]): LineRan
     }
   }
   return undefined;
+}
+
+/**
+ * Extract individual contiguous top-of-file import statements in source order
+ * (0-based line spans). Returns `[]` when the file has no top-of-file imports
+ * or the language is unsupported.
+ */
+export function extractFileImportStatements(fileText: string, languageId: string): ImportStatementSpan[] {
+  const lines = splitNormalizedLines(fileText);
+  if (lines.length === 0) {
+    return [];
+  }
+  const statements: ImportStatementSpan[] = [];
+  switch (languageId) {
+    case "rust": {
+      const text = lines.join("\n");
+      scanRustImports(text, buildLineStarts(lines), statements);
+      break;
+    }
+    case "typescript":
+    case "javascript":
+    case "typescriptreact":
+    case "javascriptreact": {
+      const text = lines.join("\n");
+      scanTsImports(text, buildLineStarts(lines), statements);
+      break;
+    }
+    case "go": {
+      const text = lines.join("\n");
+      scanGoImports(text, buildLineStarts(lines), statements);
+      break;
+    }
+    case "python": {
+      scanPythonImports(lines, statements);
+      break;
+    }
+    case "csharp": {
+      const text = lines.join("\n");
+      scanCSharpImports(text, buildLineStarts(lines), statements);
+      break;
+    }
+    default:
+      return [];
+  }
+  return statements;
 }
 
 /**

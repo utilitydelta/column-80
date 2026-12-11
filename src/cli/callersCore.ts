@@ -40,8 +40,13 @@ import {
 import { findCSharpTopLevelArrow } from "./outlineCore";
 import { canonicalRoot } from "./paths";
 import { csharpRestoreHealthFor, type CSharpRestoreHealth } from "./roslynDiscovery";
+import {
+  extractCandidateFeatureNames,
+  scanInactiveRustFeatureCandidates,
+  type InactiveCfgCandidate,
+} from "./rustFeatures";
 
-export type { ReachEntry };
+export type { InactiveCfgCandidate, ReachEntry };
 
 export interface CallerEntry {
   name: string;
@@ -86,6 +91,8 @@ export interface CallersResult {
   truncated: boolean;
   /** Count of test callers excluded when `--no-tests` was passed (omitted when 0 or not passed). */
   filteredTestCount?: number;
+  /** Rust call-site candidates found inside inactive `#[cfg(feature = "...")]` spans. */
+  inactiveCfgCandidates?: InactiveCfgCandidate[];
   usages?: UsageWindowEntry[];
   reach?: ReachEntry[];
 }
@@ -447,15 +454,59 @@ function skipRustAngleBrackets(text: string, openIdx: number): number {
   return i;
 }
 
-/** Bounded angle-bracket skipper for `#[cfg(test)]` fields, turbofish paths,
- *  and expression statements. Skips balanced generics (`HashMap<K, V>`,
- *  `Arr<{ CAP }, T>`) and returns `-1` if `<` cannot be a generic argument
- *  list (`<=`, `;`, unmatched `)`/`]`/`}`, `&&`/`||`/`==`/`!=`, non-const `{`,
- *  or EOF before balancing) so a comparison operator can never swallow to EOF. */
-function skipRustAngleBracketsSafe(text: string, openIdx: number): number {
-  if (text[openIdx] !== "<" || text[openIdx + 1] === "=") {
+const RUST_ANGLE_INVALID_KEYWORDS = new Set([
+  "let",
+  "if",
+  "else",
+  "match",
+  "while",
+  "loop",
+  "return",
+  "break",
+  "continue",
+  "mod",
+  "use",
+  "struct",
+  "enum",
+  "trait",
+  "impl",
+]);
+
+/** Bounded angle-bracket skipper for `#[cfg(test)]` / `#[cfg(feature)]`
+ *  fields, turbofish paths, and expression statements. Skips balanced generics
+ *  (`HashMap<K, V>`, `Arr<{ CAP }, T>`) and returns `-1` if `<` cannot be a
+ *  generic argument list (`<=`, `<<`, `=>`, `;`, unmatched `)`/`]`/`}`,
+ *  `&&`/`||`/`==`/`!=`, statement keywords, `>=`/`>>`/unary/block comparison
+ *  followers after `>`, non-const `{`, or EOF before balancing) so a comparison
+ *  operator never swallows across arms. */
+export function skipRustAngleBracketsSafe(text: string, openIdx: number): number {
+  if (text[openIdx] !== "<" || text[openIdx + 1] === "=" || text[openIdx + 1] === "<") {
     return -1;
   }
+  let p = openIdx - 1;
+  while (p >= 0 && /\s/.test(text[p])) {
+    p -= 1;
+  }
+  if (p >= 0) {
+    const prevCh = text[p];
+    // Reject tokens that can precede `<` only as a comparison operator, never
+    // as a generic argument list or leading `<Type as Trait>::...` path.
+    // Deliberately allow `]` and `}` because `#[cfg(...)]\n<T as U>::f()` has `]` before `<`.
+    if (prevCh === ")" || prevCh === '"' || prevCh === "'") {
+      return -1;
+    }
+    if (/[A-Za-z0-9_]/.test(prevCh)) {
+      let tokStart = p;
+      while (tokStart > 0 && /[A-Za-z0-9_]/.test(text[tokStart - 1])) {
+        tokStart -= 1;
+      }
+      if (/[0-9]/.test(text[tokStart])) {
+        return -1;
+      }
+    }
+  }
+  const hasTurbofish = p >= 1 && text[p] === ":" && text[p - 1] === ":";
+
   let depth = 1;
   let i = openIdx + 1;
   let prevNonWs = "<";
@@ -516,18 +567,35 @@ function skipRustAngleBracketsSafe(text: string, openIdx: number): number {
     if (ch === ";" || ch === ")" || ch === "]" || ch === "}") {
       return -1;
     }
+    if (ch === "=" && text[i + 1] === ">") {
+      return -1;
+    }
     if (
       (ch === "&" && text[i + 1] === "&") ||
       (ch === "|" && text[i + 1] === "|") ||
       (ch === "=" && text[i + 1] === "=") ||
       (ch === "!" && text[i + 1] === "=") ||
-      (ch === "<" && text[i + 1] === "=")
+      (ch === "<" && (text[i + 1] === "=" || text[i + 1] === "<")) ||
+      ((ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === "%" || ch === "&" || ch === "|" || ch === "^") &&
+        text[i + 1] === "=")
     ) {
       return -1;
     }
-    if ((ch === "-" || ch === "=") && text[i + 1] === ">") {
+    if (ch === "-" && text[i + 1] === ">") {
       i += 2;
       prevNonWs = ">";
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < text.length && /[A-Za-z0-9_]/.test(text[j])) {
+        j += 1;
+      }
+      if (RUST_ANGLE_INVALID_KEYWORDS.has(text.slice(i, j))) {
+        return -1;
+      }
+      prevNonWs = text[j - 1];
+      i = j;
       continue;
     }
     if (ch === "<") depth += 1;
@@ -535,7 +603,52 @@ function skipRustAngleBracketsSafe(text: string, openIdx: number): number {
     prevNonWs = ch;
     i += 1;
   }
-  return depth === 0 ? i : -1;
+  if (depth !== 0) {
+    return -1;
+  }
+  if (text[i] === "=" || text[i] === ">") {
+    return -1;
+  }
+  let q = i;
+  while (q < text.length) {
+    if (/\s/.test(text[q])) {
+      q += 1;
+      continue;
+    }
+    if (text[q] === "/" && text[q + 1] === "/") {
+      const nl = text.indexOf("\n", q + 2);
+      q = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (text[q] === "/" && text[q + 1] === "*") {
+      q = skipRustBlockComment(text, q);
+      continue;
+    }
+    break;
+  }
+  if (q < text.length) {
+    const nextCh = text[q];
+    if (/[0-9"'!*&<]/.test(nextCh)) {
+      return -1;
+    }
+    if (nextCh === "-" && text[q + 1] !== ">") {
+      return -1;
+    }
+    if ((nextCh === "(" || nextCh === "{" || nextCh === "[") && !hasTurbofish) {
+      return -1;
+    }
+    if (/[A-Za-z_]/.test(nextCh)) {
+      let j = q + 1;
+      while (j < text.length && /[A-Za-z0-9_]/.test(text[j])) {
+        j += 1;
+      }
+      const nextWord = text.slice(q, j);
+      if (nextWord !== "as" && nextWord !== "where") {
+        return -1;
+      }
+    }
+  }
+  return i;
 }
 
 function stripRustCommentsInExpr(src: string): string {
@@ -577,8 +690,8 @@ function stripRustCommentsInExpr(src: string): string {
 /** True when a Rust `cfg(...)` predicate unconditionally requires `test`
  *  (handles bare `test` and arbitrarily nested `all(...)`, while rejecting
  *  `not(...)`, `any(...)`, and `not(test)` inside `all(...)`). */
-function isRustCfgTestPredicate(rawExpr: string): boolean {
-  const expr = rawExpr.trim();
+export function isRustCfgTestPredicate(rawExpr: string): boolean {
+  const expr = stripRustCommentsInExpr(rawExpr).trim();
   if (expr === "test") {
     return true;
   }
@@ -1324,7 +1437,9 @@ function isCSharpTestAttributeBlock(rawAttr: string, filePath: string): boolean 
   return false;
 }
 
-function peekNextCSharpCodeChar(text: string, start: number): string {
+const CSHARP_LIST_PATTERN_FOLLOWERS = new Set(["when", "or", "and", "is"]);
+
+function peekNextCSharpCodeToken(text: string, start: number): { ch: string; word: string } {
   let p = start;
   let atLineStart = start > 0 && text[start - 1] === "\n";
   while (p < text.length) {
@@ -1340,7 +1455,7 @@ function peekNextCSharpCodeChar(text: string, start: number): string {
     }
     if (atLineStart && c === "#") {
       const nl = text.indexOf("\n", p + 1);
-      if (nl < 0) return "";
+      if (nl < 0) return { ch: "", word: "" };
       atLineStart = true;
       p = nl + 1;
       continue;
@@ -1348,20 +1463,28 @@ function peekNextCSharpCodeChar(text: string, start: number): string {
     atLineStart = false;
     if (c === "/" && text[p + 1] === "/") {
       const nl = text.indexOf("\n", p + 2);
-      if (nl < 0) return "";
+      if (nl < 0) return { ch: "", word: "" };
       atLineStart = true;
       p = nl + 1;
       continue;
     }
     if (c === "/" && text[p + 1] === "*") {
       const close = text.indexOf("*/", p + 2);
-      if (close < 0) return "";
+      if (close < 0) return { ch: "", word: "" };
       p = close + 2;
       continue;
     }
-    return c;
+    let word = "";
+    if (/[A-Za-z_]/.test(c)) {
+      let j = p + 1;
+      while (j < text.length && /[A-Za-z0-9_]/.test(text[j])) {
+        j += 1;
+      }
+      word = text.slice(p, j);
+    }
+    return { ch: c, word };
   }
-  return "";
+  return { ch: "", word: "" };
 }
 
 /** Locate 0-based inclusive line spans of C# test-attributed methods (both
@@ -1369,11 +1492,13 @@ function peekNextCSharpCodeChar(text: string, start: number): string {
  *  paired with read-only `classifyTestNode("csharp", ...)`.
  *
  *  Only leading declaration `[...]` attributes (never strings, comments, array
- *  ranks `int[]`, or indexers `arr[Test]`/`map[Fact]`) trigger test status;
+ *  ranks `int[]`, indexers `arr[Test]`/`map[Fact]`, or C# 11 list patterns
+ *  `[Fact] when ... =>` / `[Test] or [Fact] =>`) trigger test status;
  *  attribute arguments containing `{ ... }` (e.g. `[InlineData(new[] { 1, 2 })]`)
  *  are scanned atomically; and multi-line expression-bodied test methods (`=>`)
- *  stay open across nested `{ ... }` object/collection initializers and lambdas
- *  until their matching top-level `;`. */
+ *  require a balanced parameter list `(...)` before `=>` and stay open across
+ *  nested `{ ... }` object/collection initializers and lambdas until their
+ *  matching top-level `;`. */
 export function findCSharpTestMethodSpans(lines: readonly string[], filePath: string): LineSpan0[] {
   if (lines.length === 0) {
     return [];
@@ -1390,6 +1515,7 @@ export function findCSharpTestMethodSpans(lines: readonly string[], filePath: st
   let atDeclStart = true;
   let declStartLine0 = -1;
   let declHasTestAttr = false;
+  let declSawParams = false;
 
   const countNewlines = (from: number, to: number): number => {
     let n = 0;
@@ -1403,6 +1529,7 @@ export function findCSharpTestMethodSpans(lines: readonly string[], filePath: st
     atDeclStart = true;
     declStartLine0 = -1;
     declHasTestAttr = false;
+    declSawParams = false;
   };
 
   let i = 0;
@@ -1467,17 +1594,20 @@ export function findCSharpTestMethodSpans(lines: readonly string[], filePath: st
     // head outside parens/brackets and not inside an expression body).
     if (ch === "[" && atDeclStart && exprTestSpan === undefined && parenDepth === 0 && bracketDepth === 0) {
       const attrEnd = skipCSharpAttributeBlock(text, i);
-      const nextCodeChar = peekNextCSharpCodeChar(text, attrEnd);
+      const nextToken = peekNextCSharpCodeToken(text, attrEnd);
+      const nextCodeChar = nextToken.ch;
       // C# 6+ dictionary/index initializer (`[Key] = expr`), C# 11 list pattern
-      // (`[Fact] => expr`), or C# 12 collection expression (`[Fact],` / `[Fact]}`) —
-      // never a declaration attribute list.
+      // (`[Fact] => expr`, `[Fact] when ... =>`, `[Test] or [Fact] =>`,
+      // `[Fact] and [...] =>`, `[Fact] is ...`), or C# 12 collection expression
+      // (`[Fact],` / `[Fact]}`) — never a declaration attribute list.
       if (
         nextCodeChar === "=" ||
         nextCodeChar === "," ||
         nextCodeChar === ";" ||
         nextCodeChar === "}" ||
         nextCodeChar === ")" ||
-        nextCodeChar === "]"
+        nextCodeChar === "]" ||
+        CSHARP_LIST_PATTERN_FOLLOWERS.has(nextToken.word)
       ) {
         atDeclStart = false;
         if (declStartLine0 < 0) {
@@ -1512,6 +1642,9 @@ export function findCSharpTestMethodSpans(lines: readonly string[], filePath: st
     if (ch === ")") {
       if (parenDepth > 0) {
         parenDepth -= 1;
+        if (parenDepth === 0 && exprTestSpan === undefined && bracketDepth === 0) {
+          declSawParams = true;
+        }
       }
       i += 1;
       continue;
@@ -1535,7 +1668,9 @@ export function findCSharpTestMethodSpans(lines: readonly string[], filePath: st
       continue;
     }
 
-    // Top-level expression-bodied test method arrow (`=>`).
+    // Top-level expression-bodied test method arrow (`=>`): require a balanced
+    // method parameter list `(...)` before `=>` so C# 11 switch arms never
+    // trigger a test method span; clear stale `declHasTestAttr` on non-method `=>`.
     if (
       ch === "=" &&
       text[i + 1] === ">" &&
@@ -1545,10 +1680,14 @@ export function findCSharpTestMethodSpans(lines: readonly string[], filePath: st
       bracketDepth === 0 &&
       declHasTestAttr
     ) {
-      exprTestSpan = {
-        startLine0: declStartLine0 >= 0 ? declStartLine0 : line0,
-        baseBraceDepth: braceDepth,
-      };
+      if (declSawParams) {
+        exprTestSpan = {
+          startLine0: declStartLine0 >= 0 ? declStartLine0 : line0,
+          baseBraceDepth: braceDepth,
+        };
+      } else {
+        declHasTestAttr = false;
+      }
       atDeclStart = false;
       i += 2;
       continue;
@@ -1755,10 +1894,30 @@ function flattenIncomingCalls(
 
 export function isImportLine(line: string | undefined, languageId?: string): boolean {
   const trimmed = (line ?? "").trim();
-  if (languageId === "csharp") {
-    return isCSharpUsingDirectiveLine(trimmed);
+  if (trimmed.length === 0) {
+    return false;
   }
-  return /^(?:import|from|use)\b/.test(trimmed);
+  switch (languageId) {
+    case "csharp":
+      return isCSharpUsingDirectiveLine(trimmed);
+    case "rust":
+      return /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:use(?:\s+|::)|extern\s+crate\s+)/.test(trimmed);
+    case "typescript":
+    case "typescriptreact":
+    case "javascript":
+    case "javascriptreact":
+      return /^import(?:\s+|\{|[*'"])/.test(trimmed);
+    case "python":
+      return /^(?:import\s+|from(?:\s+[A-Za-z_][\w.]*|\s*\.+(?:[A-Za-z_][\w.]*)?)\s+import(?:\s|\(|\*|\\|$))/.test(
+        trimmed,
+      );
+    case "go":
+      return /^import(?:\s+|\()/.test(trimmed);
+    default:
+      return /^(?:import(?:\s+|\{|[*'"(])|from(?:\s+[A-Za-z_][\w.]*|\s*\.+(?:[A-Za-z_][\w.]*)?)\s+import(?:\s|\(|\*|\\|$)|(?:pub(?:\s*\([^)]*\))?\s+)?(?:use(?:\s+|::)|extern\s+crate\s+))/.test(
+        trimmed,
+      );
+  }
 }
 
 /** Collect workspace-only verbatim usage windows for `cursor` via `src/cli/verbatimWindows.ts`. */
@@ -1821,12 +1980,16 @@ async function collectWorkspaceUsages(
     }
   }
   // Prefer actual call sites over bare import lines when claiming windows and
-  // covered line ranges. For C#, skip `using` / `global using` lines outright
-  // so directive-only files never appear in `--usages`.
+  // covered line ranges, and never let a file's redundant `use`/`import` line
+  // glue onto or steal window slots from real call sites in the same file.
+  // For C#, skip `using` / `global using` lines outright so directive-only
+  // files never appear in `--usages`.
+  const callSiteFiles = new Set(callSites.map((s) => s.file));
+  const fallbackImportSites = importSites.filter((s) => !callSiteFiles.has(s.file));
   const orderedSites =
     languageId === "csharp"
       ? callSites.slice(0, MAX_USAGE_REFERENCES)
-      : [...callSites, ...importSites].slice(0, MAX_USAGE_REFERENCES);
+      : [...callSites, ...fallbackImportSites].slice(0, MAX_USAGE_REFERENCES);
 
   // Defense-in-depth: enforce workspace ownership inside readLines as well.
   const readWorkspaceLines = (filePath: string): readonly string[] | undefined => {
@@ -1929,6 +2092,7 @@ interface DirectCallersSummary {
   unverifiedReason?: string;
   truncated: boolean;
   filteredTestCount: number;
+  activeSiteKeys: Set<string>;
 }
 
 async function collectDirectCallers(
@@ -1951,6 +2115,7 @@ async function collectDirectCallers(
           : "language server does not advertise callHierarchyProvider",
       truncated: false,
       filteredTestCount: 0,
+      activeSiteKeys: new Set<string>(),
     };
   }
 
@@ -1970,6 +2135,7 @@ async function collectDirectCallers(
       unverifiedReason: `prepareCallHierarchy failed: ${prepareError}`,
       truncated: false,
       filteredTestCount: 0,
+      activeSiteKeys: new Set<string>(),
     };
   }
   if (items === undefined || items.length === 0) {
@@ -1980,6 +2146,7 @@ async function collectDirectCallers(
       unverifiedReason: "language server could not place a call-hierarchy item at target cursor",
       truncated: false,
       filteredTestCount: 0,
+      activeSiteKeys: new Set<string>(),
     };
   }
 
@@ -2034,6 +2201,10 @@ async function collectDirectCallers(
     params.languageId,
     lineCache,
   );
+  const activeSiteKeys = new Set<string>();
+  for (const entry of allEntries) {
+    activeSiteKeys.add(`${entry.file}\u0000${entry.line}`);
+  }
 
   let filteredTestCount = 0;
   let population = allEntries;
@@ -2096,6 +2267,104 @@ async function collectDirectCallers(
     ...(unverifiedReason !== undefined ? { unverifiedReason } : {}),
     truncated,
     filteredTestCount,
+    activeSiteKeys,
+  };
+}
+
+interface InactiveCallerOverlay {
+  provenZero: boolean;
+  unverifiedReason?: string;
+  inactiveCfgCandidates?: InactiveCfgCandidate[];
+  inactiveTruncated: boolean;
+}
+
+function applyRustInactiveFeatureHonesty(
+  direct: DirectCallersSummary,
+  params: CallersParams,
+  workspaceRoot: string,
+  file: string,
+  targetDefLine: number,
+  targetSymbol: string,
+  usageContext: number,
+  lineCache: Map<string, readonly string[] | undefined>,
+): InactiveCallerOverlay {
+  let provenZero = direct.provenZero;
+  let unverifiedReason = direct.unverifiedReason;
+  if (params.languageId !== "rust" || params.skipCallers === true) {
+    return {
+      provenZero,
+      ...(unverifiedReason !== undefined ? { unverifiedReason } : {}),
+      inactiveTruncated: false,
+    };
+  }
+
+  const inactiveScan = scanInactiveRustFeatureCandidates({
+    workspaceRoot,
+    projectRoot: params.projectRoot,
+    targetFile: file,
+    targetDefLine0: targetDefLine - 1,
+    targetSymbol,
+    mode: "callers",
+    activeSites: direct.activeSiteKeys,
+    noTests: params.noTests === true,
+    includeWindows: params.usages,
+    contextLines: usageContext,
+    maxWindowBytes: USAGE_WINDOW_MAX_CHARS,
+    lineCache,
+  });
+  const inactiveCfgCandidates = inactiveScan.candidates.length > 0 ? inactiveScan.candidates : undefined;
+  const inactiveTruncated = inactiveScan.truncatedCount > 0;
+  const totalInactive = inactiveScan.candidates.length + inactiveScan.truncatedCount;
+  const candidateFeatures = extractCandidateFeatureNames(inactiveScan.candidates);
+  const allInactiveFeatures = [
+    ...new Set([
+      ...(inactiveScan.targetInactiveGuard?.features ?? []),
+      ...candidateFeatures,
+      ...inactiveScan.truncatedFeatures,
+      ...inactiveScan.filteredTestFeatures,
+    ]),
+  ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const shownLabel = inactiveTruncated
+    ? `${inactiveScan.candidates.length} of ${totalInactive} inactive #[cfg(feature)] candidate(s) (truncated)`
+    : `${inactiveScan.candidates.length} inactive #[cfg(feature)] candidate(s)`;
+
+  if (inactiveScan.targetInactiveGuard !== undefined) {
+    provenZero = false;
+    const guardExpr = inactiveScan.targetInactiveGuard.featureExpr;
+    unverifiedReason =
+      inactiveScan.candidates.length > 0
+        ? `target is gated by inactive #[cfg(${guardExpr})]; found ${shownLabel}`
+        : inactiveScan.filteredTestCount > 0
+          ? `target is gated by inactive #[cfg(${guardExpr})] (${inactiveScan.filteredTestCount} inactive test candidate(s) excluded by --no-tests)`
+          : `target is gated by inactive #[cfg(${guardExpr})] (rust-analyzer indexes default Cargo features only)`;
+  } else if (inactiveScan.candidates.length > 0) {
+    provenZero = false;
+    const featList = allInactiveFeatures.join(", ");
+    const candReason =
+      direct.callers.length === 0
+        ? `0 active callers, but ${shownLabel}: ${featList}`
+        : `${direct.callers.length} active caller(s), plus ${shownLabel}: ${featList}`;
+    unverifiedReason =
+      unverifiedReason !== undefined && !unverifiedReason.includes("inactive #[cfg(feature)]")
+        ? `${unverifiedReason}; ${candReason}`
+        : candReason;
+  } else if (params.noTests === true && inactiveScan.filteredTestCount > 0) {
+    provenZero = false;
+    if (direct.callers.length === 0) {
+      const featList = inactiveScan.filteredTestFeatures.join(", ");
+      const testReason = `0 active callers (${inactiveScan.filteredTestCount} inactive #[cfg(feature)] test candidate(s) excluded by --no-tests: ${featList})`;
+      unverifiedReason = unverifiedReason !== undefined ? `${unverifiedReason}; ${testReason}` : testReason;
+    }
+  } else if (inactiveScan.skippedFiles > 0 && provenZero) {
+    provenZero = false;
+    unverifiedReason = `inactive #[cfg(feature)] scan skipped ${inactiveScan.skippedFiles} large or unreadable Rust file(s)`;
+  }
+
+  return {
+    provenZero,
+    ...(unverifiedReason !== undefined ? { unverifiedReason } : {}),
+    ...(inactiveCfgCandidates !== undefined ? { inactiveCfgCandidates } : {}),
+    inactiveTruncated,
   };
 }
 
@@ -2119,9 +2388,16 @@ export async function callersWithExtractor(
   const lineCache = new Map<string, readonly string[] | undefined>();
 
   // Skip call-hierarchy requests completely when callers are disabled (e.g. `c80 pack --no-callers`).
-  const direct: DirectCallersSummary =
+  const direct =
     params.skipCallers === true
-      ? { callers: [], blastCount: 0, provenZero: false, truncated: false, filteredTestCount: 0 }
+      ? {
+          callers: [],
+          blastCount: 0,
+          provenZero: false,
+          truncated: false,
+          filteredTestCount: 0,
+          activeSiteKeys: new Set<string>(),
+        }
       : await collectDirectCallers(extractor, target.cursor, file, workspaceRoot, params, maxCallers, lineCache);
 
   const usageContext =
@@ -2131,6 +2407,17 @@ export async function callersWithExtractor(
     params.context <= MAX_CONTEXT_LINES
       ? params.context
       : DEFAULT_USAGE_CONTEXT;
+
+  const honesty = applyRustInactiveFeatureHonesty(
+    direct,
+    params,
+    workspaceRoot,
+    file,
+    target.defLine,
+    target.symbol,
+    usageContext,
+    lineCache,
+  );
 
   const usages = params.usages
     ? await collectWorkspaceUsages(
@@ -2166,10 +2453,11 @@ export async function callersWithExtractor(
     languageId: params.languageId,
     callers: direct.callers,
     blastCount: direct.blastCount,
-    provenZero: direct.provenZero,
-    ...(direct.unverifiedReason !== undefined ? { unverifiedReason: direct.unverifiedReason } : {}),
-    truncated: direct.truncated,
+    provenZero: honesty.provenZero,
+    ...(honesty.unverifiedReason !== undefined ? { unverifiedReason: honesty.unverifiedReason } : {}),
+    truncated: direct.truncated || honesty.inactiveTruncated,
     ...(params.noTests === true && direct.filteredTestCount > 0 ? { filteredTestCount: direct.filteredTestCount } : {}),
+    ...(honesty.inactiveCfgCandidates !== undefined ? { inactiveCfgCandidates: honesty.inactiveCfgCandidates } : {}),
     ...(usages !== undefined ? { usages } : {}),
     ...(reach !== undefined ? { reach } : {}),
   };

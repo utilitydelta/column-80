@@ -53,7 +53,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { fileURLToPath } = require("node:url");
 
-const EXPECTED_VERSION = "0.4.0";
+const EXPECTED_VERSION = "0.5.0";
 const DEFAULT_IDLE_MS = 1_800_000;
 const SHELL_CAP_BYTES = 10_240;
 const DEFAULT_OUTLINE_BUDGET = 2_000;
@@ -72,8 +72,8 @@ const LICENSE_PATH = path.join(REPO_ROOT, "LICENSE");
 const ROOT_PKG_JSON_PATH = path.join(REPO_ROOT, "package.json");
 
 const EXPECTED_AGENTS_POINTER_LINES = [
-  "- Before full-file reads, inspect types first with `c80 shape <TypeName...> --lang <lang>` (`--file <path>` or Go `pkg.Type` on collisions), orient with `c80 outline <file...> --exported --depth 1`, batch symbol reads with `c80 body <file>::<sym...> [--with-imports] [--context <n>]`, or pull a function's editing context with `c80 pack <file>::<fn> [--with-imports]`.",
-  "- Before refactoring signatures or tracing callers/fields, run `c80 callers <file>::<symbol> [--no-tests] [--usages] [--reach]` or `c80 refs <file>::<Type>::<field|sym> [--no-tests]` (edit straight from verbatim windows; skip confirmation grep when they succeed; treat 0 results as proven only when `provenZero` is true), and check edits with `c80 verify <file> --remediate`.",
+  "- Before full-file reads, inspect types first with `c80 shape <TypeName...> --lang <lang>` (`--file <path>` or Go `pkg.Type` on collisions), orient with `c80 outline <file...> --exported --depth 1` (keep default budget on large files), batch symbol reads with `c80 body <file>::<sym...> [--with-imports] [--context <n>]`, or pull editing context with `c80 pack <file>::<fn> [--with-imports]`.",
+  "- Before refactoring signatures or tracing callers/fields, run `c80 callers <file>::<sym...> --usages [--context <n>] [--no-tests] [--reach]` or `c80 refs <file>::<Type>::<field|sym...> [--context <n>] [--no-tests]` (edit straight from verbatim windows; skip grep when clean; check `provenZero` & inactive `#[cfg]` warnings), and check edits with `c80 verify <file> --remediate`.",
 ];
 const EXPECTED_AGENTS_POINTER = EXPECTED_AGENTS_POINTER_LINES.join("\n");
 
@@ -2018,8 +2018,9 @@ test("tarball [@utilitydelta/c80@0.3.0]: exact 7 files, zero vscode imports, out
           packNoTestsUnlimited.json.result.callers.entries.every((c) => c.isTest === false)
         );
 
+        // session-v88 Amendment 1: --no-tests --no-callers now warns; use --usages --no-callers for refusal stats check.
         const packConflict = await runC80(
-          ["pack", "src/service.ts::computeTotal", "--no-tests", "--no-callers", "--json"],
+          ["pack", "src/service.ts::computeTotal", "--usages", "--no-callers", "--json"],
           {
             binPath: packagedBin,
             cwd: ws,
@@ -2027,7 +2028,7 @@ test("tarball [@utilitydelta/c80@0.3.0]: exact 7 files, zero vscode imports, out
             envExtra: { C80_AGENT_ID: "coordinator-main" },
           }
         );
-        assert.strictEqual(packConflict.status, 2, "pack --no-tests --no-callers must exit 2");
+        assert.strictEqual(packConflict.status, 2, "pack --usages --no-callers must exit 2");
         recordExpected("coordinator-main");
         assert.strictEqual(packConflict.json.ok, false);
         assert.strictEqual(packConflict.json.error.code, "usage");
@@ -2129,7 +2130,7 @@ test("tarball [@utilitydelta/c80@0.3.0]: exact 7 files, zero vscode imports, out
           s1.totalCalls,
           "okCalls + diagnosticsCalls + errorCalls must partition totalCalls"
         );
-        assert.strictEqual(s1.errorCalls, 1, "expected 1 recorded usage error (pack --no-tests --no-callers)");
+        assert.strictEqual(s1.errorCalls, 1, "expected 1 recorded usage error (pack --usages --no-callers)");
         assert.strictEqual(s1.byErrorCode.usage, 1);
         assert.ok(
           s1.shellTruncatedCalls >= 1,

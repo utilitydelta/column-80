@@ -3341,12 +3341,13 @@ function rawRangeContains(outer: RawRange, inner: RawRange): boolean {
 function collapseTsAssignedNamedFnDuplicates(
   candidates: ReadonlyArray<{ entry: FlattenedCallable; resolved: ResolvedCallableTarget }>,
   lines: readonly string[],
-): ResolvedCallableTarget[] {
+): Array<{ entry: FlattenedCallable; resolved: ResolvedCallableTarget }> {
   if (candidates.length <= 1) {
-    return candidates.map((c) => c.resolved);
+    return [...candidates];
   }
   const dropped = new Set<number>();
   const symbolOverride = new Map<number, string>();
+  const entryOverride = new Map<number, FlattenedCallable>();
   for (let a = 0; a < candidates.length; a++) {
     const outer = candidates[a];
     const lineIdx = outer.resolved.cursor.line;
@@ -3369,19 +3370,23 @@ function collapseTsAssignedNamedFnDuplicates(
           if (!symbolOverride.has(b)) {
             symbolOverride.set(b, outer.resolved.symbol);
           }
+          if (!entryOverride.has(b) && outer.entry.primaryContainers.length < inner.entry.primaryContainers.length) {
+            entryOverride.set(b, { ...inner.entry, primaryContainers: [...outer.entry.primaryContainers] });
+          }
           break;
         }
       }
     }
   }
-  const out: ResolvedCallableTarget[] = [];
+  const out: Array<{ entry: FlattenedCallable; resolved: ResolvedCallableTarget }> = [];
   for (let i = 0; i < candidates.length; i++) {
     if (dropped.has(i)) {
       continue;
     }
     const base = candidates[i].resolved;
     const override = symbolOverride.get(i);
-    out.push(override !== undefined ? { ...base, symbol: override } : base);
+    const entry = entryOverride.get(i) ?? candidates[i].entry;
+    out.push({ entry, resolved: override !== undefined ? { ...base, symbol: override } : base });
   }
   return out;
 }
@@ -3495,7 +3500,7 @@ export async function resolveCallableTarget(
       const exactLinePairs = pairedAll.filter((p) => p.resolved.defLine === spec.line);
       const exactLine =
         isTsLikeLanguage(languageId) && exactLinePairs.length > 1
-          ? collapseTsAssignedNamedFnDuplicates(exactLinePairs, lines).map((r) => ({ resolved: r, label: undefined }))
+          ? collapseTsAssignedNamedFnDuplicates(exactLinePairs, lines).map((p) => ({ resolved: p.resolved, label: undefined }))
           : exactLinePairs.map((p) => ({
               resolved: p.resolved,
               label: languageId === "csharp" ? p.entry.signatureLabel : undefined,
@@ -3621,6 +3626,9 @@ export async function resolveCallableTarget(
     }
   }
   let uniquePairs = [...dedup.values()];
+  if (isTsLikeLanguage(languageId) && uniquePairs.length > 1) {
+    uniquePairs = collapseTsAssignedNamedFnDuplicates(uniquePairs, lines);
+  }
   if (
     languageId === "csharp" &&
     csQuery !== undefined &&
@@ -3633,13 +3641,18 @@ export async function resolveCallableTarget(
       uniquePairs = nonGeneric;
     }
   }
-  const unique =
-    isTsLikeLanguage(languageId) && uniquePairs.length > 1
-      ? collapseTsAssignedNamedFnDuplicates(uniquePairs, lines).map((r) => ({ resolved: r, label: undefined }))
-      : uniquePairs.map((p) => ({
-          resolved: p.resolved,
-          label: languageId === "csharp" ? p.entry.signatureLabel : undefined,
-        }));
+  // On bare queries, prefer top-level declarations over nested methods (matching
+  // `resolveAnySymbolTarget`), while keeping member-vs-member collisions ambiguous.
+  if (uniquePairs.length > 1 && parsed.containers.length === 0) {
+    const topLevel = uniquePairs.filter((p) => p.entry.primaryContainers.length === 0);
+    if (topLevel.length > 0 && topLevel.length < uniquePairs.length) {
+      uniquePairs = topLevel;
+    }
+  }
+  const unique = uniquePairs.map((p) => ({
+    resolved: p.resolved,
+    label: languageId === "csharp" ? p.entry.signatureLabel : undefined,
+  }));
   if (unique.length === 0) {
     return {
       status: "not-found",
@@ -3675,6 +3688,9 @@ export type OutlineSymbolKind =
   | "constant"
   | "variable"
   | "field"
+  | "reexport"
+  | "import"
+  | "macro"
   | "other";
 
 export interface ResolvedSymbolTarget {
@@ -4153,18 +4169,86 @@ export function stripLeadingTsDecorators(line: string): string {
   return line.slice(i).trimStart();
 }
 
+const TS_MULTILINE_IMPORT_OR_EXPORT_OPEN_RE =
+  /^(?:export\s+(?:type\s+)?\{|import\s+(?:type\s+)?(?:[A-Za-z_$][\w$]*\s*,\s*)?\{)/;
+
+/** Slice `line` to the statement containing `col0` by discarding everything up
+ *  to and including the last `;` outside strings, comments, and Rust char
+ *  literals before `col0`. Returns `line` unchanged when no `;` precedes `col0`. */
+export function statementSliceAtCol(
+  line: string | undefined,
+  col0: number | undefined,
+  languageId?: string,
+): string | undefined {
+  if (line === undefined || col0 === undefined || col0 <= 0) {
+    return line;
+  }
+  const bound = Math.min(col0, line.length);
+  let lastSemi = -1;
+  let quote: string | undefined;
+  for (let i = 0; i < bound; i++) {
+    const ch = line[i];
+    if (quote !== undefined) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === "/" && line[i + 1] === "/") {
+      break;
+    }
+    if (ch === "/" && line[i + 1] === "*") {
+      const close = line.indexOf("*/", i + 2);
+      if (close < 0) {
+        break;
+      }
+      i = close + 1;
+      continue;
+    }
+    if (ch === "'" && languageId === "rust") {
+      const charMatch = RUST_CHAR_LITERAL_RE.exec(line.slice(i, i + 16));
+      if (charMatch !== null) {
+        i += charMatch[0].length - 1;
+        continue;
+      }
+      // Rust lifetime / label tick (`'a`, `'static`): not a quoted literal.
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ";") {
+      lastSemi = i;
+    }
+  }
+  return lastSemi >= 0 ? line.slice(lastSemi + 1) : line;
+}
+
 /** True when a symbol node sits on an import statement or inside a single- or
- *  multi-line TS/JS `export { ... }` / `export type { ... }` / `export *` clause. */
+ *  multi-line TS/JS `import { ... }` / `export { ... }` / `export type { ... }` / `export *` clause. */
 export function isImportOrReexportNode(
   lines: readonly string[],
   defLine0: number,
   startLine0: number,
   languageId?: string,
+  defChar0?: number,
+  startChar0?: number,
 ): boolean {
-  if (isImportDeclarationLine(lines[defLine0], languageId) || isImportDeclarationLine(lines[startLine0], languageId)) {
+  const defSlice = statementSliceAtCol(lines[defLine0], defChar0, languageId);
+  const startSlice = statementSliceAtCol(lines[startLine0], startChar0, languageId);
+  if (isImportDeclarationLine(defSlice, languageId) || isImportDeclarationLine(startSlice, languageId)) {
     return true;
   }
   if (isTsLikeLanguage(languageId)) {
+    const matchesOpener = (cleanedLine: string): boolean => {
+      const tail = (statementSliceAtCol(cleanedLine, cleanedLine.length, languageId) ?? cleanedLine).trim();
+      return TS_MULTILINE_IMPORT_OR_EXPORT_OPEN_RE.test(tail) && !tail.includes("}");
+    };
     const cleanedDef = stripTsInlineComments(lines[defLine0] ?? "").trim();
     if (TS_EXPORT_SPECIFIER_LINE_RE.test(cleanedDef) || TS_EXPORT_CLOSING_SPECIFIER_LINE_RE.test(cleanedDef)) {
       let inBlockComment = false;
@@ -4189,7 +4273,7 @@ export function isImportOrReexportNode(
             inBlockComment = true;
             continue;
           }
-          if (/^export\s+(?:type\s+)?\{/.test(beforeOpen) && !beforeOpen.includes("}")) {
+          if (matchesOpener(beforeOpen)) {
             return true;
           }
           if (TS_EXPORT_SPECIFIER_LINE_RE.test(beforeOpen)) {
@@ -4213,11 +4297,11 @@ export function isImportOrReexportNode(
           inBlockComment = true;
           continue;
         }
-        if (/^export\s+(?:type\s+)?\{/.test(prev) && !prev.includes("}")) {
+        if (matchesOpener(prev)) {
           return true;
         }
         // Only interior specifier lines (never a closing `}`) may bridge upward,
-        // preventing the scan from crossing a previously closed export block.
+        // preventing the scan from crossing a previously closed import/export block.
         if (TS_EXPORT_SPECIFIER_LINE_RE.test(prev)) {
           continue;
         }
@@ -5749,7 +5833,9 @@ function flattenAnySymbols(
     const clampedEnd = Math.min(maxLineIdx, Math.max(clampedStart, effEndLine0));
     const defLine0 = Math.min(clampedEnd, Math.max(clampedStart, cursor.line));
 
-    if (isImportOrReexportNode(lines, defLine0, clampedStart, languageId)) {
+    const defChar0 = cursor.line === defLine0 ? cursor.character : undefined;
+    const startChar0 = range.start.line === clampedStart ? range.start.character : undefined;
+    if (isImportOrReexportNode(lines, defLine0, clampedStart, languageId, defChar0, startChar0)) {
       continue;
     }
 

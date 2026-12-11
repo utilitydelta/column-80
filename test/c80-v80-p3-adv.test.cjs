@@ -471,10 +471,10 @@ test("P3-F6: c80 status and c80 stop reject unsupported --lang option with exit 
 });
 
 // ---------------------------------------------------------------------------
-// P3-F7: src/cli/commands/shape.ts returns unsupported-language for --lang bogus
+// P3-F7 (superseded by session-v88 Amendment 1): unified parseLanguageFlag returns 'usage' for --lang bogus
 // ---------------------------------------------------------------------------
 
-test("P3-F7: c80 shape --lang bogus returns error.code='unsupported-language'", () => {
+test("P3-F7: c80 shape --lang bogus returns error.code='usage'", () => {
   const csDir = mkTmpDir("c80p3adv-cs-");
   initGitRepo(csDir);
   fs.writeFileSync(path.join(csDir, "App.csproj"), '<Project Sdk="Microsoft.NET.Sdk"></Project>\n');
@@ -486,8 +486,8 @@ test("P3-F7: c80 shape --lang bogus returns error.code='unsupported-language'", 
     assert.strictEqual(bogusLang.status, 2);
     assert.strictEqual(
       bogusLang.json?.error?.code,
-      "unsupported-language",
-      `--lang bogus must return unsupported-language, got ${JSON.stringify(bogusLang.json?.error)}`,
+      "usage",
+      `--lang bogus must return usage, got ${JSON.stringify(bogusLang.json?.error)}`,
     );
   } finally {
     stopDaemon(rt, csDir);

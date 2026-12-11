@@ -8,10 +8,10 @@
  */
 
 import type { ShapeResult } from "./shapeCore";
-import type { CallerEntry, CallersResult, ReachEntry, UsageWindowEntry } from "./callersCore";
+import type { CallerEntry, CallersResult, InactiveCfgCandidate, ReachEntry, UsageWindowEntry } from "./callersCore";
 import type { RefEntry, RefsResult } from "./refsCore";
 import type { OutlineCompaction, OutlineCompactionStage, OutlineResult, OutlineSymbol, OutlineSymbolKind } from "./outlineCore";
-import type { BodyResult, BodyVariant } from "./bodyCore";
+import type { BodyReexportOrigin, BodyResult, BodyTruncationCause, BodyVariant } from "./bodyCore";
 import type { ImportsSlice } from "./importsSlice";
 import type { PackCallersSummary, PackDroppedItem, PackResult } from "./packCore";
 import type {
@@ -27,11 +27,14 @@ import type {
 
 export type {
   ActorStatBucket,
+  BodyReexportOrigin,
   BodyResult,
+  BodyTruncationCause,
   BodyVariant,
   CallerEntry,
   CallersResult,
   ImportsSlice,
+  InactiveCfgCandidate,
   OutlineCompaction,
   OutlineCompactionStage,
   OutlineResult,
@@ -75,6 +78,8 @@ export interface BatchBodyItem {
 export interface BatchBodyResult {
   batch: true;
   results: BatchBodyItem[];
+  truncated?: boolean;
+  omittedCount?: number;
 }
 
 export interface BatchShapeItem {
@@ -87,6 +92,30 @@ export interface BatchShapeItem {
 export interface BatchShapeResult {
   batch: true;
   results: BatchShapeItem[];
+}
+
+export interface BatchCallersItem {
+  target: string;
+  ok: boolean;
+  result?: CallersResult;
+  error?: CliError;
+}
+
+export interface BatchCallersResult {
+  batch: true;
+  results: BatchCallersItem[];
+}
+
+export interface BatchRefsItem {
+  target: string;
+  ok: boolean;
+  result?: RefsResult;
+  error?: CliError;
+}
+
+export interface BatchRefsResult {
+  batch: true;
+  results: BatchRefsItem[];
 }
 
 export type CliCommand =

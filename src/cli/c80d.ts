@@ -12,13 +12,13 @@ import { randomUUID } from "crypto";
 import { StringDecoder } from "string_decoder";
 import { fileURLToPath, pathToFileURL } from "url";
 import { canonicalRoot, lockPathFor, socketPathFor } from "./paths";
-import { languagesAtRoot, projectRootForFile, ProjectPool } from "./projectPool";
+import { languagesAtRoot, projectRootForFile, projectRootForLanguage, ProjectPool } from "./projectPool";
 import { DiskSync } from "./diskSync";
 import { languageForFile } from "./language";
 import type { CallableSpec } from "./addressing";
 import { DEFAULT_MAX_CALLERS, isInsideWorkspace } from "./callersCore";
 import { DEFAULT_REFS_BUDGET, DEFAULT_REFS_CONTEXT, DEFAULT_REFS_MAX } from "./refsCore";
-import { DEFAULT_SHAPE_BUDGET } from "./shapeCore";
+import { DEFAULT_SHAPE_BATCH_BUDGET, DEFAULT_SHAPE_BUDGET, type ShapeResult } from "./shapeCore";
 import {
   DEFAULT_OUTLINE_BUDGET,
   DEFAULT_OUTLINE_DEPTH,
@@ -27,6 +27,7 @@ import {
   type OutlineResult,
 } from "./outlineCore";
 import {
+  DEFAULT_BODY_BUDGET,
   DEFAULT_BODY_MAX_LINES,
   bodyWithExtractor,
 } from "./bodyCore";
@@ -376,9 +377,21 @@ function warmTargets(params: Record<string, unknown>): WarmTarget[] {
     return [{ projectRoot, languageId }];
   }
   if (languageId !== undefined) {
-    return languagesAtRoot(repoRoot)
-      .filter((entry) => entry.languageId === languageId)
+    const wantedKind =
+      languageId === "typescriptreact" || languageId === "javascript" || languageId === "javascriptreact"
+        ? "typescript"
+        : languageId;
+    const matched = languagesAtRoot(repoRoot)
+      .filter((entry) => entry.languageId === wantedKind)
       .map((entry) => ({ projectRoot: projectRoot ?? entry.projectRoot, languageId }));
+    if (matched.length > 0) {
+      return matched;
+    }
+    const fallbackRoot = projectRootForLanguage(repoRoot, languageId);
+    if (fallbackRoot !== undefined) {
+      return [{ projectRoot: canonicalRoot(fallbackRoot), languageId }];
+    }
+    return [];
   }
   return languagesAtRoot(repoRoot);
 }
@@ -703,7 +716,14 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           ? canonicalRoot(path.isAbsolute(params.targetFile) ? params.targetFile : path.resolve(repoRoot, params.targetFile))
           : undefined;
       const targetUri = targetFile !== undefined ? pathToFileURL(targetFile).href : undefined;
-      const budget = typeof params.budget === "number" ? params.budget : DEFAULT_SHAPE_BUDGET;
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const budgetSpecified = params.budgetSpecified !== false;
+      const rawBudget =
+        typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+          ? params.budget
+          : DEFAULT_SHAPE_BATCH_BUDGET;
+      const batchBudget = budgetSpecified ? rawBudget : DEFAULT_SHAPE_BATCH_BUDGET;
+      const maxBatchBytes = !budgetSpecified ? 10_000 : batchBudget > 0 ? batchBudget * 4 : 0;
       if (targetUri !== undefined) {
         await ensureOpenAndSync(projectRoot, languageId, [targetUri]);
       } else {
@@ -735,84 +755,147 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         | { typeName: string; status: "error"; message: string; errorCode?: string };
       const unopenedCollaborators = new Set<string>();
       const retryIndices = new Set<number>();
-      const items = await pool.withRead(projectRoot, languageId, async (handle) => {
-        if (handle.shape === undefined) {
-          throw new Error(`no shape pipeline for ${languageId}`);
-        }
-        const results: ShapeBatchReplyItem[] = [];
-        for (let i = 0; i < typeNames.length; i++) {
-          const typeName = typeNames[i];
-          const onUnopened =
-            languageId === "csharp"
-              ? (uri: string) => {
-                  unopenedCollaborators.add(uri);
-                  retryIndices.add(i);
-                }
-              : undefined;
-          try {
-            const outcome = await handle.shape(
-              {
-                typeName,
-                languageId,
-                budget,
-                ...(targetFile !== undefined ? { targetFile } : {}),
-                projectRoot,
-              },
-              onUnopened,
-            );
-            if (outcome.status === "ok") {
-              results.push({ typeName, status: "ok", shape: outcome.shape });
-            } else if (outcome.status === "ambiguous") {
-              results.push({ typeName, status: "ambiguous", candidates: outcome.candidates });
-            } else {
-              results.push({ typeName, status: "not-found" });
-            }
-          } catch (err) {
-            const errorCode = errorCodeOf(err);
-            results.push({
-              typeName,
-              status: "error",
-              message: err instanceof Error ? err.message : String(err),
-              ...(errorCode !== undefined ? { errorCode } : {}),
-            });
-          }
-        }
-        return results;
-      });
-      if (languageId === "csharp" && unopenedCollaborators.size > 0 && retryIndices.size > 0) {
-        await ensureOpenAndSync(projectRoot, languageId, [...unopenedCollaborators]);
+      const runBatchPass = async (collectUnopened: boolean): Promise<ShapeBatchReplyItem[]> =>
         await pool.withRead(projectRoot, languageId, async (handle) => {
           if (handle.shape === undefined) {
             throw new Error(`no shape pipeline for ${languageId}`);
           }
-          for (const i of retryIndices) {
+          const results: ShapeBatchReplyItem[] = [];
+          const seenTransitive = new Set<string>();
+          const SEPARATOR_BYTES = 5; // "\n---\n"
+          const displayRelPath = (absPath: string): string => {
+            if (!path.isAbsolute(absPath)) {
+              return absPath;
+            }
+            const realFile = canonicalRoot(absPath);
+            const realRoot = canonicalRoot(workspaceRoot);
+            if (isInsideWorkspace(realFile, realRoot)) {
+              const rel = path.relative(realRoot, realFile);
+              if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+                return rel.split(path.sep).join("/");
+              }
+            }
+            return realFile;
+          };
+          const measureShapeParts = (shape: ShapeResult): { totalBytes: number; overheadBytes: number } => {
+            const shownFile = shape.definedIn !== undefined ? displayRelPath(shape.definedIn) : undefined;
+            const location =
+              shownFile !== undefined
+                ? shape.definedLine !== undefined
+                  ? `${shownFile}:${shape.definedLine}`
+                  : shownFile
+                : "?";
+            const blockTrimmed = shape.block.trimEnd();
+            const parts = [
+              `${shape.typeName} (${shape.languageId}) in ${location}`,
+              ...(shape.importLine !== undefined ? [`import: ${shape.importLine}`] : []),
+              ...(blockTrimmed.length > 0 ? [blockTrimmed] : []),
+            ];
+            const totalBytes = Buffer.byteLength(parts.join("\n"), "utf8");
+            const blockBytes = Buffer.byteLength(blockTrimmed, "utf8");
+            return { totalBytes, overheadBytes: Math.max(0, totalBytes - blockBytes) };
+          };
+          let remainingBytes = maxBatchBytes;
+          let observedOverheadSum = 0;
+          let observedOkCount = 0;
+
+          for (let i = 0; i < typeNames.length; i++) {
             const typeName = typeNames[i];
+            const remainingItems = typeNames.length - i;
+            const sepCost = i > 0 ? SEPARATOR_BYTES : 0;
+            const estOverheadPerItem =
+              observedOkCount > 0
+                ? Math.ceil(observedOverheadSum / observedOkCount)
+                : Math.min(80, Math.floor(maxBatchBytes / Math.max(2, remainingItems * 2)));
+            const remainingSeps = remainingItems - (i === 0 ? 1 : 0);
+            const reserveBytes = remainingItems * estOverheadPerItem + remainingSeps * SEPARATOR_BYTES;
+            const availBlockBytes = Math.max(0, remainingBytes - reserveBytes);
+            const fairBudget = Math.floor(availBlockBytes / remainingItems / 4);
+            let itemBudget: number;
+            if (maxBatchBytes === 0) {
+              itemBudget = 0;
+            } else if (i === 0) {
+              itemBudget = Math.max(1, Math.min(Math.floor(maxBatchBytes / 4), Math.max(fairBudget, 64)));
+            } else if (remainingBytes > estOverheadPerItem + sepCost) {
+              itemBudget = Math.max(1, Math.min(Math.floor(remainingBytes / 4), Math.max(fairBudget, 48)));
+            } else {
+              itemBudget = Math.max(1, fairBudget);
+            }
+            const onUnopened =
+              collectUnopened && languageId === "csharp"
+                ? (uri: string) => {
+                    unopenedCollaborators.add(uri);
+                    retryIndices.add(i);
+                  }
+                : undefined;
             try {
-              const outcome = await handle.shape({
-                typeName,
-                languageId,
-                budget,
-                ...(targetFile !== undefined ? { targetFile } : {}),
-                projectRoot,
-              });
+              const outcome = await handle.shape(
+                {
+                  typeName,
+                  languageId,
+                  budget: itemBudget,
+                  ...(maxBatchBytes > 0 ? { batchSlot: true } : {}),
+                  ...(seenTransitive.size > 0 ? { seenTransitive: [...seenTransitive] } : {}),
+                  ...(targetFile !== undefined ? { targetFile } : {}),
+                  projectRoot,
+                },
+                onUnopened,
+              );
               if (outcome.status === "ok") {
-                items[i] = { typeName, status: "ok", shape: outcome.shape };
+                results.push({ typeName, status: "ok", shape: outcome.shape });
+                if (Array.isArray(outcome.emittedDefKeys)) {
+                  for (const key of outcome.emittedDefKeys) {
+                    seenTransitive.add(key);
+                  }
+                }
+                if (maxBatchBytes > 0) {
+                  const measured = measureShapeParts(outcome.shape);
+                  observedOverheadSum += measured.overheadBytes;
+                  observedOkCount += 1;
+                  remainingBytes = Math.max(0, remainingBytes - (sepCost + measured.totalBytes));
+                }
               } else if (outcome.status === "ambiguous") {
-                items[i] = { typeName, status: "ambiguous", candidates: outcome.candidates };
+                results.push({ typeName, status: "ambiguous", candidates: outcome.candidates });
+                if (maxBatchBytes > 0) {
+                  const estErr =
+                    Buffer.byteLength(
+                      `${typeName}: ambiguous-symbol: multiple ${languageId} declarations named ${typeName} found`,
+                      "utf8",
+                    ) + 40;
+                  remainingBytes = Math.max(0, remainingBytes - (sepCost + estErr));
+                }
               } else {
-                items[i] = { typeName, status: "not-found" };
+                results.push({ typeName, status: "not-found" });
+                if (maxBatchBytes > 0) {
+                  const estErr = Buffer.byteLength(
+                    `${typeName}: not-found: no ${languageId} type named ${typeName} resolved from ${projectRoot}`,
+                    "utf8",
+                  );
+                  remainingBytes = Math.max(0, remainingBytes - (sepCost + estErr));
+                }
               }
             } catch (err) {
               const errorCode = errorCodeOf(err);
-              items[i] = {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              results.push({
                 typeName,
                 status: "error",
-                message: err instanceof Error ? err.message : String(err),
+                message: errMsg,
                 ...(errorCode !== undefined ? { errorCode } : {}),
-              };
+              });
+              if (maxBatchBytes > 0) {
+                const estErr = Buffer.byteLength(`${typeName}: daemon-error: ${errMsg}`, "utf8");
+                remainingBytes = Math.max(0, remainingBytes - (sepCost + estErr));
+              }
             }
           }
+          return results;
         });
+
+      let items = await runBatchPass(true);
+      if (languageId === "csharp" && unopenedCollaborators.size > 0 && retryIndices.size > 0) {
+        await ensureOpenAndSync(projectRoot, languageId, [...unopenedCollaborators]);
+        items = await runBatchPass(false);
       }
       return { items };
     }
@@ -876,6 +959,201 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         });
       });
     }
+    case "callersBatch": {
+      const rawItems = Array.isArray(params.items) ? params.items : [];
+      if (rawItems.length === 0) {
+        throw new Error("callersBatch needs non-empty items");
+      }
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const usages = params.usages === true;
+      const callersContext =
+        typeof params.context === "number" &&
+        Number.isInteger(params.context) &&
+        params.context >= MIN_CONTEXT_LINES &&
+        params.context <= MAX_CONTEXT_LINES
+          ? params.context
+          : undefined;
+      const reach = params.reach === true;
+      const noTests = params.noTests === true;
+      const maxCallers =
+        typeof params.maxCallers === "number" && Number.isInteger(params.maxCallers) && params.maxCallers >= 1
+          ? params.maxCallers
+          : DEFAULT_MAX_CALLERS;
+
+      type CallersBatchReplyItem =
+        | { target: string; status: "ok"; result: unknown }
+        | { target: string; status: "not-found"; message: string }
+        | { target: string; status: "ambiguous"; candidates: unknown[]; message: string }
+        | { target: string; status: "unsupported-language"; message: string }
+        | { target: string; status: "warming"; languageId: string; projectRoot: string; message: string }
+        | { target: string; status: "error"; message: string; errorCode?: string };
+
+      const results = new Array<CallersBatchReplyItem>(rawItems.length);
+      interface GroupedCallersItem {
+        index: number;
+        targetRaw: string;
+        file: string;
+        uri: string;
+        languageId: string;
+        projectRoot: string;
+        spec: CallableSpec;
+      }
+      const groups = new Map<string, GroupedCallersItem[]>();
+
+      for (let i = 0; i < rawItems.length; i++) {
+        const entry = (rawItems[i] ?? {}) as Record<string, unknown>;
+        const targetRaw = typeof entry.targetRaw === "string" ? entry.targetRaw : "";
+        const rawPath = typeof entry.file === "string" ? entry.file : "";
+        if (rawPath === "" || !isValidCallableSpec(entry.target)) {
+          results[i] = {
+            target: targetRaw,
+            status: "error",
+            message: `invalid callers batch item for '${targetRaw}'`,
+          };
+          continue;
+        }
+        const file = canonicalRoot(path.isAbsolute(rawPath) ? rawPath : path.resolve(repoRoot, rawPath));
+        let isFile = false;
+        try {
+          isFile = fs.statSync(file).isFile();
+        } catch {
+          isFile = false;
+        }
+        if (!isFile) {
+          results[i] = { target: targetRaw, status: "not-found", message: `file not found: ${rawPath}` };
+          continue;
+        }
+        const languageId =
+          typeof entry.languageId === "string" && entry.languageId.length > 0
+            ? entry.languageId
+            : (languageForFile(file) ?? "");
+        if (languageId === "" || !SYMBOL_LANGUAGES.has(languageId)) {
+          results[i] = {
+            target: targetRaw,
+            status: "unsupported-language",
+            message: `no callers extractor handles ${path.extname(file) || "this file type"}`,
+          };
+          continue;
+        }
+        const projectRoot =
+          resolveProjectRootParam(entry.projectRoot) ??
+          canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot);
+        const key = `${languageId}\u0000${projectRoot}`;
+        let group = groups.get(key);
+        if (group === undefined) {
+          group = [];
+          groups.set(key, group);
+        }
+        group.push({
+          index: i,
+          targetRaw,
+          file,
+          uri: pathToFileURL(file).href,
+          languageId,
+          projectRoot,
+          spec: entry.target,
+        });
+      }
+
+      for (const group of groups.values()) {
+        const { projectRoot, languageId } = group[0];
+        let ready: boolean;
+        try {
+          ready = await ensureReady(params, projectRoot, languageId);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const errorCode = errorCodeOf(err);
+          for (const item of group) {
+            results[item.index] = {
+              target: item.targetRaw,
+              status: "error",
+              message,
+              ...(errorCode !== undefined ? { errorCode } : {}),
+            };
+          }
+          continue;
+        }
+        if (!ready) {
+          for (const item of group) {
+            results[item.index] = {
+              target: item.targetRaw,
+              status: "warming",
+              languageId,
+              projectRoot,
+              message: `the ${languageId} extractor is still warming; retry, or allow --wait-ready`,
+            };
+          }
+          continue;
+        }
+        try {
+          await ensureOpenAndSync(
+            projectRoot,
+            languageId,
+            group.map((item) => item.uri),
+          );
+          await pool.withRead(projectRoot, languageId, async (handle) => {
+            if (handle.callers === undefined) {
+              throw new Error(`no callers pipeline for ${languageId}`);
+            }
+            for (const item of group) {
+              try {
+                const outcome = await handle.callers({
+                  file: item.file,
+                  languageId: item.languageId,
+                  projectRoot: item.projectRoot,
+                  workspaceRoot,
+                  target: item.spec,
+                  usages,
+                  ...(callersContext !== undefined ? { context: callersContext } : {}),
+                  reach,
+                  noTests,
+                  maxCallers,
+                });
+                if (outcome.status === "ok") {
+                  results[item.index] = { target: item.targetRaw, status: "ok", result: outcome.result };
+                } else if (outcome.status === "ambiguous") {
+                  results[item.index] = {
+                    target: item.targetRaw,
+                    status: "ambiguous",
+                    candidates: outcome.candidates,
+                    message: outcome.message,
+                  };
+                } else {
+                  results[item.index] = {
+                    target: item.targetRaw,
+                    status: "not-found",
+                    message: outcome.message,
+                  };
+                }
+              } catch (err) {
+                const errorCode = errorCodeOf(err);
+                results[item.index] = {
+                  target: item.targetRaw,
+                  status: "error",
+                  message: err instanceof Error ? err.message : String(err),
+                  ...(errorCode !== undefined ? { errorCode } : {}),
+                };
+              }
+            }
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const errorCode = errorCodeOf(err);
+          for (const item of group) {
+            if (results[item.index] === undefined) {
+              results[item.index] = {
+                target: item.targetRaw,
+                status: "error",
+                message,
+                ...(errorCode !== undefined ? { errorCode } : {}),
+              };
+            }
+          }
+        }
+      }
+
+      return { items: results };
+    }
     case "refs": {
       const rawFile = typeof params.file === "string" ? params.file : "";
       const file =
@@ -929,6 +1207,202 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           budget,
         });
       });
+    }
+    case "refsBatch": {
+      const rawItems = Array.isArray(params.items) ? params.items : [];
+      if (rawItems.length === 0) {
+        throw new Error("refsBatch needs non-empty items");
+      }
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const noTests = params.noTests === true;
+      const refsContext =
+        typeof params.context === "number" &&
+        Number.isInteger(params.context) &&
+        params.context >= MIN_CONTEXT_LINES &&
+        params.context <= MAX_CONTEXT_LINES
+          ? params.context
+          : DEFAULT_REFS_CONTEXT;
+      const maxRefs =
+        typeof params.maxRefs === "number" && Number.isInteger(params.maxRefs) && params.maxRefs >= 1
+          ? params.maxRefs
+          : DEFAULT_REFS_MAX;
+      const budget =
+        typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+          ? params.budget
+          : DEFAULT_REFS_BUDGET;
+
+      type RefsBatchReplyItem =
+        | { target: string; status: "ok"; result: unknown }
+        | { target: string; status: "not-found"; message: string }
+        | { target: string; status: "ambiguous"; candidates: unknown[]; message: string }
+        | { target: string; status: "unsupported-language"; message: string }
+        | { target: string; status: "warming"; languageId: string; projectRoot: string; message: string }
+        | { target: string; status: "error"; message: string; errorCode?: string };
+
+      const results = new Array<RefsBatchReplyItem>(rawItems.length);
+      interface GroupedRefsItem {
+        index: number;
+        targetRaw: string;
+        file: string;
+        uri: string;
+        languageId: string;
+        projectRoot: string;
+        spec: CallableSpec;
+      }
+      const groups = new Map<string, GroupedRefsItem[]>();
+
+      for (let i = 0; i < rawItems.length; i++) {
+        const entry = (rawItems[i] ?? {}) as Record<string, unknown>;
+        const targetRaw = typeof entry.targetRaw === "string" ? entry.targetRaw : "";
+        const rawPath = typeof entry.file === "string" ? entry.file : "";
+        if (rawPath === "" || !isValidCallableSpec(entry.target)) {
+          results[i] = {
+            target: targetRaw,
+            status: "error",
+            message: `invalid refs batch item for '${targetRaw}'`,
+          };
+          continue;
+        }
+        const file = canonicalRoot(path.isAbsolute(rawPath) ? rawPath : path.resolve(repoRoot, rawPath));
+        let isFile = false;
+        try {
+          isFile = fs.statSync(file).isFile();
+        } catch {
+          isFile = false;
+        }
+        if (!isFile) {
+          results[i] = { target: targetRaw, status: "not-found", message: `file not found: ${rawPath}` };
+          continue;
+        }
+        const languageId =
+          typeof entry.languageId === "string" && entry.languageId.length > 0
+            ? entry.languageId
+            : (languageForFile(file) ?? "");
+        if (languageId === "" || !SYMBOL_LANGUAGES.has(languageId)) {
+          results[i] = {
+            target: targetRaw,
+            status: "unsupported-language",
+            message: `no refs extractor handles ${path.extname(file) || "this file type"}`,
+          };
+          continue;
+        }
+        const projectRoot =
+          resolveProjectRootParam(entry.projectRoot) ??
+          canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot);
+        const key = `${languageId}\u0000${projectRoot}`;
+        let group = groups.get(key);
+        if (group === undefined) {
+          group = [];
+          groups.set(key, group);
+        }
+        group.push({
+          index: i,
+          targetRaw,
+          file,
+          uri: pathToFileURL(file).href,
+          languageId,
+          projectRoot,
+          spec: entry.target,
+        });
+      }
+
+      for (const group of groups.values()) {
+        const { projectRoot, languageId } = group[0];
+        let ready: boolean;
+        try {
+          ready = await ensureReady(params, projectRoot, languageId);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const errorCode = errorCodeOf(err);
+          for (const item of group) {
+            results[item.index] = {
+              target: item.targetRaw,
+              status: "error",
+              message,
+              ...(errorCode !== undefined ? { errorCode } : {}),
+            };
+          }
+          continue;
+        }
+        if (!ready) {
+          for (const item of group) {
+            results[item.index] = {
+              target: item.targetRaw,
+              status: "warming",
+              languageId,
+              projectRoot,
+              message: `the ${languageId} extractor is still warming; retry, or allow --wait-ready`,
+            };
+          }
+          continue;
+        }
+        try {
+          await ensureOpenAndSync(
+            projectRoot,
+            languageId,
+            group.map((item) => item.uri),
+          );
+          await pool.withRead(projectRoot, languageId, async (handle) => {
+            if (handle.refs === undefined) {
+              throw new Error(`no refs pipeline for ${languageId}`);
+            }
+            for (const item of group) {
+              try {
+                const outcome = await handle.refs({
+                  file: item.file,
+                  languageId: item.languageId,
+                  projectRoot: item.projectRoot,
+                  workspaceRoot,
+                  target: item.spec,
+                  noTests,
+                  context: refsContext,
+                  maxRefs,
+                  budget,
+                });
+                if (outcome.status === "ok") {
+                  results[item.index] = { target: item.targetRaw, status: "ok", result: outcome.result };
+                } else if (outcome.status === "ambiguous") {
+                  results[item.index] = {
+                    target: item.targetRaw,
+                    status: "ambiguous",
+                    candidates: outcome.candidates,
+                    message: outcome.message,
+                  };
+                } else {
+                  results[item.index] = {
+                    target: item.targetRaw,
+                    status: "not-found",
+                    message: outcome.message,
+                  };
+                }
+              } catch (err) {
+                const errorCode = errorCodeOf(err);
+                results[item.index] = {
+                  target: item.targetRaw,
+                  status: "error",
+                  message: err instanceof Error ? err.message : String(err),
+                  ...(errorCode !== undefined ? { errorCode } : {}),
+                };
+              }
+            }
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const errorCode = errorCodeOf(err);
+          for (const item of group) {
+            if (results[item.index] === undefined) {
+              results[item.index] = {
+                target: item.targetRaw,
+                status: "error",
+                message,
+                ...(errorCode !== undefined ? { errorCode } : {}),
+              };
+            }
+          }
+        }
+      }
+
+      return { items: results };
     }
     case "outline": {
       const rawFile = typeof params.file === "string" ? params.file : "";
@@ -1231,6 +1705,12 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           ? params.context
           : 0;
       const withImports = params.withImports === true;
+      const budget =
+        typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+          ? params.budget
+          : DEFAULT_BODY_BUDGET;
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const raw = params.raw === true;
       return await pool.withRead(projectRoot, languageId, async (handle) =>
         bodyWithExtractor(handle, {
           file,
@@ -1240,6 +1720,9 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           maxLines,
           context,
           withImports,
+          budget,
+          workspaceRoot,
+          raw,
         }),
       );
     }

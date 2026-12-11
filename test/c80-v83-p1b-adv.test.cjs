@@ -376,13 +376,20 @@ test("F12 [TypeScript]: multi-line export lists with comments, multi-specifier l
     const out = runC80(["outline", "src/exports.ts", "--json"], { cwd: ws, runtimeDir: rt });
     assert.strictEqual(out.status, 0, out.stdout + out.stderr);
     const syms = out.json.result.symbols;
-    const names = syms.map((s) => s.qualifiedName).sort();
+    // session-v88 Amendment 2: local non-`from` export lists remain filtered, while
+    // `export { type Foo, Bar } from "./other";` is preserved as a single `reexport` entry.
+    const names = syms.filter((s) => s.kind !== "reexport").map((s) => s.qualifiedName).sort();
+    const reexports = syms.filter((s) => s.kind === "reexport");
 
     assert.deepStrictEqual(
       names,
       ["ObjType", "alpha", "beta", "delta", "gamma", "obj", "two"],
       `unexpected/duplicate outline symbols: ${JSON.stringify(syms.map((s) => ({ name: s.qualifiedName, kind: s.kind, line: s.defLine })))}`,
     );
+    assert.strictEqual(reexports.length, 1, `expected 1 barrel reexport, got ${JSON.stringify(reexports)}`);
+    assert.strictEqual(reexports[0].qualifiedName, "{ type Foo, Bar }");
+    assert.strictEqual(reexports[0].exported, true);
+    assert.ok(reexports[0].signature.includes("./other"), `unexpected reexport signature: ${reexports[0].signature}`);
 
     // Every locally declared exported function must round-trip cleanly in c80 body.
     for (const name of ["alpha", "beta", "gamma", "delta", "two", "obj", "ObjType"]) {

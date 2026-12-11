@@ -4,6 +4,7 @@
  */
 import { canonicalRoot, repoRootFor, socketPathFor } from "../paths";
 import { ensureDaemon, requestOnce, stopDaemon } from "../daemonClient";
+import { parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
 import type { DaemonStatus, WarmEntry } from "../protocol";
 import type { CliEnvelope } from "../protocol";
 import { EXIT_OK, EXIT_REFUSAL } from "../protocol";
@@ -33,12 +34,29 @@ function meta(root: string, started: number, processStartMs?: number) {
 export async function runWarm(opts: DaemonCommandOptions): Promise<DaemonOutcome<{ pid: number; socketPath: string; warming: WarmEntry[] }>> {
   const root = opts.root !== undefined ? canonicalRoot(opts.root) : repoRootFor(process.cwd());
   const started = Date.now();
+  let normalizedLang: string | undefined;
+  if (opts.lang !== undefined) {
+    normalizedLang = parseLanguageFlag(opts.lang);
+    if (normalizedLang === undefined) {
+      const message = `invalid --lang '${opts.lang}'; expected one of: ${VALID_LANGUAGE_FLAG_LIST}`;
+      return {
+        exitCode: EXIT_REFUSAL,
+        text: `usage: ${message}`,
+        envelope: {
+          ok: false,
+          command: "warm",
+          error: { code: "usage", message },
+          meta: meta(root, started, opts.processStartMs),
+        },
+      };
+    }
+  }
   try {
     await ensureDaemon(root);
     const result = (await requestOnce(
       root,
       "warm",
-      opts.lang !== undefined ? { languageId: opts.lang } : undefined,
+      normalizedLang !== undefined ? { languageId: normalizedLang } : undefined,
       30_000,
     )) as { pid: number; socketPath: string; warming: WarmEntry[] };
     const text = result.warming.length > 0

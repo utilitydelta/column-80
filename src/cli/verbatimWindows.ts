@@ -11,6 +11,9 @@ import * as fs from "fs";
 export const DEFAULT_USAGE_CONTEXT = 2;
 export const MIN_CONTEXT_LINES = 0;
 export const MAX_CONTEXT_LINES = 20;
+/** Maximum extra lines a verbatim window may auto-extend past `targetLine + linesAfter`
+ *  to close an unclosed `(` or `{` opened on the target line. */
+export const MAX_MULTILINE_EXTEND = 8;
 
 /** One workspace-filtered reference/usage site. `line` is 0-based. */
 export interface VerbatimSite {
@@ -120,6 +123,569 @@ function totalUsedChars(textChars: number, headerChars: number, windowCount: num
   return textChars + headerChars + (windowCount - 1);
 }
 
+interface DelimScanState {
+  blockCommentDepth: number;
+  quote: string | undefined;
+  rawRustHashes: number | undefined;
+  /** Brace depth stack for active TS/JS template `${...}` interpolations;
+   *  when top-of-stack returns to 0 on `}`, scanning resumes inside `` ` ``. */
+  templateExprBraceDepths: number[];
+  tsLex: TsRegexLexState;
+}
+
+/** TS/JS keywords after which `/` begins a regular expression literal rather than division. */
+export const TS_REGEX_PREFIX_KEYWORDS: ReadonlySet<string> = new Set([
+  "return",
+  "case",
+  "throw",
+  "in",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "do",
+  "else",
+  "yield",
+  "await",
+  "new",
+  "instanceof",
+  "export",
+  "default",
+]);
+
+/** TS/JS control-flow keywords whose parenthesized header can be immediately
+ *  followed by a statement starting with a regular expression literal. */
+export const TS_CONTROL_PAREN_KEYWORDS: ReadonlySet<string> = new Set([
+  "if",
+  "while",
+  "for",
+  "with",
+]);
+
+export type TsPendingControlHeader = "none" | "for" | "ctrl";
+
+export interface TsRegexLexState {
+  /** True when the next `/` in TS/JS code begins a regex literal rather than division. */
+  allowRegex: boolean;
+  /** True when the immediately preceding non-trivia TS/JS token was `.`. */
+  prevWasDot: boolean;
+  /** True when a line terminator occurred since the last non-trivia token
+   *  (disambiguates TS postfix non-null `x! / 2` from prefix `x\n!/re/`). */
+  sawNewline: boolean;
+  /** Tracks `if`/`while`/`for`/`for await`/`with` before their header `(`. */
+  pendingControlHeader: TsPendingControlHeader;
+  /** Stack of booleans per active `(`: true if its matching `)` closes a control header. */
+  parenControlStack: boolean[];
+}
+
+export function createTsRegexLexState(): TsRegexLexState {
+  return {
+    allowRegex: true,
+    prevWasDot: false,
+    sawNewline: false,
+    pendingControlHeader: "none",
+    parenControlStack: [],
+  };
+}
+
+export function tsLexOnValueEnd(state: TsRegexLexState): void {
+  state.allowRegex = false;
+  state.prevWasDot = false;
+  state.sawNewline = false;
+  state.pendingControlHeader = "none";
+}
+
+export function tsLexOnRegexPrefixPunct(state: TsRegexLexState): void {
+  state.allowRegex = true;
+  state.prevWasDot = false;
+  state.sawNewline = false;
+  state.pendingControlHeader = "none";
+}
+
+export function tsLexOnIdent(state: TsRegexLexState, word: string): void {
+  const notDot = !state.prevWasDot;
+  if (notDot && word === "for") {
+    state.pendingControlHeader = "for";
+  } else if (notDot && state.pendingControlHeader === "for" && word === "await") {
+    state.pendingControlHeader = "ctrl";
+  } else if (notDot && TS_CONTROL_PAREN_KEYWORDS.has(word)) {
+    state.pendingControlHeader = "ctrl";
+  } else {
+    state.pendingControlHeader = "none";
+  }
+  state.allowRegex = notDot && TS_REGEX_PREFIX_KEYWORDS.has(word);
+  state.prevWasDot = false;
+  state.sawNewline = false;
+}
+
+export function tsLexOnIncDec(state: TsRegexLexState): void {
+  state.prevWasDot = false;
+  state.sawNewline = false;
+  state.pendingControlHeader = "none";
+}
+
+export function tsLexOnOpenParen(state: TsRegexLexState): void {
+  state.parenControlStack.push(state.pendingControlHeader !== "none");
+  state.pendingControlHeader = "none";
+  state.allowRegex = true;
+  state.prevWasDot = false;
+  state.sawNewline = false;
+}
+
+export function tsLexOnCloseParen(state: TsRegexLexState): void {
+  state.allowRegex = state.parenControlStack.pop() === true;
+  state.pendingControlHeader = "none";
+  state.prevWasDot = false;
+  state.sawNewline = false;
+}
+
+export function tsLexOnPunct(state: TsRegexLexState, ch: string, next: string): void {
+  if (ch === "(") {
+    tsLexOnOpenParen(state);
+    return;
+  }
+  if (ch === ")") {
+    tsLexOnCloseParen(state);
+    return;
+  }
+  if (ch === ".") {
+    state.allowRegex = false;
+    state.prevWasDot = true;
+    state.sawNewline = false;
+    state.pendingControlHeader = "none";
+    return;
+  }
+  if (ch === "]") {
+    tsLexOnValueEnd(state);
+    return;
+  }
+  if (ch === "!" && next !== "=") {
+    state.allowRegex = state.allowRegex || state.sawNewline;
+    state.prevWasDot = false;
+    state.sawNewline = false;
+    state.pendingControlHeader = "none";
+    return;
+  }
+  tsLexOnRegexPrefixPunct(state);
+}
+
+/** Skip a TS/JS regular expression literal starting at `text[slashIdx] === "/"`,
+ *  handling `\.` escapes, `[...]` character classes (where `/` does not terminate),
+ *  and trailing flag letters. Returns the index immediately after the literal and
+ *  flags, or `-1` on comment starts (`//`, `/*`), unescaped newlines, or EOF. */
+export function skipTsRegexLiteral(text: string, slashIdx: number): number {
+  if (text[slashIdx] !== "/") {
+    return -1;
+  }
+  const first = text[slashIdx + 1];
+  if (first === undefined || first === "/" || first === "*" || first === "\n" || first === "\r") {
+    return -1;
+  }
+  let i = slashIdx + 1;
+  let inCharClass = false;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\n" || ch === "\r") {
+      return -1;
+    }
+    if (ch === "\\") {
+      const escaped = text[i + 1];
+      if (escaped === undefined || escaped === "\n" || escaped === "\r") {
+        return -1;
+      }
+      i += 2;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") {
+        inCharClass = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/") {
+      let end = i + 1;
+      while (end < text.length && /[A-Za-z]/.test(text[end])) {
+        end += 1;
+      }
+      return end;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+const VERBATIM_RUST_CHAR_RE = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'/;
+
+function matchRustRawOpen(line: string, i: number): { hashes: number; next: number } | undefined {
+  if (i > 0 && /[A-Za-z0-9_]/.test(line[i - 1])) {
+    return undefined;
+  }
+  let j = i;
+  if ((line[j] === "b" || line[j] === "c") && line[j + 1] === "r") {
+    j += 2;
+  } else if (line[j] === "r") {
+    j += 1;
+  } else {
+    return undefined;
+  }
+  let hashes = 0;
+  while (line[j + hashes] === "#") {
+    hashes += 1;
+  }
+  if (line[j + hashes] !== '"') {
+    return undefined;
+  }
+  return { hashes, next: j + hashes + 1 };
+}
+
+function scanLineForDelimiters(
+  line: string,
+  state: DelimScanState,
+  opts: { isPython: boolean; isRust: boolean; isGo: boolean; isTsLike: boolean; isCSharp: boolean },
+  onOpen: (ch: "(" | "{") => void,
+  onClose: (ch: ")" | "}") => void,
+): void {
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    if (state.blockCommentDepth > 0) {
+      if (opts.isRust && line[i] === "/" && line[i + 1] === "*") {
+        state.blockCommentDepth += 1;
+        i += 2;
+        continue;
+      }
+      if (line[i] === "*" && line[i + 1] === "/") {
+        state.blockCommentDepth -= 1;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (state.rawRustHashes !== undefined) {
+      if (line[i] === '"') {
+        let h = 0;
+        while (h < state.rawRustHashes && line[i + 1 + h] === "#") {
+          h += 1;
+        }
+        if (h === state.rawRustHashes) {
+          i += 1 + state.rawRustHashes;
+          state.rawRustHashes = undefined;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+    if (state.quote !== undefined) {
+      const q = state.quote;
+      if (q === '"""' || q === "'''") {
+        if (line[i] === "\\" && opts.isPython) {
+          i += 2;
+          continue;
+        }
+        if (line.startsWith(q, i)) {
+          state.quote = undefined;
+          i += 3;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (q === '@"') {
+        if (line[i] === '"') {
+          if (line[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          state.quote = undefined;
+          i += 1;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (q === "`") {
+        if (opts.isTsLike && line[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (opts.isTsLike && line[i] === "$" && line[i + 1] === "{") {
+          state.quote = undefined;
+          state.templateExprBraceDepths.push(0);
+          tsLexOnRegexPrefixPunct(state.tsLex);
+          i += 2;
+          continue;
+        }
+        if (line[i] === "`") {
+          state.quote = undefined;
+          if (opts.isTsLike) {
+            tsLexOnValueEnd(state.tsLex);
+          }
+        }
+        i += 1;
+        continue;
+      }
+      if (line[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (line[i] === q) {
+        state.quote = undefined;
+        if (opts.isTsLike) {
+          tsLexOnValueEnd(state.tsLex);
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    const ch = line[i];
+    const next = line[i + 1] ?? "";
+    if (ch === " " || ch === "\t") {
+      i += 1;
+      continue;
+    }
+    if (ch === "\r") {
+      if (opts.isTsLike) {
+        state.tsLex.sawNewline = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (opts.isPython) {
+      if (ch === "#") {
+        return;
+      }
+      if ((ch === '"' && next === '"' && line[i + 2] === '"') || (ch === "'" && next === "'" && line[i + 2] === "'")) {
+        state.quote = ch + ch + ch;
+        i += 3;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        state.quote = ch;
+        i += 1;
+        continue;
+      }
+    } else {
+      if (ch === "/" && next === "/") {
+        if (opts.isTsLike) {
+          state.tsLex.sawNewline = true;
+        }
+        return;
+      }
+      if (ch === "/" && next === "*") {
+        state.blockCommentDepth = 1;
+        i += 2;
+        continue;
+      }
+      if (opts.isTsLike && ch === "/" && state.tsLex.allowRegex) {
+        const regexEnd = skipTsRegexLiteral(line, i);
+        if (regexEnd > i) {
+          tsLexOnValueEnd(state.tsLex);
+          i = regexEnd;
+          continue;
+        }
+      }
+      if (opts.isRust && (ch === "r" || ch === "b" || ch === "c")) {
+        const rawOpen = matchRustRawOpen(line, i);
+        if (rawOpen !== undefined) {
+          state.rawRustHashes = rawOpen.hashes;
+          i = rawOpen.next;
+          continue;
+        }
+      }
+      if (opts.isCSharp) {
+        if ((ch === "@" && next === '"') || (ch === "$" && next === "@" && line[i + 2] === '"') || (ch === "@" && next === "$" && line[i + 2] === '"')) {
+          state.quote = '@"';
+          i += ch === "@" && next === '"' ? 2 : 3;
+          continue;
+        }
+        if (ch === '"' && next === '"' && line[i + 2] === '"') {
+          state.quote = '"""';
+          i += 3;
+          continue;
+        }
+      }
+      if ((opts.isTsLike || opts.isGo) && ch === "`") {
+        state.quote = "`";
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        state.quote = '"';
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        if (opts.isRust) {
+          const charMatch = VERBATIM_RUST_CHAR_RE.exec(line.slice(i, i + 16));
+          if (charMatch !== null) {
+            i += charMatch[0].length;
+            continue;
+          }
+          // Rust lifetime / label tick (`'a`, `'static`): not a quoted literal.
+          i += 1;
+          continue;
+        }
+        state.quote = "'";
+        i += 1;
+        continue;
+      }
+    }
+
+    if (opts.isTsLike) {
+      if (/[A-Za-z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[A-Za-z0-9_$]/.test(line[j])) {
+          j += 1;
+        }
+        const word = line.slice(i, j);
+        tsLexOnIdent(state.tsLex, word);
+        i = j;
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[0-9A-Za-z_]/.test(line[j])) {
+          j += 1;
+        }
+        tsLexOnValueEnd(state.tsLex);
+        i = j;
+        continue;
+      }
+      if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+        tsLexOnIncDec(state.tsLex);
+        i += 2;
+        continue;
+      }
+    }
+
+    if (ch === "(" || ch === "{") {
+      if (ch === "{" && opts.isTsLike && state.templateExprBraceDepths.length > 0) {
+        state.templateExprBraceDepths[state.templateExprBraceDepths.length - 1] += 1;
+      }
+      onOpen(ch);
+      if (opts.isTsLike) {
+        if (ch === "(") {
+          tsLexOnOpenParen(state.tsLex);
+        } else {
+          tsLexOnRegexPrefixPunct(state.tsLex);
+        }
+      }
+    } else if (ch === ")" || ch === "}") {
+      if (ch === "}" && opts.isTsLike && state.templateExprBraceDepths.length > 0) {
+        const topIdx = state.templateExprBraceDepths.length - 1;
+        if (state.templateExprBraceDepths[topIdx] > 0) {
+          state.templateExprBraceDepths[topIdx] -= 1;
+          onClose("}");
+          tsLexOnRegexPrefixPunct(state.tsLex);
+        } else {
+          state.templateExprBraceDepths.pop();
+          state.quote = "`";
+          tsLexOnValueEnd(state.tsLex);
+        }
+      } else {
+        onClose(ch);
+        if (opts.isTsLike) {
+          if (ch === ")") {
+            tsLexOnCloseParen(state.tsLex);
+          } else {
+            tsLexOnRegexPrefixPunct(state.tsLex);
+          }
+        }
+      }
+    } else if (opts.isTsLike) {
+      tsLexOnPunct(state.tsLex, ch, next);
+    }
+    i += 1;
+  }
+  if (opts.isTsLike) {
+    state.tsLex.sawNewline = true;
+  }
+  // Single-line quotes (`"`, `'`) never legally span lines in TS/JS/Go/C#/Python;
+  // Rust normal double-quoted strings CAN span multiple lines, so preserve `"` in Rust.
+  if (state.quote === "'" || (state.quote === '"' && !opts.isRust)) {
+    state.quote = undefined;
+  }
+}
+
+/** Extend `baseEnd0` when `lines[targetLine0]` opens an unclosed `(` or `{`
+ *  (multi-line call, match/block, struct/object literal) until its net balance
+ *  returns to 0, capped at `baseEnd0 + MAX_MULTILINE_EXTEND` and EOF. Single-line
+ *  statements balanced on `targetLine0` return `baseEnd0` unchanged. */
+export function computeMultilineExtendedEnd0(
+  lines: readonly string[],
+  targetLine0: number,
+  baseEnd0: number,
+  file = "",
+): number {
+  if (targetLine0 < 0 || targetLine0 >= lines.length) {
+    return baseEnd0;
+  }
+  const opts = {
+    isPython: /\.pyi?$/i.test(file),
+    isRust: /\.rs$/i.test(file),
+    isGo: /\.go$/i.test(file),
+    isTsLike: /\.[cm]?[jt]sx?$/i.test(file),
+    isCSharp: /\.cs$/i.test(file),
+  };
+  const state: DelimScanState = {
+    blockCommentDepth: 0,
+    quote: undefined,
+    rawRustHashes: undefined,
+    templateExprBraceDepths: [],
+    tsLex: createTsRegexLexState(),
+  };
+  let parenOpen = 0;
+  let braceOpen = 0;
+  scanLineForDelimiters(
+    lines[targetLine0],
+    state,
+    opts,
+    (ch) => {
+      if (ch === "(") parenOpen += 1;
+      else braceOpen += 1;
+    },
+    (ch) => {
+      if (ch === ")" && parenOpen > 0) parenOpen -= 1;
+      else if (ch === "}" && braceOpen > 0) braceOpen -= 1;
+    },
+  );
+  if (parenOpen === 0 && braceOpen === 0) {
+    return baseEnd0;
+  }
+
+  const trackParen = parenOpen > 0;
+  const trackBrace = braceOpen > 0;
+  const maxEnd0 = Math.min(lines.length - 1, baseEnd0 + MAX_MULTILINE_EXTEND);
+  for (let lineIdx = targetLine0 + 1; lineIdx <= maxEnd0; lineIdx++) {
+    scanLineForDelimiters(
+      lines[lineIdx],
+      state,
+      opts,
+      (ch) => {
+        if (ch === "(" && trackParen) parenOpen += 1;
+        else if (ch === "{" && trackBrace) braceOpen += 1;
+      },
+      (ch) => {
+        if (ch === ")" && trackParen && parenOpen > 0) parenOpen -= 1;
+        else if (ch === "}" && trackBrace && braceOpen > 0) braceOpen -= 1;
+      },
+    );
+    if ((!trackParen || parenOpen === 0) && (!trackBrace || braceOpen === 0)) {
+      return Math.max(baseEnd0, lineIdx);
+    }
+  }
+  return Math.max(baseEnd0, maxEnd0);
+}
+
 interface PendingInterval {
   file: string;
   start0: number;
@@ -207,7 +773,8 @@ export function collectVerbatimWindows(
     }
 
     let start0 = Math.max(0, site.line - linesBefore);
-    let end0 = Math.min(lines.length - 1, site.line + linesAfter);
+    const baseEnd0 = Math.min(lines.length - 1, site.line + linesAfter);
+    let end0 = computeMultilineExtendedEnd0(lines, site.line, baseEnd0, site.file);
 
     // Trim leading/trailing blank lines strictly outside the target line so
     // blank separator lines do not glue unrelated sites together while always

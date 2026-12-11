@@ -21,7 +21,7 @@ import { PyOracle } from "../../core/pyOracle";
 import type { CompilerOracle } from "../../core/compilerOracle";
 import { ensureDaemon, requestOnce } from "../daemonClient";
 import { languageForFile } from "../language";
-import { canonicalRoot, repoKey, repoRootFor, runtimeDir } from "../paths";
+import { canonicalRoot, repoKey, repoRootFor, resolveCommandFilePath, runtimeDir } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor } from "../roslynDiscovery";
 import {
@@ -46,6 +46,8 @@ export interface VerifyOptions {
   file: string;
   /** Repository/workspace root the CLI resolved; used for bare Python roots. */
   workspaceRoot: string;
+  /** Explicit `--root <dir>` workspace override, if supplied. */
+  root?: string;
   remediate: boolean;
   json: boolean;
   /** Do not wait for a cold daemon extractor to finish indexing. */
@@ -337,10 +339,15 @@ async function withCSharpVerifyLock<T>(projectRoot: string, fn: () => Promise<T>
   }
 }
 
+function resolveVerifyTargetPath(rawFile: string, cwd: string, explicitRoot?: string): string {
+  return resolveCommandFilePath(rawFile, cwd, explicitRoot);
+}
+
 export async function runVerify(opts: VerifyOptions): Promise<CommandOutcome> {
   const started = Date.now();
-  const target = realPath(opts.file);
-  const workspaceRoot = repoRootFor(target, opts.workspaceRoot);
+  const explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
+  const target = resolveVerifyTargetPath(opts.file, opts.workspaceRoot, explicitRoot);
+  const workspaceRoot = explicitRoot ?? repoRootFor(target, opts.workspaceRoot);
   // Process spawn + module load + argument parsing: the part of latency the
   // CLI itself owns. Everything after is the toolchain's.
   const coldStartMs = opts.processStartMs !== undefined ? Math.max(0, started - opts.processStartMs) : 0;

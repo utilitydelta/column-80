@@ -37,3 +37,36 @@ export const SUPPORTED_LANGUAGE_IDS: readonly string[] = [
   "python",
   "csharp",
 ];
+
+const LANGUAGE_FLAG_ALIASES: Readonly<Record<string, string>> = {
+  rs: "rust",
+  rust: "rust",
+  ts: "typescript",
+  typescript: "typescript",
+  tsx: "typescriptreact",
+  typescriptreact: "typescriptreact",
+  js: "javascript",
+  javascript: "javascript",
+  jsx: "javascriptreact",
+  javascriptreact: "javascriptreact",
+  go: "go",
+  py: "python",
+  python: "python",
+  cs: "csharp",
+  csharp: "csharp",
+};
+
+/** Normalize a `--lang` CLI flag value (canonical languageId or short alias
+ *  `rs`/`ts`/`js`/`py`/`cs`, case-insensitive), or undefined when invalid. */
+export function parseLanguageFlag(raw: string): string | undefined {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized.length === 0) {
+    return undefined;
+  }
+  return Object.prototype.hasOwnProperty.call(LANGUAGE_FLAG_ALIASES, normalized)
+    ? LANGUAGE_FLAG_ALIASES[normalized]
+    : undefined;
+}
+
+export const VALID_LANGUAGE_FLAG_LIST =
+  "rust (rs), typescript (ts), javascript (js), go, python (py), csharp (cs)";

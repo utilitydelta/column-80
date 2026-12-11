@@ -15,7 +15,7 @@ import {
   type OutlineOutcomeData,
   type OutlineResult,
 } from "../outlineCore";
-import { canonicalRoot, repoRootFor } from "../paths";
+import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import {
@@ -77,15 +77,7 @@ function displayPath(absPath: string, workspaceRoot: string): string {
 }
 
 function resolveTargetFilePath(rawFile: string, cwd: string, explicitRoot?: string): string {
-  if (path.isAbsolute(rawFile)) {
-    return canonicalRoot(rawFile);
-  }
-  const fromCwd = path.resolve(cwd, rawFile);
-  if (fs.existsSync(fromCwd) || explicitRoot === undefined) {
-    return canonicalRoot(fromCwd);
-  }
-  const fromRoot = path.resolve(explicitRoot, rawFile);
-  return canonicalRoot(fs.existsSync(fromRoot) ? fromRoot : fromCwd);
+  return resolveCommandFilePath(rawFile, cwd, explicitRoot);
 }
 
 /** Format a single resolved `OutlineResult` into scannable text. */

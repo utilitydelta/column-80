@@ -123,6 +123,29 @@ export function canonicalRoot(root: string): string {
   }
 }
 
+/** Resolve a user-supplied file argument against `cwd` and an optional
+ *  explicit `--root`. When `--root` is given, a relative path prefers `cwd`
+ *  only if it resolves inside `--root` and exists there (e.g. running from a
+ *  subdirectory of `--root`); otherwise `--root` wins unconditionally so a
+ *  missing path never silently falls back to an unrelated `cwd` repo. */
+export function resolveCommandFilePath(rawFile: string, cwd: string, explicitRoot?: string): string {
+  if (path.isAbsolute(rawFile)) {
+    return canonicalRoot(rawFile);
+  }
+  const fromCwd = path.resolve(cwd, rawFile);
+  if (explicitRoot !== undefined) {
+    const canonExplicit = canonicalRoot(explicitRoot);
+    const canonFromCwd = canonicalRoot(fromCwd);
+    const insideExplicit =
+      canonFromCwd === canonExplicit || canonFromCwd.startsWith(`${canonExplicit}${path.sep}`);
+    if (insideExplicit && fs.existsSync(fromCwd)) {
+      return canonFromCwd;
+    }
+    return canonicalRoot(path.resolve(canonExplicit, rawFile));
+  }
+  return canonicalRoot(fromCwd);
+}
+
 /** Enclosing git repository root (directory containing `.git` dir or worktree
  *  file) walking upward from `startPath`, else `canonicalRoot(fallback)`.
  *  Ensures commands invoked from nested subdirectories share one `c80d`. */

@@ -40,12 +40,14 @@ import {
   type CallerEntry,
   type CallersOutcomeData,
   type CallersParams,
+  type InactiveCfgCandidate,
   type ReachEntry,
   type UsageWindowEntry,
 } from "./callersCore";
 import { extractFileImports, type ImportsSlice } from "./importsSlice";
 import { canonicalRoot } from "./paths";
 import type { CSharpRestoreHealth } from "./roslynDiscovery";
+import { estimateInactiveCandidateBytes } from "./rustFeatures";
 import {
   CS_CLI_STD_TYPE_NAMES,
   DEFAULT_SHAPE_BUDGET,
@@ -78,6 +80,7 @@ export interface PackCallersSummary {
   truncated: boolean;
   filteredTestCount?: number;
   entries: CallerEntry[];
+  inactiveCfgCandidates?: InactiveCfgCandidate[];
   usages?: UsageWindowEntry[];
 }
 
@@ -1419,13 +1422,38 @@ export async function packWithExtractor(
           keptCallers.push(entry);
         }
 
-        const callersTruncated = callersData.truncated || callersDroppedByBudget > 0;
+        const callersTruncatedBase = callersData.truncated || callersDroppedByBudget > 0;
         if (callersDroppedByBudget > 0) {
           budgetTruncated = true;
           dropped.push({ section: "callers", cause: "budget" });
         } else if (callersData.truncated) {
           dropped.push({ section: "callers", cause: "truncated" });
         }
+
+        // Account for inactive `#[cfg(feature)]` candidates under `--budget`
+        // while preserving `provenZero: false` and `unverifiedReason` honesty.
+        const rawInactive = callersData.inactiveCfgCandidates ?? [];
+        const keptInactive: InactiveCfgCandidate[] = [];
+        let inactiveDroppedByBudget = 0;
+        if (rawInactive.length > 0) {
+          const headerCost = estimatePackTokens(56);
+          for (const cand of rawInactive) {
+            const candCost =
+              estimatePackTokens(estimateInactiveCandidateBytes(cand, workspaceRoot)) +
+              (keptInactive.length === 0 ? headerCost : 0);
+            if (budget > 0 && usedTokens + candCost > budget) {
+              inactiveDroppedByBudget = rawInactive.length - keptInactive.length;
+              break;
+            }
+            usedTokens += candCost;
+            keptInactive.push(cand);
+          }
+          if (inactiveDroppedByBudget > 0) {
+            budgetTruncated = true;
+            dropped.push({ section: "callers", name: "inactiveCfgCandidates", cause: "budget" });
+          }
+        }
+        const callersTruncated = callersTruncatedBase || inactiveDroppedByBudget > 0;
 
         // Priority #5: opt-in workspace-only `usages` windows.
         // Never spend leftover slack on lower-priority `usages` when Priority #4
@@ -1434,7 +1462,7 @@ export async function packWithExtractor(
         if (params.usages) {
           keptUsages = [];
           const rawUsages = callersData.usages ?? [];
-          if (callersDroppedByBudget > 0) {
+          if (callersDroppedByBudget > 0 || inactiveDroppedByBudget > 0) {
             if (rawUsages.length > 0) {
               budgetTruncated = true;
               dropped.push({ section: "usages", cause: "budget" });
@@ -1457,15 +1485,25 @@ export async function packWithExtractor(
           }
         }
 
+        let summaryUnverifiedReason = callersData.unverifiedReason;
+        if (inactiveDroppedByBudget > 0) {
+          const budgetNote = `${inactiveDroppedByBudget} inactive #[cfg(feature)] candidate(s) omitted by --budget`;
+          summaryUnverifiedReason =
+            summaryUnverifiedReason !== undefined
+              ? `${summaryUnverifiedReason}; ${budgetNote}`
+              : budgetNote;
+        }
+
         callersSummary = {
           blastCount: callersData.blastCount,
-          provenZero: callersDroppedByBudget > 0 ? false : callersData.provenZero,
-          ...(callersData.unverifiedReason !== undefined ? { unverifiedReason: callersData.unverifiedReason } : {}),
+          provenZero: callersDroppedByBudget > 0 || inactiveDroppedByBudget > 0 ? false : callersData.provenZero,
+          ...(summaryUnverifiedReason !== undefined ? { unverifiedReason: summaryUnverifiedReason } : {}),
           truncated: callersTruncated,
           ...(callersData.filteredTestCount !== undefined && callersData.filteredTestCount > 0
             ? { filteredTestCount: callersData.filteredTestCount }
             : {}),
           entries: keptCallers,
+          ...(keptInactive.length > 0 ? { inactiveCfgCandidates: keptInactive } : {}),
           ...(keptUsages !== undefined ? { usages: keptUsages } : {}),
         };
       }

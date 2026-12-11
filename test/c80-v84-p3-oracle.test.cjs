@@ -35,7 +35,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { fileURLToPath } = require("node:url");
 
-const EXPECTED_VERSION = "0.4.0";
+const EXPECTED_VERSION = "0.5.0";
 const FRONTIER_PACK_BUDGET = 2000;
 
 const REPO_ROOT = fs.realpathSync(path.resolve(__dirname, ".."));

@@ -2465,15 +2465,19 @@ test("Section 3.5 [CLI E2E TypeScript]: c80 callers & c80 pack production-first 
       "0 production callers (3 test caller(s) excluded by --no-tests)",
     );
 
-    // 9. c80 pack --no-tests --no-callers -> refuses with exit 2 and error.code === "usage"
+    // 9. c80 pack --no-tests --no-callers -> accepted with warning (session-v88 Amendment 1)
     const conflictRes = await runC80(["pack", "src/target.ts::compute", "--no-tests", "--no-callers", "--json"], {
       cwd: sb.ws,
       runtimeDir: sb.runtimeDir,
     });
-    assert.strictEqual(conflictRes.status, 2, `pack --no-tests --no-callers must exit 2; stdout=${conflictRes.stdout}`);
+    assert.strictEqual(conflictRes.status, 0, `pack --no-tests --no-callers must exit 0 with warning; stdout=${conflictRes.stdout}`);
     assertValidEnvelope(conflictRes, "pack --no-tests --no-callers", "pack");
-    assert.strictEqual(conflictRes.json.ok, false);
-    assert.strictEqual(conflictRes.json.error.code, "usage");
+    assert.strictEqual(conflictRes.json.ok, true);
+    assert.ok(
+      Array.isArray(conflictRes.json.meta.warnings) &&
+        conflictRes.json.meta.warnings.includes("--no-tests ignored because --no-callers is set"),
+      `expected --no-tests warning, got ${JSON.stringify(conflictRes.json.meta.warnings)}`,
+    );
   });
 });
 

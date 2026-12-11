@@ -757,7 +757,8 @@ test("Phase 1 [Frontier shape default lift]: wide struct resolves all 8 nested t
     });
 
     await t.test("1.3 invalid --budget values still refuse with exit 2 usage", async () => {
-      const invalidBudgets = ["0", "-1", "3.5", "abc"];
+      // session-v88 Amendment 1: --budget 0 is now unlimited on shape.
+      const invalidBudgets = ["-1", "3.5", "abc"];
       for (const bad of invalidBudgets) {
         const res = await runC80(
           ["shape", "WideRoot", "--file", "src/wide.ts", "--budget", bad, "--json"],
