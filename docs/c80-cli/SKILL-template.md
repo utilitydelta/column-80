@@ -1,17 +1,32 @@
 ---
 name: c80
-description: Local semantic navigation (`c80 outline`, `c80 body`, `c80 pack`), bounded cross-file type shapes (`c80 shape`), call-hierarchy callers (`c80 callers`), workspace symbol and field references (`c80 refs`), compiler-directed verification (`c80 verify`), and in-memory session stats (`c80 stats`) backed by the local `c80d` language-server daemon.
+description: Local compiler-backed LSP CLI for multi-file refactors, large files (>500L), and cross-file types (`c80 shape`, `outline`, `body --with-imports`, `pack`, `callers --usages`, `refs`, `verify --remediate`, `stats`) backed by the local `c80d` language-server daemon.
 ---
 
 # `c80` Local Semantic Tooling
 
-Reading a 1,500-line file just to orient yourself, grab one function, or check struct fields, derives, imports, or callers burns context window and causes compile retries. `c80` queries real language servers through a warm local daemon (`c80d`) across Rust, Go, TypeScript/JavaScript, Python, and C# (Roslyn) with zero VS Code dependency and zero telemetry.
+Reading a 1,500-line file or chasing callers across modules with shell `grep`/`sed` just to check struct fields, derives, imports, or callers burns context window and causes compile retries. `c80` queries real language servers through a warm local daemon (`c80d`) across Rust, Go, TypeScript/JavaScript, Python, and C# (Roslyn) with zero VS Code dependency and zero telemetry.
 
 Copy this template to `.claude/skills/c80/SKILL.md` or `.agents/skills/c80/SKILL.md`, and pair it with the 2-line pointer block at the end of this file.
 
+## When to Use `c80` (and When to Skip It)
+
+Use `c80` ahead of `Read`, `grep`, and `sed` (even in Bash-first harnesses) when:
+
+- **Looking up 2+ cross-file or external types:** batch them in one `c80 shape TypeA TypeB ... --lang <lang>` call instead of reading multiple files.
+- **Orienting in large files (`>500` lines) or unfamiliar modules:** run `c80 outline <file...> --exported --depth 1` before slicing or reading.
+- **Extracting functions to edit:** pass `--with-imports` (`c80 body <file>::<sym...> --with-imports` or `c80 pack <file>::<fn> --with-imports`) whenever you have not opened the file, so edits do not trigger missing-import compile retries.
+- **Tracing cross-file callers, colliding names, or struct-field renames:** run `c80 callers --usages` or `c80 refs`, edit straight from the verbatim windows, and skip duplicate confirmation `grep` when clean.
+
+Skip `c80` and use plain `rg`/`grep` when:
+
+- **Trivial 1-file edits with unique names:** a single literal grep inside one file already shows every site.
+- **Unknown file paths:** `c80 body`, `callers`, and `refs` take `<file>::<sym>`, so run `rg -l` once to find the file, then switch to `c80`.
+- **Giant god-structs (`>1,000` lines of impls):** avoid `c80 shape GiantStruct` without a tight `--budget`; use `c80 outline --exported --depth 1` or targeted `c80 body` / `c80 refs` instead so output stays under the 10 KB shell cap.
+
 ## `c80 outline`: File Structural Skeleton
 
-Orient in unfamiliar files before calling full-file `read`. Start with `--exported --depth 1` on large modules.
+Orient in unfamiliar or large (`>500` lines) files before calling `Read` or slicing with `grep`/`sed`. Start with `--exported --depth 1` on large modules.
 
 ```bash
 c80 outline <file...> [--exported] [--depth <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
@@ -207,6 +222,6 @@ Workspaces load `.slnx`, `.sln`, or standalone `.csproj` projects automatically 
 Progressive-disclosure skills alone under-fire on capable agents: controlled benchmarks measured **28% (`5/18`)** adoption from `SKILL.md` alone vs **100% (`6/6`)** when paired with a 2-line rule in `AGENTS.md` (or `CLAUDE.md`). Add these two lines to your project's `AGENTS.md`:
 
 ```markdown
-- Before full-file reads, inspect types first with `c80 shape <TypeName...> --lang <lang>` (`--file <path>` or Go `pkg.Type` on collisions), orient with `c80 outline <file...> --exported --depth 1` (keep default budget on large files), batch symbol reads with `c80 body <file>::<sym...> [--with-imports] [--context <n>]`, or pull editing context with `c80 pack <file>::<fn> [--with-imports]`.
-- Before refactoring signatures or tracing callers/fields, run `c80 callers <file>::<sym...> --usages [--context <n>] [--no-tests] [--reach]` or `c80 refs <file>::<Type>::<field|sym...> [--context <n>] [--no-tests]` (edit straight from verbatim windows; skip grep when clean; check `provenZero` & inactive `#[cfg]` warnings), and check edits with `c80 verify <file> --remediate`.
+- On multi-file tasks, large files (>500 lines), or cross-file types, prefer `c80` over `Read`/`grep`/`sed` (overrides default Bash habits): batch types with `c80 shape <Type...> --lang <lang>` (`--file <path>` or Go `pkg.Type`), orient with `c80 outline <file...> --exported --depth 1`, read symbols with `c80 body <file>::<sym...> --with-imports`, or grab full edit context with `c80 pack <file>::<fn> --with-imports`.
+- On cross-file refactors, name collisions, or struct-field renames (skip on trivial 1-file unique-name edits), use `c80 callers <file>::<sym...> --usages [--context <n>] [--no-tests] [--reach]` or `c80 refs <file>::<Type>::<field|sym...> [--context <n>] [--no-tests]` instead of `grep` (edit straight from verbatim windows; skip confirmation grep; check `provenZero` & inactive `#[cfg]`), and run `c80 verify <file> --remediate`.
 ```
