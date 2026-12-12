@@ -64,7 +64,18 @@ const EDITOR_EXTENSION_DIRS: ReadonlyArray<readonly [string, string]> = [
   [".antigravity", "extensions"],
 ];
 
-const CS_SKIP_DIRS = new Set(["bin", "obj", ".git", "node_modules"]);
+const CS_SKIP_DIRS = new Set([
+  "bin",
+  "obj",
+  ".git",
+  "node_modules",
+  // Avoid auto-crawling embedded test-fixture projects when scanning downward
+  // from a workspace root (explicit `--root` inside a fixture still detects
+  // its own depth-0 manifest directly).
+  "fixtures",
+  "__fixtures__",
+  "testdata",
+]);
 const CSHARP_EXT_PREFIX = "ms-dotnettools.csharp-";
 // VS Code target-platform suffixes appended to stable release folders must be
 // stripped before SemVer parsing so stable builds are not ranked as prerelease.
@@ -539,8 +550,10 @@ function parseSolutionProjects(solutionPath: string): string[] {
 }
 
 /** Bounded recursive scan (up to `maxDepth`, default 4) for non-ignored `*.csproj`
- *  files under `rootDir`, skipping `bin/`, `obj/`, `.git/`, `node_modules/`, and
- *  hidden directories. */
+ *  files under `rootDir`, skipping `bin/`, `obj/`, `.git/`, `node_modules/`,
+ *  embedded fixture directories (`fixtures/`, `__fixtures__/`, `testdata/`), and
+ *  hidden directories while still detecting depth-0 manifests directly inside an
+ *  explicit fixture root. */
 export function findCsprojFiles(rootDir: string, maxDepth = 4): string[] {
   const out: string[] = [];
   const seen = new Set<string>();

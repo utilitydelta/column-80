@@ -75,6 +75,9 @@ export interface BodyResult {
   truncatedBy?: BodyTruncationCause;
   /** True ONLY when `--with-imports` was the sole section omitted or trimmed by `--budget`. */
   importsTruncated?: boolean;
+  /** True on subsequent targets from the same canonical file in a batched
+   *  `c80 body --with-imports` call whose file imports were already emitted above. */
+  importsDeduped?: boolean;
   /** Raw disk text (unnumbered) for lines `startLine..endLine`. */
   body: string;
   /** Top-of-file imports slice when `--with-imports` is requested and the file has imports. */
@@ -118,7 +121,8 @@ export type BodyOutcomeData =
   | { status: "ambiguous"; candidates: AmbiguousCandidate[]; message: string };
 
 export const DEFAULT_BODY_MAX_LINES = 0;
-export const DEFAULT_BODY_BUDGET = 0;
+export const DEFAULT_BODY_BUDGET = 2200;
+export const BODY_SHELL_SAFE_BYTES = 9500;
 
 /** Advance downward from `triviaStart0` past leading doc/comment lines while
  *  preserving attached attributes (`#[...]`) and decorators (`@...`), stopping
@@ -2769,16 +2773,20 @@ export function applyBodyBudget(
 
   const header = `${result.symbol} (${result.kind}, ${result.languageId}) in ${shownPath}:${result.startLine}-${result.endLine}${reexportSuffix}`;
   const headerBytes = Buffer.byteLength(header, "utf8") + 1;
+  const dedupedNoteBytes =
+    result.imports === undefined && result.importsDeduped === true
+      ? 1 + Buffer.byteLength(`// imports for ${shownPath} shown above`, "utf8")
+      : 0;
   const cut = truncateTextLinesToBudget(
     result.body,
     result.startLine,
     result.symbolStartLine,
     result.symbolEndLine,
-    maxBytes - headerBytes,
+    maxBytes - headerBytes - dedupedNoteBytes,
     maxBytes,
     raw,
   );
-  const remainingAfterBody = maxBytes - headerBytes - cut.usedBytes;
+  const remainingAfterBody = maxBytes - headerBytes - dedupedNoteBytes - cut.usedBytes;
   const impBudgeted =
     result.imports !== undefined
       ? budgetImportsSlice(result.imports, shownPath, Math.max(0, remainingAfterBody), raw)
@@ -2839,20 +2847,23 @@ export interface BatchBodyBudgetOptions<T extends BatchBodyBudgetItem = BatchBod
 
 function defaultMeasureBatchBodyItem(item: BatchBodyBudgetItem): number {
   if (!item.ok || item.result === undefined) {
-    return item.target.length + (item.error?.message.length ?? 0) + 16;
+    return Buffer.byteLength(item.target, "utf8") + Buffer.byteLength(item.error?.message ?? "", "utf8") + 16;
   }
   const res = item.result;
-  const bodyChars =
+  const bodyBytes =
     res.variants !== undefined && res.variants.length > 1
-      ? res.variants.reduce((sum, v) => sum + v.body.length, 0)
-      : res.body.length;
-  const importsChars = res.imports !== undefined ? res.imports.text.length : 0;
-  return bodyChars + importsChars;
+      ? res.variants.reduce((sum, v) => sum + Buffer.byteLength(v.body, "utf8"), 0)
+      : Buffer.byteLength(res.body, "utf8");
+  const importsBytes = res.imports !== undefined ? Buffer.byteLength(res.imports.text, "utf8") : 0;
+  return bodyBytes + importsBytes;
 }
 
-/** Cap a multi-target `c80 body` batch within `budgetTokens` (~4 chars/token),
- *  dropping trailing targets whole once at least one symbol has been emitted
- *  or line-truncating the first symbol cleanly when it alone exceeds the cap. */
+/** Cap a multi-target `c80 body` batch within `budgetTokens` (~4 UTF-8
+ *  bytes/token): preserves full order when everything fits; under overflow,
+ *  enforces `maxChars` across both resolved and failed items, prioritizes
+ *  resolved (`ok: true`) items ahead of leading misses so partial-success
+ *  exit `0` is preserved, line-truncates the first resolved item if it alone
+ *  exceeds the cap, and preserves original relative order among admitted items. */
 export function applyBatchBodyBudget<T extends BatchBodyBudgetItem>(
   items: readonly T[],
   budgetTokens: number,
@@ -2867,79 +2878,260 @@ export function applyBatchBodyBudget<T extends BatchBodyBudgetItem>(
   const footerReserveChars = opts?.footerReserveChars ?? 0;
   const itemCosts = items.map((it) => measureItem(it));
 
-  const kept: T[] = [];
-  let usedChars = 0;
-  let emittedOkCount = 0;
-  let truncated = false;
-  let omittedCount = 0;
+  const totalAll =
+    itemCosts.reduce((sum, cost) => sum + cost, 0) + Math.max(0, items.length - 1) * separatorChars;
+  if (totalAll <= maxChars) {
+    return { items: [...items], truncated: false, omittedCount: 0 };
+  }
 
+  const okIndices: number[] = [];
+  const failedIndices: number[] = [];
   for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const sepCost = kept.length > 0 ? separatorChars : 0;
-    const itemChars = itemCosts[i];
+    if (items[i].ok && items[i].result !== undefined) {
+      okIndices.push(i);
+    } else {
+      failedIndices.push(i);
+    }
+  }
 
-    const fitsItem = (): boolean => {
-      const nextUsed = usedChars + sepCost + itemChars;
-      if (nextUsed > maxChars) {
-        return false;
-      }
-      if (footerReserveChars <= 0 || emittedOkCount === 0 || i === items.length - 1) {
-        return true;
-      }
-      if (nextUsed + footerReserveChars <= maxChars) {
-        return true;
-      }
-      // Admit without reserving footer space only if every remaining item also fits.
-      let totalRemaining = nextUsed;
-      for (let k = i + 1; k < items.length; k++) {
-        totalRemaining += separatorChars + itemCosts[k];
-        if (totalRemaining > maxChars) {
-          return false;
-        }
-      }
-      return true;
-    };
-
-    if (!item.ok || item.result === undefined) {
-      if (emittedOkCount > 0 && !fitsItem()) {
-        truncated = true;
-        omittedCount = items.length - i;
+  if (okIndices.length === 0) {
+    const kept: T[] = [];
+    let usedChars = 0;
+    for (let i = 0; i < items.length; i++) {
+      const sepCost = kept.length > 0 ? separatorChars : 0;
+      const reserve = i < items.length - 1 ? footerReserveChars : 0;
+      if (kept.length > 0 && usedChars + sepCost + itemCosts[i] + reserve > maxChars) {
         break;
       }
-      kept.push(item);
-      usedChars += sepCost + itemChars;
-      continue;
+      kept.push(items[i]);
+      usedChars += sepCost + itemCosts[i];
     }
+    const omittedCount = items.length - kept.length;
+    return { items: kept, truncated: omittedCount > 0, omittedCount };
+  }
 
-    if (fitsItem()) {
-      kept.push(item);
-      usedChars += sepCost + itemChars;
+  const picked: number[] = [];
+  const replacements = new Map<number, T>();
+  let usedChars = 0;
+  let emittedOkCount = 0;
+
+  for (const idx of okIndices) {
+    const sepCost = picked.length > 0 ? separatorChars : 0;
+    const reserve = picked.length + 1 < items.length ? footerReserveChars : 0;
+    if (usedChars + sepCost + itemCosts[idx] + reserve <= maxChars) {
+      picked.push(idx);
+      usedChars += sepCost + itemCosts[idx];
       emittedOkCount += 1;
       continue;
     }
-
     if (emittedOkCount === 0) {
-      const availBytes = Math.max(4, maxChars - usedChars - sepCost);
+      const availBytes = Math.max(4, maxChars - usedChars - sepCost - reserve);
       const availTokens = Math.max(1, Math.floor(availBytes / 4));
-      const res = item.result;
+      const res = items[idx].result!;
       const capped = applyBodyBudget(res, availTokens, {
         raw: opts?.raw,
         headerPath: opts?.headerPathFor?.(res.file),
         reexportPath: res.reexportedFrom ? opts?.headerPathFor?.(res.reexportedFrom.file) : undefined,
       });
-      kept.push({ ...item, result: capped });
+      const replacedItem = { ...items[idx], result: capped };
+      replacements.set(idx, replacedItem);
+      picked.push(idx);
+      usedChars += sepCost + measureItem(replacedItem);
       emittedOkCount += 1;
-      truncated = true;
-      omittedCount = items.length - (i + 1);
       break;
     }
-
-    truncated = true;
-    omittedCount = items.length - i;
     break;
   }
 
-  return { items: kept, truncated, omittedCount };
+  for (const idx of failedIndices) {
+    const sepCost = picked.length > 0 ? separatorChars : 0;
+    const reserve = picked.length + 1 < items.length ? footerReserveChars : 0;
+    if (usedChars + sepCost + itemCosts[idx] + reserve > maxChars) {
+      break;
+    }
+    picked.push(idx);
+    usedChars += sepCost + itemCosts[idx];
+  }
+
+  picked.sort((a, b) => a - b);
+  const omittedCount = items.length - picked.length;
+  return {
+    items: picked.map((idx) => replacements.get(idx) ?? items[idx]),
+    truncated: true,
+    omittedCount,
+  };
+}
+
+/** Deduplicate `--with-imports` across a multi-target `c80 body` batch by
+ *  canonical file path: the FIRST resolved (`ok: true`) target from each file
+ *  keeps its full `imports` slice; subsequent resolved targets from the same
+ *  file omit repeated `imports` and set `importsDeduped: true`. Unresolved /
+ *  failed targets never mark a file as emitted. */
+export function deduplicateBatchBodyImports<T extends BatchBodyBudgetItem>(items: readonly T[]): T[] {
+  if (items.length < 2) {
+    return [...items];
+  }
+  const emittedImportFiles = new Set<string>();
+  return items.map((item) => {
+    if (!item.ok || item.result === undefined) {
+      return item;
+    }
+    const res = item.result;
+    if (res.imports === undefined) {
+      return item;
+    }
+    const canonFile = canonicalRoot(res.file);
+    if (!emittedImportFiles.has(canonFile)) {
+      emittedImportFiles.add(canonFile);
+      return item;
+    }
+    const nextRes: BodyResult = { ...res, importsDeduped: true };
+    delete nextRes.imports;
+    return { ...item, result: nextRes };
+  });
+}
+
+function appendFormattedCodeLines(
+  out: string[],
+  text: string,
+  startLine: number,
+  endLine: number,
+  raw: boolean,
+): void {
+  if (raw) {
+    out.push(text);
+    return;
+  }
+  const width = String(endLine).length;
+  const srcLines = text.split("\n");
+  for (let i = 0; i < srcLines.length; i++) {
+    const ln = String(startLine + i).padStart(width, " ");
+    const line = srcLines[i];
+    out.push(line.length === 0 ? `${ln} |` : `${ln} | ${line}`);
+  }
+}
+
+function appendImportsSection(out: string[], shownPath: string, imports: ImportsSlice, raw: boolean): void {
+  out.push(`--- imports (${shownPath}:${imports.startLine}-${imports.endLine}) ---`);
+  appendFormattedCodeLines(out, imports.text, imports.startLine, imports.endLine, raw);
+}
+
+function displayBodyPath(absPath: string, workspaceRoot: string): string {
+  const realFile = canonicalRoot(absPath);
+  const realRoot = canonicalRoot(workspaceRoot);
+  const prefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+  if (realFile === realRoot || realFile.startsWith(prefix)) {
+    const rel = path.relative(realRoot, realFile);
+    if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join("/");
+    }
+  }
+  return realFile;
+}
+
+/** Format a single resolved `BodyResult` with 1-based line numbers (or verbatim
+ *  disk lines when `opts.raw` is true) for zero-re-read editing. */
+export function formatBodyText(
+  result: BodyResult,
+  workspaceRoot: string,
+  opts?: { raw?: boolean },
+): string {
+  const raw = opts?.raw === true;
+  const shownPath = displayBodyPath(result.file, workspaceRoot);
+  const reexportSuffix =
+    result.reexportedFrom !== undefined
+      ? ` (re-exported from ${displayBodyPath(result.reexportedFrom.file, workspaceRoot)}:${result.reexportedFrom.line})`
+      : "";
+  const hasMultiVariants =
+    result.variants !== undefined &&
+    (result.variants.length > 1 || (result.totalVariants !== undefined && result.totalVariants > 1));
+  if (hasMultiVariants && result.variants !== undefined) {
+    const totalVariantCount = result.totalVariants ?? result.variants.length;
+    const out = [
+      `${result.symbol} (${result.kind}, ${result.languageId}, ${totalVariantCount} #[cfg] variants) in ${shownPath}${reexportSuffix}`,
+    ];
+    if (result.imports !== undefined) {
+      appendImportsSection(out, shownPath, result.imports, raw);
+    } else if (result.importsDeduped === true) {
+      out.push(`// imports for ${shownPath} shown above`);
+    }
+    let anyVariantTruncated = false;
+    for (const variant of result.variants) {
+      out.push(`--- ${variant.cfg} (${shownPath}:${variant.startLine}-${variant.endLine}) ---`);
+      appendFormattedCodeLines(out, variant.body, variant.startLine, variant.endLine, raw);
+      if (variant.truncated) {
+        anyVariantTruncated = true;
+        const shown =
+          (variant.symbolEndLine ?? variant.endLine) - (variant.symbolStartLine ?? variant.startLine) + 1;
+        const byBudget = (variant.truncatedBy ?? result.truncatedBy) === "budget";
+        if (byBudget) {
+          out.push(
+            shown < variant.totalSymbolLines
+              ? `... (truncated by --budget: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --budget 0 for full body or c80 outline ${shownPath} --match <re>)`
+              : `... (truncated by --budget; re-run with --budget 0 for full body) [or c80 outline ${shownPath} --match <re>]`,
+          );
+        } else {
+          out.push(
+            `... (truncated: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
+          );
+        }
+      }
+    }
+    const omittedVariants =
+      result.totalVariants !== undefined ? Math.max(0, result.totalVariants - result.variants.length) : 0;
+    if (omittedVariants > 0) {
+      out.push(
+        `... (+${omittedVariants} more #[cfg] ${omittedVariants === 1 ? "variant" : "variants"} omitted by --budget)`,
+      );
+    } else if (
+      result.truncated &&
+      result.truncatedBy === "budget" &&
+      !anyVariantTruncated &&
+      result.importsTruncated === true
+    ) {
+      out.push(
+        result.imports === undefined
+          ? "... (imports omitted by --budget; re-run with --budget 0 for full output)"
+          : "... (imports truncated by --budget; re-run with --budget 0 for full output)",
+      );
+    }
+    return out.join("\n");
+  }
+
+  const loc = `${shownPath}:${result.startLine}-${result.endLine}`;
+  const out = [`${result.symbol} (${result.kind}, ${result.languageId}) in ${loc}${reexportSuffix}`];
+  appendFormattedCodeLines(out, result.body, result.startLine, result.endLine, raw);
+  if (result.truncated) {
+    const shown =
+      (result.symbolEndLine ?? result.endLine) - (result.symbolStartLine ?? result.startLine) + 1;
+    if (result.truncatedBy === "budget") {
+      if (shown < result.totalSymbolLines) {
+        out.push(
+          `... (truncated by --budget: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --budget 0 for full body or c80 outline ${shownPath} --match <re>)`,
+        );
+      } else if (result.importsTruncated === true) {
+        out.push(
+          result.imports === undefined
+            ? "... (imports omitted by --budget; re-run with --budget 0 for full output)"
+            : "... (imports truncated by --budget; re-run with --budget 0 for full output)",
+        );
+      } else {
+        out.push(
+          `... (truncated by --budget; re-run with --budget 0 for full body) [or c80 outline ${shownPath} --match <re>]`,
+        );
+      }
+    } else {
+      out.push(
+        `... (truncated: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
+      );
+    }
+  }
+  if (result.imports !== undefined) {
+    appendImportsSection(out, shownPath, result.imports, raw);
+  } else if (result.importsDeduped === true) {
+    out.push(`// imports for ${shownPath} shown above`);
+  }
+  return out.join("\n");
 }
 
 const REAL_DECLARATION_KINDS: ReadonlySet<OutlineSymbolKind> = new Set([
@@ -3079,7 +3271,7 @@ async function bodyWithExtractorInternal(
       ? params.context
       : 0;
   const budget =
-    params.budget !== undefined && Number.isInteger(params.budget) && params.budget > 0
+    params.budget !== undefined && Number.isInteger(params.budget) && params.budget >= 0
       ? params.budget
       : DEFAULT_BODY_BUDGET;
   const imports = params.withImports === true ? extractFileImports(rawText, params.languageId) : undefined;

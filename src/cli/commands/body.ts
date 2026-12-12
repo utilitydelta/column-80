@@ -6,6 +6,9 @@
 import * as fs from "fs";
 import * as path from "path";
 import {
+  AMBIGUOUS_BATCH_SHELL_SAFE_BYTES,
+  ambiguousSummaryMaxBytes,
+  classifyTargetInput,
   formatCandidateSummary,
   parseCallableTargetSpec,
   type AmbiguousCandidate,
@@ -15,13 +18,14 @@ import {
   DEFAULT_BODY_BUDGET,
   DEFAULT_BODY_MAX_LINES,
   applyBatchBodyBudget,
+  deduplicateBatchBodyImports,
+  formatBodyText,
   type BodyOutcomeData,
   type BodyResult,
 } from "../bodyCore";
 import { isInsideWorkspace } from "../callersCore";
 import { ensureDaemon, requestOnce } from "../daemonClient";
-import type { ImportsSlice } from "../importsSlice";
-import { languageForFile } from "../language";
+import { languageForFile, parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
 import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
@@ -44,6 +48,7 @@ export interface BodyOptions {
   withImports?: boolean;
   /** Non-negative token budget cap (0 = unlimited, default 0). */
   budget?: number;
+  lang?: string;
   root?: string;
   waitReadyMs: number;
   noWait: boolean;
@@ -91,128 +96,21 @@ function resolveTargetFilePath(rawFile: string, cwd: string, explicitRoot?: stri
   return resolveCommandFilePath(rawFile, cwd, explicitRoot);
 }
 
-function appendFormattedCodeLines(
-  out: string[],
-  text: string,
-  startLine: number,
-  endLine: number,
-  raw: boolean,
-): void {
-  if (raw) {
-    out.push(text);
-    return;
-  }
-  const width = String(endLine).length;
-  const srcLines = text.split("\n");
-  for (let i = 0; i < srcLines.length; i++) {
-    const ln = String(startLine + i).padStart(width, " ");
-    const line = srcLines[i];
-    out.push(line.length === 0 ? `${ln} |` : `${ln} | ${line}`);
-  }
-}
+export { formatBodyText };
 
-function appendImportsSection(out: string[], shownPath: string, imports: ImportsSlice, raw: boolean): void {
-  out.push(`--- imports (${shownPath}:${imports.startLine}-${imports.endLine}) ---`);
-  appendFormattedCodeLines(out, imports.text, imports.startLine, imports.endLine, raw);
-}
-
-/** Format a single resolved `BodyResult` with 1-based line numbers (or verbatim
- *  disk lines when `opts.raw` is true) for zero-re-read editing. */
-export function formatBodyText(
-  result: BodyResult,
-  workspaceRoot: string,
-  opts?: { raw?: boolean },
-): string {
-  const raw = opts?.raw === true;
-  const shownPath = displayPath(result.file, workspaceRoot);
-  const reexportSuffix =
-    result.reexportedFrom !== undefined
-      ? ` (re-exported from ${displayPath(result.reexportedFrom.file, workspaceRoot)}:${result.reexportedFrom.line})`
-      : "";
-  const hasMultiVariants =
-    result.variants !== undefined &&
-    (result.variants.length > 1 || (result.totalVariants !== undefined && result.totalVariants > 1));
-  if (hasMultiVariants && result.variants !== undefined) {
-    const totalVariantCount = result.totalVariants ?? result.variants.length;
-    const out = [
-      `${result.symbol} (${result.kind}, ${result.languageId}, ${totalVariantCount} #[cfg] variants) in ${shownPath}${reexportSuffix}`,
-    ];
-    if (result.imports !== undefined) {
-      appendImportsSection(out, shownPath, result.imports, raw);
+function mergeWarnings(...lists: ReadonlyArray<readonly string[] | undefined>): string[] {
+  const seen = new Set<string>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) {
+      continue;
     }
-    let anyVariantTruncated = false;
-    for (const variant of result.variants) {
-      out.push(`--- ${variant.cfg} (${shownPath}:${variant.startLine}-${variant.endLine}) ---`);
-      appendFormattedCodeLines(out, variant.body, variant.startLine, variant.endLine, raw);
-      if (variant.truncated) {
-        anyVariantTruncated = true;
-        const shown =
-          (variant.symbolEndLine ?? variant.endLine) - (variant.symbolStartLine ?? variant.startLine) + 1;
-        const byBudget = (variant.truncatedBy ?? result.truncatedBy) === "budget";
-        if (byBudget) {
-          out.push(
-            shown < variant.totalSymbolLines
-              ? `... (truncated by --budget: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --budget 0 for full body)`
-              : "... (truncated by --budget; re-run with --budget 0 for full body)",
-          );
-        } else {
-          out.push(
-            `... (truncated: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
-          );
-        }
+    for (const entry of list) {
+      if (typeof entry === "string" && entry.length > 0) {
+        seen.add(entry);
       }
     }
-    const omittedVariants =
-      result.totalVariants !== undefined ? Math.max(0, result.totalVariants - result.variants.length) : 0;
-    if (omittedVariants > 0) {
-      out.push(
-        `... (+${omittedVariants} more #[cfg] ${omittedVariants === 1 ? "variant" : "variants"} omitted by --budget)`,
-      );
-    } else if (
-      result.truncated &&
-      result.truncatedBy === "budget" &&
-      !anyVariantTruncated &&
-      result.importsTruncated === true
-    ) {
-      out.push(
-        result.imports === undefined
-          ? "... (imports omitted by --budget; re-run with --budget 0 for full output)"
-          : "... (imports truncated by --budget; re-run with --budget 0 for full output)",
-      );
-    }
-    return out.join("\n");
   }
-
-  const loc = `${shownPath}:${result.startLine}-${result.endLine}`;
-  const out = [`${result.symbol} (${result.kind}, ${result.languageId}) in ${loc}${reexportSuffix}`];
-  appendFormattedCodeLines(out, result.body, result.startLine, result.endLine, raw);
-  if (result.truncated) {
-    const shown =
-      (result.symbolEndLine ?? result.endLine) - (result.symbolStartLine ?? result.startLine) + 1;
-    if (result.truncatedBy === "budget") {
-      if (shown < result.totalSymbolLines) {
-        out.push(
-          `... (truncated by --budget: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --budget 0 for full body)`,
-        );
-      } else if (result.importsTruncated === true) {
-        out.push(
-          result.imports === undefined
-            ? "... (imports omitted by --budget; re-run with --budget 0 for full output)"
-            : "... (imports truncated by --budget; re-run with --budget 0 for full output)",
-        );
-      } else {
-        out.push("... (truncated by --budget; re-run with --budget 0 for full body)");
-      }
-    } else {
-      out.push(
-        `... (truncated: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
-      );
-    }
-  }
-  if (result.imports !== undefined) {
-    appendImportsSection(out, shownPath, result.imports, raw);
-  }
-  return out.join("\n");
+  return [...seen];
 }
 
 function failure(
@@ -312,14 +210,18 @@ export function buildBatchBodyOutcome(params: {
   };
 }
 
-function mapDaemonBodyItem(raw: DaemonBodyBatchItem, fallbackTarget: string): BatchBodyItem {
+function mapDaemonBodyItem(
+  raw: DaemonBodyBatchItem,
+  fallbackTarget: string,
+  summaryMaxBytes?: number,
+): BatchBodyItem {
   const target = raw.target || fallbackTarget;
   if (raw.status === "ok") {
     return { target, ok: true, result: raw.result };
   }
   if (raw.status === "ambiguous") {
     const candidates = Array.isArray(raw.candidates) ? raw.candidates : [];
-    const summary = formatCandidateSummary(candidates);
+    const summary = formatCandidateSummary(candidates, summaryMaxBytes);
     const message = summary ? `${raw.message} (${summary})` : raw.message;
     return {
       target,
@@ -406,89 +308,154 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       "--budget must be a non-negative integer",
     );
   }
-  const budget = opts.budget ?? DEFAULT_BODY_BUDGET;
-  const context = opts.context ?? 0;
-  const withImports = opts.withImports === true;
-  const raw = opts.raw === true;
-
-  // Single-target mode.
-  if (opts.targets.length === 1) {
-    const rawTarget = opts.targets[0];
-    const parsed = parseCallableTargetSpec(rawTarget);
-    if (parsed === undefined) {
+  let normalizedLang: string | undefined;
+  if (opts.lang !== undefined) {
+    normalizedLang = parseLanguageFlag(opts.lang);
+    if (normalizedLang === undefined) {
       return failure(
         fallbackWorkspaceRoot,
         started,
         opts.processStartMs,
         "usage",
-        `invalid target '${rawTarget}'; expected <file>::<symbol> or <file>:<line>`,
+        `invalid --lang '${opts.lang}'; expected one of: ${VALID_LANGUAGE_FLAG_LIST}`,
       );
     }
-
-    const targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
-    const workspaceRoot = explicitRoot ?? repoRootFor(targetFile, cwdRoot);
-
-    let stat: fs.Stats | undefined;
+  }
+  const budget = opts.budget ?? DEFAULT_BODY_BUDGET;
+  const context = opts.context ?? 0;
+  const withImports = opts.withImports === true;
+  const raw = opts.raw === true;
+  const targetFileExists = (filePart: string): boolean => {
+    const resolved = resolveTargetFilePath(filePart, cwdRoot, explicitRoot);
     try {
-      stat = fs.statSync(targetFile);
+      return fs.statSync(resolved).isFile();
     } catch {
-      stat = undefined;
+      return false;
     }
-    if (stat === undefined || !stat.isFile()) {
-      return failure(workspaceRoot, started, opts.processStartMs, "not-found", `file not found: ${parsed.filePath}`);
-    }
+  };
 
-    const languageId = languageForFile(targetFile);
-    if (languageId === undefined || !BODY_LANGUAGES.has(languageId)) {
+  // Single-target mode.
+  if (opts.targets.length === 1) {
+    const rawTarget = opts.targets[0];
+    const classified = classifyTargetInput(rawTarget, targetFileExists);
+    if (classified.kind === "invalid") {
       return failure(
-        workspaceRoot,
+        fallbackWorkspaceRoot,
         started,
         opts.processStartMs,
-        "unsupported-language",
-        `no body extractor handles ${path.extname(targetFile) || "this file type"}`,
+        "usage",
+        `invalid target '${rawTarget}'; expected <file>::<symbol>, <file>:<line>, or a bare symbol`,
       );
     }
 
-    const projectRoot = canonicalRoot(
-      projectRootForFile(targetFile, languageId) ??
-        (isInsideWorkspace(targetFile, workspaceRoot) ? workspaceRoot : path.dirname(targetFile)),
-    );
-    const spec: CallableSpec =
-      parsed.kind === "symbol"
-        ? { kind: "symbol", symbolSpec: parsed.symbolSpec }
-        : { kind: "line", line: parsed.line };
+    let workspaceRoot = fallbackWorkspaceRoot;
+    let targetFile: string | undefined;
+    let languageId: string | undefined;
+    let projectRoot: string | undefined;
+    let daemonParams: Record<string, unknown>;
+
+    if (classified.kind === "file") {
+      const parsed = classified.parsed;
+      targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
+      workspaceRoot = explicitRoot ?? repoRootFor(targetFile, cwdRoot);
+
+      let stat: fs.Stats | undefined;
+      try {
+        stat = fs.statSync(targetFile);
+      } catch {
+        stat = undefined;
+      }
+      if (stat === undefined || !stat.isFile()) {
+        return failure(workspaceRoot, started, opts.processStartMs, "not-found", `file not found: ${parsed.filePath}`);
+      }
+
+      languageId = languageForFile(targetFile);
+      if (languageId === undefined || !BODY_LANGUAGES.has(languageId)) {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "unsupported-language",
+          `no body extractor handles ${path.extname(targetFile) || "this file type"}`,
+        );
+      }
+
+      projectRoot = canonicalRoot(
+        projectRootForFile(targetFile, languageId) ??
+          (isInsideWorkspace(targetFile, workspaceRoot) ? workspaceRoot : path.dirname(targetFile)),
+      );
+      const spec: CallableSpec =
+        parsed.kind === "symbol"
+          ? { kind: "symbol", symbolSpec: parsed.symbolSpec }
+          : { kind: "line", line: parsed.line };
+
+      daemonParams = {
+        projectRoot,
+        workspaceRoot,
+        languageId,
+        file: targetFile,
+        target: spec,
+        noDoc: opts.noDoc,
+        maxLines: opts.maxLines ?? DEFAULT_BODY_MAX_LINES,
+        context,
+        withImports,
+        budget,
+        raw,
+        waitReadyMs: opts.waitReadyMs,
+        noWait: opts.noWait,
+      };
+    } else {
+      daemonParams = {
+        bareSymbol: classified.symbolSpec,
+        workspaceRoot,
+        ...(normalizedLang !== undefined ? { languageId: normalizedLang } : {}),
+        noDoc: opts.noDoc,
+        maxLines: opts.maxLines ?? DEFAULT_BODY_MAX_LINES,
+        context,
+        withImports,
+        budget,
+        raw,
+        waitReadyMs: opts.waitReadyMs,
+        noWait: opts.noWait,
+      };
+    }
 
     try {
       await ensureDaemon(workspaceRoot);
       const reply = (await requestOnce(
         workspaceRoot,
         "body",
-        {
-          projectRoot,
-          workspaceRoot,
-          languageId,
-          file: targetFile,
-          target: spec,
-          noDoc: opts.noDoc,
-          maxLines: opts.maxLines ?? DEFAULT_BODY_MAX_LINES,
-          context,
-          withImports,
-          budget,
-          raw,
-          waitReadyMs: opts.waitReadyMs,
-          noWait: opts.noWait,
-        },
+        daemonParams,
         opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
-      )) as BodyOutcomeData | { warming: true };
+      )) as
+        | (BodyOutcomeData & { warnings?: string[] })
+        | { status: "unsupported-language"; message: string; warnings?: string[] }
+        | { warming: true; languageId?: string; projectRoot?: string };
 
-      if ("warming" in reply && reply.warming === true) {
+      if ("warming" in reply) {
+        const warmLang = reply.languageId ?? languageId ?? normalizedLang ?? "language";
+        const warmRoot = reply.projectRoot ?? projectRoot ?? workspaceRoot;
         return failure(
           workspaceRoot,
           started,
           opts.processStartMs,
           "warming",
-          `the ${languageId} extractor is still warming; retry, or allow --wait-ready`,
-          { languageId, projectRoot },
+          `the ${warmLang} extractor is still warming; retry, or allow --wait-ready`,
+          { languageId: warmLang, projectRoot: warmRoot },
+        );
+      }
+
+      const replyWarnings = Array.isArray(reply.warnings) ? reply.warnings : [];
+
+      if (reply.status === "unsupported-language") {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "unsupported-language",
+          reply.message,
+          undefined,
+          mergeWarnings(replyWarnings),
         );
       }
 
@@ -501,12 +468,17 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
           "not-found",
           outcome.message,
           undefined,
-          csharpWarningsFor(languageId, projectRoot, targetFile),
+          mergeWarnings(
+            languageId !== undefined && projectRoot !== undefined && targetFile !== undefined
+              ? csharpWarningsFor(languageId, projectRoot, targetFile)
+              : undefined,
+            replyWarnings,
+          ),
         );
       }
       if (outcome.status === "ambiguous") {
         const candidates = Array.isArray(outcome.candidates) ? outcome.candidates : [];
-        const summary = formatCandidateSummary(candidates);
+        const summary = formatCandidateSummary(candidates, ambiguousSummaryMaxBytes(budget));
         const msg = summary ? `${outcome.message} (${summary})` : outcome.message;
         return failure(
           workspaceRoot,
@@ -515,16 +487,29 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
           "ambiguous-symbol",
           msg,
           {
-            languageId,
-            projectRoot,
-            file: targetFile,
+            ...(languageId !== undefined ? { languageId } : {}),
+            ...(projectRoot !== undefined ? { projectRoot } : {}),
+            ...(targetFile !== undefined ? { file: targetFile } : {}),
             candidates,
           },
-          csharpWarningsFor(languageId, projectRoot, targetFile),
+          mergeWarnings(
+            languageId !== undefined && projectRoot !== undefined && targetFile !== undefined
+              ? csharpWarningsFor(languageId, projectRoot, targetFile)
+              : undefined,
+            replyWarnings,
+          ),
         );
       }
 
       const result = outcome.result;
+      const resolvedFile = targetFile ?? result.file;
+      const resolvedLang = languageId ?? result.languageId;
+      const resolvedProjectRoot =
+        projectRoot ??
+        canonicalRoot(
+          projectRootForFile(resolvedFile, resolvedLang) ??
+            (isInsideWorkspace(resolvedFile, workspaceRoot) ? workspaceRoot : path.dirname(resolvedFile)),
+        );
       return {
         exitCode: EXIT_OK,
         text: formatBodyText(result, workspaceRoot, { raw }),
@@ -534,11 +519,11 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
           result,
           meta: {
             workspaceRoot,
-            projectRoot,
-            languageId,
+            projectRoot: resolvedProjectRoot,
+            languageId: resolvedLang,
             ...(opts.processStartMs !== undefined ? { coldStartMs: Math.max(0, started - opts.processStartMs) } : {}),
             queryMs: Date.now() - started,
-            warnings: csharpWarningsFor(languageId, projectRoot, targetFile),
+            warnings: mergeWarnings(csharpWarningsFor(resolvedLang, resolvedProjectRoot, resolvedFile), replyWarnings),
           },
         },
       };
@@ -558,14 +543,22 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
   // Multi-target batch mode: isolate invalid/missing/unsupported/ambiguous
   // items per target so remaining valid targets still resolve.
   const slots = new Array<BatchBodyItem>(opts.targets.length);
-  const daemonPayloads: Array<{
-    index: number;
-    targetRaw: string;
-    file: string;
-    languageId: string;
-    projectRoot: string;
-    target: CallableSpec;
-  }> = [];
+  type BatchBodyPayload =
+    | {
+        index: number;
+        targetRaw: string;
+        file: string;
+        languageId: string;
+        projectRoot: string;
+        target: CallableSpec;
+      }
+    | {
+        index: number;
+        targetRaw: string;
+        bareSymbol: string;
+        languageId?: string;
+      };
+  const daemonPayloads: BatchBodyPayload[] = [];
 
   let firstExistingFile: string | undefined;
   for (const rawTarget of opts.targets) {
@@ -587,18 +580,28 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
 
   for (let i = 0; i < opts.targets.length; i++) {
     const rawTarget = opts.targets[i];
-    const parsed = parseCallableTargetSpec(rawTarget);
-    if (parsed === undefined) {
+    const classified = classifyTargetInput(rawTarget, targetFileExists);
+    if (classified.kind === "invalid") {
       slots[i] = {
         target: rawTarget,
         ok: false,
         error: {
           code: "usage",
-          message: `invalid target '${rawTarget}'; expected <file>::<symbol> or <file>:<line>`,
+          message: `invalid target '${rawTarget}'; expected <file>::<symbol>, <file>:<line>, or a bare symbol`,
         },
       };
       continue;
     }
+    if (classified.kind === "bare-symbol") {
+      daemonPayloads.push({
+        index: i,
+        targetRaw: rawTarget,
+        bareSymbol: classified.symbolSpec,
+        ...(normalizedLang !== undefined ? { languageId: normalizedLang } : {}),
+      });
+      continue;
+    }
+    const parsed = classified.parsed;
     const targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
     let isFile = false;
     try {
@@ -644,13 +647,33 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
     });
   }
 
+  const capBatchBodySlots = (batchItems: readonly BatchBodyItem[]) =>
+    budget > 0
+      ? applyBatchBodyBudget(batchItems, budget, {
+          measureItemChars: (item) => {
+            const rendered =
+              item.ok && item.result !== undefined
+                ? formatBodyText(item.result, workspaceRoot, { raw })
+                : `${item.target}: ${item.error?.code ?? "internal"}: ${item.error?.message ?? "body failed"}`;
+            return Buffer.byteLength(rendered, "utf8");
+          },
+          separatorChars: Buffer.byteLength("\n---\n", "utf8"),
+          footerReserveChars: 64,
+          raw,
+          headerPathFor: (file) => displayPath(file, workspaceRoot),
+        })
+      : { items: [...batchItems], truncated: false, omittedCount: 0 };
+
   if (daemonPayloads.length === 0) {
+    const capped = capBatchBodySlots(slots);
     return buildBatchBodyOutcome({
-      items: slots,
+      items: capped.items,
       workspaceRoot,
       started,
       processStartMs: opts.processStartMs,
       raw,
+      truncated: capped.truncated,
+      omittedCount: capped.omittedCount,
     });
   }
 
@@ -660,13 +683,22 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       workspaceRoot,
       "bodyBatch",
       {
-        items: daemonPayloads.map((p) => ({
-          targetRaw: p.targetRaw,
-          file: p.file,
-          languageId: p.languageId,
-          projectRoot: p.projectRoot,
-          target: p.target,
-        })),
+        workspaceRoot,
+        items: daemonPayloads.map((p) =>
+          "bareSymbol" in p
+            ? {
+                targetRaw: p.targetRaw,
+                bareSymbol: p.bareSymbol,
+                ...(p.languageId !== undefined ? { languageId: p.languageId } : {}),
+              }
+            : {
+                targetRaw: p.targetRaw,
+                file: p.file,
+                languageId: p.languageId,
+                projectRoot: p.projectRoot,
+                target: p.target,
+              },
+        ),
         noDoc: opts.noDoc,
         maxLines: opts.maxLines ?? DEFAULT_BODY_MAX_LINES,
         context,
@@ -675,46 +707,94 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
         noWait: opts.noWait,
       },
       opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
-    )) as { items: DaemonBodyBatchItem[] };
+    )) as { items: DaemonBodyBatchItem[]; warnings?: string[] };
 
     const rawReplies = Array.isArray(reply?.items) ? reply.items : [];
+    const ambiguousEntries: Array<{
+      index: number;
+      targetRaw: string;
+      itemReply: Extract<DaemonBodyBatchItem, { status: "ambiguous" }>;
+    }> = [];
+    let okCount = 0;
+    let overheadBytes = Math.max(0, slots.length - 1) * 5 + 1;
+    for (const preSlot of slots) {
+      if (preSlot !== undefined && !preSlot.ok) {
+        const err = preSlot.error ?? { code: "internal", message: "body failed" };
+        overheadBytes += Buffer.byteLength(`${preSlot.target}: ${err.code}: ${err.message}`, "utf8");
+      }
+    }
     for (let j = 0; j < daemonPayloads.length; j++) {
       const payload = daemonPayloads[j];
       const itemReply = rawReplies[j];
       if (itemReply === undefined) {
-        slots[payload.index] = {
+        const mapped: BatchBodyItem = {
           target: payload.targetRaw,
           ok: false,
           error: { code: "daemon-error", message: "missing body batch item response" },
         };
+        slots[payload.index] = mapped;
+        overheadBytes += Buffer.byteLength(`${mapped.target}: ${mapped.error!.code}: ${mapped.error!.message}`, "utf8");
+      } else if (itemReply.status === "ambiguous") {
+        const target = itemReply.target || payload.targetRaw;
+        overheadBytes += Buffer.byteLength(`${target}: ambiguous-symbol: ${itemReply.message} ()`, "utf8");
+        ambiguousEntries.push({ index: payload.index, targetRaw: payload.targetRaw, itemReply });
       } else {
-        slots[payload.index] = mapDaemonBodyItem(itemReply, payload.targetRaw);
+        const mapped = mapDaemonBodyItem(itemReply, payload.targetRaw);
+        slots[payload.index] = mapped;
+        if (mapped.ok) {
+          okCount += 1;
+        } else {
+          const err = mapped.error ?? { code: "internal", message: "body failed" };
+          overheadBytes += Buffer.byteLength(`${mapped.target}: ${err.code}: ${err.message}`, "utf8");
+        }
+      }
+    }
+    if (ambiguousEntries.length > 0) {
+      const maxTotalBytes =
+        budget > 0
+          ? budget <= DEFAULT_BODY_BUDGET
+            ? Math.min(budget * 4, AMBIGUOUS_BATCH_SHELL_SAFE_BYTES)
+            : budget * 4
+          : undefined;
+      const perItemSummaryMaxBytes = ambiguousSummaryMaxBytes(budget, ambiguousEntries.length, {
+        okCount,
+        totalItems: slots.length,
+        overheadBytes,
+        ...(maxTotalBytes !== undefined ? { maxTotalBytes } : {}),
+      });
+      for (const entry of ambiguousEntries) {
+        slots[entry.index] = mapDaemonBodyItem(entry.itemReply, entry.targetRaw, perItemSummaryMaxBytes);
       }
     }
 
     const warningSet = new Set<string>();
+    if (Array.isArray(reply?.warnings)) {
+      for (const w of reply.warnings) {
+        if (typeof w === "string" && w.length > 0) {
+          warningSet.add(w);
+        }
+      }
+    }
     for (const payload of daemonPayloads) {
-      for (const w of csharpWarningsFor(payload.languageId, payload.projectRoot, payload.file)) {
-        warningSet.add(w);
+      if ("file" in payload) {
+        for (const w of csharpWarningsFor(payload.languageId, payload.projectRoot, payload.file)) {
+          warningSet.add(w);
+        }
+      } else {
+        const slot = slots[payload.index];
+        if (slot?.ok && slot.result !== undefined) {
+          const pRoot = canonicalRoot(
+            projectRootForFile(slot.result.file, slot.result.languageId) ?? workspaceRoot,
+          );
+          for (const w of csharpWarningsFor(slot.result.languageId, pRoot, slot.result.file)) {
+            warningSet.add(w);
+          }
+        }
       }
     }
 
-    const capped =
-      budget > 0
-        ? applyBatchBodyBudget(slots, budget, {
-            measureItemChars: (item) => {
-              const rendered =
-                item.ok && item.result !== undefined
-                  ? formatBodyText(item.result, workspaceRoot, { raw })
-                  : `${item.target}: ${item.error?.code ?? "internal"}: ${item.error?.message ?? "body failed"}`;
-              return Buffer.byteLength(rendered, "utf8");
-            },
-            separatorChars: Buffer.byteLength("\n---\n", "utf8"),
-            footerReserveChars: 64,
-            raw,
-            headerPathFor: (file) => displayPath(file, workspaceRoot),
-          })
-        : { items: slots, truncated: false, omittedCount: 0 };
+    const preparedSlots = withImports ? deduplicateBatchBodyImports(slots) : slots;
+    const capped = capBatchBodySlots(preparedSlots);
 
     return buildBatchBodyOutcome({
       items: capped.items,

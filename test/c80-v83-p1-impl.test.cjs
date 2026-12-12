@@ -71,10 +71,8 @@ test.after(() => {
 // 1. Frontier-default lift on `c80 shape`
 // ===========================================================================
 
-test("DEFAULT_SHAPE_BUDGET tracks frontier profile and shapeWithExtractor resolves 10 nested types without local-30B truncation", async () => {
-  const frontier = mod.contextBoundsFor("frontier");
-  assert.strictEqual(mod.DEFAULT_SHAPE_BUDGET, frontier.surfaceBudgetTok);
-  assert.strictEqual(mod.DEFAULT_SHAPE_BUDGET, 4000);
+test("DEFAULT_SHAPE_BUDGET uses shell-safe 2200 tokens and shapeWithExtractor resolves 10 nested types without local-30B truncation", async () => {
+  assert.strictEqual(mod.DEFAULT_SHAPE_BUDGET, 2200);
 
   const lines = [];
   const nestedCount = 10;
@@ -852,7 +850,7 @@ test("runOutline and runBody refuse invalid options with exit 2 usage before tou
   assert.strictEqual(badMaxLines.envelope.error.code, "usage");
 
   const badTarget = await mod.runBody({
-    targets: ["a.ts"],
+    targets: ["a.ts::"],
     noDoc: false,
     maxLines: 0,
     waitReadyMs: 1000,

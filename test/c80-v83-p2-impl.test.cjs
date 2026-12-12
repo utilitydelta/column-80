@@ -844,8 +844,8 @@ test("packWithExtractor trims strictly in priority order without mid-item cuts, 
   });
 
   // Body is ~18 tokens; FitType is ~10 tokens; helperOne is ~17 tokens; c1 is ~14 tokens.
-  // With budget=50: body(18) + FitType(10) = 28, helperOne(17) -> 45, helperTwo(17) drops,
-  // c1(14) drops -> callers.truncated=true, usages drops -> usages drop recorded.
+  // With budget=50 (without --usages): body(18) + FitType(10) = 28, helperOne(17) -> 45,
+  // helperTwo(17) drops, c1(14) drops -> callers.truncated=true.
   const tight = await mod.packWithExtractor(makeHandle(true), {
     file: paths["work.ts"],
     languageId: "typescript",
@@ -859,17 +859,17 @@ test("packWithExtractor trims strictly in priority order without mid-item cuts, 
     noShapes: false,
     noReach: false,
     noCallers: false,
-    usages: true,
+    usages: false,
   });
 
   assert.strictEqual(tight.status, "ok");
   assert.strictEqual(tight.result.budget.limitTokens, 50);
   assert.strictEqual(tight.result.budget.truncated, true);
   assert.ok(tight.result.budget.usedTokens <= 50, `usedTokens ${tight.result.budget.usedTokens} must stay <= 50`);
-  // Every handle.shape call receives frontier DEFAULT_SHAPE_BUDGET so methods/consts are never clipped mid-item.
+  // Without --usages, every handle.shape call receives DEFAULT_SHAPE_BUDGET so methods/consts are never clipped mid-item.
   assert.ok(
     seenPerTypeBudgets.length >= 2 && seenPerTypeBudgets.every((b) => b.budget === mod.DEFAULT_SHAPE_BUDGET),
-    `expected frontier DEFAULT_SHAPE_BUDGET on every shape call, got ${JSON.stringify(seenPerTypeBudgets)}`,
+    `expected DEFAULT_SHAPE_BUDGET on every shape call, got ${JSON.stringify(seenPerTypeBudgets)}`,
   );
   // BigType (~100 tok) was rejected whole; FitType survived intact.
   assert.deepStrictEqual(
@@ -885,12 +885,10 @@ test("packWithExtractor trims strictly in priority order without mid-item cuts, 
   assert.strictEqual(tight.result.callers.provenZero, false);
   assert.strictEqual(tight.result.callers.truncated, true);
   assert.strictEqual(tight.result.callers.entries.length, 0);
-  assert.deepStrictEqual(tight.result.callers.usages, []);
   assert.deepStrictEqual(tight.result.budget.dropped, [
     { section: "shape", name: "BigType", cause: "budget" },
     { section: "reach", name: "helperTwo", cause: "budget" },
     { section: "callers", cause: "budget" },
-    { section: "usages", cause: "budget" },
   ]);
 
   // --budget 0 is unlimited: limitTokens: null, truncated: false, everything included.

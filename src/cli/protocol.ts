@@ -7,6 +7,7 @@
  * envelope the blind tests pin.
  */
 
+import type { BatchFindItem, BatchFindResult, FindEntry, FindResult } from "./findCore";
 import type { ShapeResult } from "./shapeCore";
 import type { CallerEntry, CallersResult, InactiveCfgCandidate, ReachEntry, UsageWindowEntry } from "./callersCore";
 import type { RefEntry, RefsResult } from "./refsCore";
@@ -27,12 +28,16 @@ import type {
 
 export type {
   ActorStatBucket,
+  BatchFindItem,
+  BatchFindResult,
   BodyReexportOrigin,
   BodyResult,
   BodyTruncationCause,
   BodyVariant,
   CallerEntry,
   CallersResult,
+  FindEntry,
+  FindResult,
   ImportsSlice,
   InactiveCfgCandidate,
   OutlineCompaction,
@@ -66,7 +71,21 @@ export interface BatchOutlineItem {
 export interface BatchOutlineResult {
   batch: true;
   results: BatchOutlineItem[];
+  /** True when one or more positional arguments expanded a directory (`c80 outline <dir...>`). */
+  directory?: boolean;
+  /** Total workspace-owned code files discovered across expanded targets before capping/budgeting. */
+  totalFiles?: number;
+  /** Number of discovered files omitted by `DEFAULT_OUTLINE_DIR_MAX_FILES` or `--budget`. */
+  omittedFiles?: number;
+  /** True when directory output was compacted into grouped one-line per-file summaries. */
+  compacted?: boolean;
 }
+
+export type DirectoryOutlineResult = BatchOutlineResult & {
+  directory: true;
+  totalFiles: number;
+  omittedFiles: number;
+};
 
 export interface BatchBodyItem {
   target: string;
@@ -116,9 +135,12 @@ export interface BatchRefsItem {
 export interface BatchRefsResult {
   batch: true;
   results: BatchRefsItem[];
+  truncated?: boolean;
+  omittedCount?: number;
 }
 
 export type CliCommand =
+  | "find"
   | "verify"
   | "shape"
   | "callers"

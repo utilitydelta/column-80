@@ -42,12 +42,67 @@ interface InternalTsProgram {
   getFileIncludeReasons?(): Map<string, ReadonlyArray<{ kind?: number; file?: string }>>;
 }
 
+interface TsNavigateToItem {
+  name: string;
+  kind: string;
+  kindModifiers?: string;
+  matchKind?: string;
+  fileName: string;
+  textSpan: { start: number; length: number };
+  containerName?: string;
+  containerKind?: string;
+}
+
+const TS_NAV_TO_LSP_KIND: Readonly<Record<string, number>> = {
+  class: 5,
+  "local class": 5,
+  interface: 11,
+  enum: 10,
+  "enum member": 22,
+  type: 26,
+  method: 6,
+  function: 12,
+  "local function": 12,
+  property: 7,
+  getter: 7,
+  setter: 7,
+  constructor: 9,
+  module: 2,
+  script: 1,
+  var: 13,
+  "local var": 13,
+  let: 13,
+  const: 14,
+  parameter: 13,
+  alias: 13,
+};
+
+function positionAtOffset(text: string, offset: number): { line: number; character: number } {
+  const clamped = Math.max(0, Math.min(offset, text.length));
+  let line = 0;
+  let lastNl = -1;
+  for (let i = 0; i < clamped; i++) {
+    if (text.charCodeAt(i) === 10) {
+      line += 1;
+      lastNl = i;
+    }
+  }
+  return { line, character: clamped - lastNl - 1 };
+}
+
 interface InternalTsEntry {
   disposed?: boolean;
   currentFileNames?: () => string[];
   fileText?: (file: string) => string | undefined;
   service?: {
     getProgram?: () => InternalTsProgram | undefined;
+    getNavigateToItems?: (
+      searchValue: string,
+      maxResultCount?: number,
+      fileName?: string,
+      excludeDtsFiles?: boolean,
+      excludeLibFiles?: boolean,
+    ) => readonly TsNavigateToItem[];
   };
 }
 
@@ -607,6 +662,80 @@ class TsHost {
     return undefined;
   }
 
+  workspaceSymbols(query: string): unknown[] {
+    const trimmed = query.trim();
+    if (trimmed.length === 0) {
+      return [];
+    }
+    const out: unknown[] = [];
+    const seen = new Set<string>();
+    const textCache = new Map<string, string | undefined>();
+    for (const entry of this.entries) {
+      const internal = entry as unknown as InternalTsEntry;
+      if (internal.disposed === true || typeof internal.service?.getNavigateToItems !== "function") {
+        continue;
+      }
+      let hits: readonly TsNavigateToItem[];
+      try {
+        hits = internal.service.getNavigateToItems(trimmed, 2048, undefined, false, true);
+      } catch {
+        continue;
+      }
+      for (const hit of hits) {
+        if (typeof hit.name !== "string" || typeof hit.fileName !== "string") {
+          continue;
+        }
+        const file = canonicalRoot(hit.fileName);
+        let text = textCache.get(file);
+        if (text === undefined && !textCache.has(file)) {
+          text = internal.fileText?.(file) ?? internal.fileText?.(hit.fileName);
+          if (text === undefined) {
+            try {
+              text = fs.readFileSync(file, "utf8");
+            } catch {
+              text = undefined;
+            }
+          }
+          textCache.set(file, text);
+        }
+        if (text === undefined) {
+          continue;
+        }
+        const startOffset = hit.textSpan?.start ?? 0;
+        const endOffset = startOffset + Math.max(0, hit.textSpan?.length ?? 0);
+        const start = positionAtOffset(text, startOffset);
+        const end = positionAtOffset(text, endOffset);
+        const uri = pathToFileURL(file).href;
+        const key = `${uri}\u0000${start.line}\u0000${start.character}\u0000${hit.name}\u0000${hit.containerName ?? ""}`;
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        out.push({
+          name: hit.name,
+          kind: TS_NAV_TO_LSP_KIND[hit.kind] ?? 13,
+          ...(typeof hit.containerName === "string" && hit.containerName.length > 0
+            ? { containerName: hit.containerName }
+            : {}),
+          ...(typeof hit.containerKind === "string" && hit.containerKind.length > 0
+            ? { containerKind: hit.containerKind }
+            : {}),
+          ...(typeof hit.kindModifiers === "string" && hit.kindModifiers.length > 0
+            ? { kindModifiers: hit.kindModifiers }
+            : {}),
+          location: {
+            uri,
+            range: {
+              start: { line: start.line, character: start.character },
+              end: { line: end.line, character: end.character },
+            },
+          },
+        });
+      }
+    }
+    return out;
+  }
+
   async shape(params: ShapeParams): Promise<ShapeOutcomeData> {
     const effectiveLang = params.languageId ?? "typescript";
     const ownerByCursor = new Map<SourceCursor, number>();
@@ -1034,6 +1163,10 @@ parentPort?.on("message", (message: WorkerRequest) => {
         case "documentSymbols":
           if (!started) throw new Error("ts worker is not started");
           reply({ id: message.id, ok: true, result: await host.documentSymbols(String(params.uri)) });
+          return;
+        case "workspaceSymbols":
+          if (!started) throw new Error("ts worker is not started");
+          reply({ id: message.id, ok: true, result: host.workspaceSymbols(String(params.query ?? "")) });
           return;
         case "resolveType": {
           if (!started) throw new Error("ts worker is not started");

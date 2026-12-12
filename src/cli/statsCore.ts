@@ -12,6 +12,7 @@ export const MAX_ACTOR_LEN = 96;
 export const MAX_TARGET_LEN = 160;
 
 export const RECORDED_COMMANDS: ReadonlySet<string> = new Set([
+  "find",
   "outline",
   "body",
   "pack",

@@ -1593,8 +1593,19 @@ test("Surface 4A [Live TS E2E]: c80 shape cross-batch transitive deduplication a
       }
     });
 
-    await t.test("single-type default SoloBig preserves --budget 4000 (not lowered to batch default)", async () => {
-      const textRes = await runC80(["shape", "SoloBig", "--lang", "ts"], {
+    await t.test("single-type SoloBig uses shell-safe default <= 9,500 B while explicit --budget 4000 exceeds 10,240 B", async () => {
+      const defaultRes = await runC80(["shape", "SoloBig", "--lang", "ts"], {
+        cwd: sb.ws,
+        runtimeDir: sb.runtimeDir,
+      });
+      assert.strictEqual(defaultRes.status, 0);
+      const defaultBytes = Buffer.byteLength(defaultRes.stdout, "utf8");
+      assert.ok(
+        defaultBytes <= 9500,
+        `SoloBig single-type default (--budget 2200) must stay <= 9,500 B, got ${defaultBytes}B`,
+      );
+
+      const textRes = await runC80(["shape", "SoloBig", "--lang", "ts", "--budget", "4000"], {
         cwd: sb.ws,
         runtimeDir: sb.runtimeDir,
       });
@@ -1602,15 +1613,15 @@ test("Surface 4A [Live TS E2E]: c80 shape cross-batch transitive deduplication a
       const soloBytes = Buffer.byteLength(textRes.stdout, "utf8");
       assert.ok(
         soloBytes > 10240,
-        `SoloBig single-type default (--budget 4000) must exceed batch cap 10,240B, got ${soloBytes}B`,
+        `SoloBig explicit --budget 4000 must exceed batch cap 10,240B, got ${soloBytes}B`,
       );
 
-      const jsonRes = await runC80(["shape", "SoloBig", "--lang", "ts", "--json"], {
+      const jsonRes = await runC80(["shape", "SoloBig", "--lang", "ts", "--budget", "4000", "--json"], {
         cwd: sb.ws,
         runtimeDir: sb.runtimeDir,
       });
-      const env = assertOk(jsonRes, "ts single SoloBig --json", "shape");
-      assert.deepStrictEqual(env.result.dropped, [], "SoloBig must fit single-type default --budget 4000 without drops");
+      const env = assertOk(jsonRes, "ts single SoloBig --budget 4000 --json", "shape");
+      assert.deepStrictEqual(env.result.dropped, [], "SoloBig must fit explicit --budget 4000 without drops");
     });
 
     await t.test("explicit --budget <n> on batch honors tighter and looser budgets", async () => {

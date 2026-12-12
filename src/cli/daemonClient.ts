@@ -213,6 +213,12 @@ async function isAlive(repoRoot: string): Promise<boolean> {
   }
 }
 
+/** Return true when a live `c80d` daemon is already listening for `repoRoot`,
+ *  without spawning a daemon or creating runtime directories on disk. */
+export async function isDaemonRunning(repoRoot: string): Promise<boolean> {
+  return isAlive(canonicalRoot(repoRoot));
+}
+
 /** Ensure a daemon is listening, spawning one detached when it is not. The
  *  daemon's own lock directory makes ten concurrent starters collapse to one
  *  process. */

@@ -74,6 +74,7 @@ export interface WarmExtractor {
   notifyWatchedFiles?(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): Promise<void>;
   invalidateDiskVersions?(): Promise<void>;
   documentSymbols(uri: string): Promise<unknown>;
+  workspaceSymbols?(query: string): Promise<unknown>;
   definition?(cursor: SourceCursor): Promise<DefinitionLocation | undefined>;
   resolveType(name: string): Promise<SourceCursor | undefined>;
   supportsCallHierarchy?(): boolean;
@@ -279,6 +280,12 @@ class StdioHandle implements WarmExtractor {
   }
   async documentSymbols(uri: string): Promise<unknown> {
     return await this.ex.documentSymbols(uri);
+  }
+  async workspaceSymbols(query: string): Promise<unknown> {
+    if (typeof this.ex.workspaceSymbols !== "function") {
+      return [];
+    }
+    return await this.ex.workspaceSymbols(query);
   }
   async definition(cursor: SourceCursor): Promise<DefinitionLocation | undefined> {
     return await this.ex.definition(cursor);
@@ -502,6 +509,9 @@ class TsHandle implements WarmExtractor {
   async documentSymbols(uri: string): Promise<unknown> {
     return await this.client.documentSymbols(uri);
   }
+  async workspaceSymbols(query: string): Promise<unknown> {
+    return await this.client.workspaceSymbols(query);
+  }
   async resolveType(name: string): Promise<SourceCursor | undefined> {
     return await this.client.resolveType(name);
   }
@@ -671,7 +681,29 @@ export function projectRootForLanguage(startDir: string, languageId: string): st
   }
 }
 
-const SKIP_DIRS = new Set(["node_modules", "target", ".venv", ".git", "bin", "obj", "dist", "build", "coverage", ".next"]);
+const SKIP_DIRS = new Set([
+  "node_modules",
+  "target",
+  ".venv",
+  "venv",
+  "vendor",
+  "__pycache__",
+  ".tox",
+  ".nox",
+  ".git",
+  "bin",
+  "obj",
+  "dist",
+  "build",
+  "coverage",
+  ".next",
+  // Avoid auto-crawling embedded test-fixture projects when scanning downward
+  // from a workspace root (explicit `--root` inside a fixture still detects
+  // its own root manifest directly).
+  "fixtures",
+  "__fixtures__",
+  "testdata",
+]);
 
 /** A cheap manifest scan for `c80 warm` with no `--lang`: the nearest project
  *  at/above the root plus a bounded (depth 2) scan BELOW it, so a monorepo whose
@@ -751,6 +783,113 @@ export function languagesAtRoot(repoRoot: string): Array<{ projectRoot: string; 
   };
   walkDown(repoRoot, 0);
   return out;
+}
+
+const FIND_LANGUAGE_ORDER: readonly LanguageId[] = [
+  "rust",
+  "go",
+  "typescript",
+  "python",
+  "csharp",
+];
+
+function isSameOrInsidePath(candidate: string, root: string): boolean {
+  const c = canonicalRoot(candidate);
+  const r = canonicalRoot(root);
+  return c === r || c.startsWith(`${r}${path.sep}`);
+}
+
+/** Discover workspace language roots for `c80 find` and bare-symbol resolution
+ *  in deterministic order, combining warm extractors with root manifests
+ *  (`Cargo.toml`, `go.mod`, `tsconfig.json`/`jsconfig.json`/`package.json`,
+ *  `pyproject.toml`/`requirements.txt`/`pyrightconfig.json`/`setup.py`, and
+ *  `*.slnx`/`*.sln`/`*.csproj`). Stops upward inheritance across `.git`
+ *  boundaries so isolated workspaces never inherit unrelated ancestor manifests. */
+export function discoverWorkspaceLanguages(
+  workspaceRoot: string,
+  warmEntries: ReadonlyArray<{ projectRoot: string; languageId: LanguageId }> = [],
+): Array<{ projectRoot: string; languageId: LanguageId }> {
+  const canonWs = canonicalRoot(workspaceRoot);
+  const wsHasGit = fs.existsSync(path.join(canonWs, ".git"));
+  const withinScope = (root: string): boolean => {
+    if (isSameOrInsidePath(root, canonWs)) {
+      return true;
+    }
+    return !wsHasGit && isSameOrInsidePath(canonWs, root);
+  };
+
+  const byKey = new Map<string, { projectRoot: string; languageId: LanguageId }>();
+  const add = (root: string, languageId: LanguageId): void => {
+    const canonical = canonicalRoot(root);
+    if (!withinScope(canonical)) {
+      return;
+    }
+    const effective =
+      languageId === "typescript" && canonical !== canonWs
+        ? (() => {
+            const promoted = tsProjectRoot(canonical);
+            return promoted !== undefined && withinScope(promoted) ? canonicalRoot(promoted) : canonical;
+          })()
+        : canonical;
+    const key = `${languageId}\u0000${effective}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { projectRoot: effective, languageId });
+    }
+  };
+
+  for (const warm of warmEntries) {
+    add(warm.projectRoot, warm.languageId);
+  }
+  for (const detected of languagesAtRoot(canonWs)) {
+    add(detected.projectRoot, detected.languageId);
+  }
+
+  // Also detect plain JavaScript workspaces anchored by `package.json` without
+  // a `tsconfig.json` or `jsconfig.json` (at root or up to depth 2 below).
+  const hasCoveringTsRoot = (dir: string): boolean => {
+    for (const entry of byKey.values()) {
+      if (entry.languageId === "typescript" && isSameOrInsidePath(dir, entry.projectRoot)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const scanPackageJson = (dir: string, depth: number): void => {
+    if (depth > 2 || byKey.size >= 16) {
+      return;
+    }
+    if (fs.existsSync(path.join(dir, "package.json")) && !hasCoveringTsRoot(dir)) {
+      add(dir, "typescript");
+    }
+    if (depth === 2) {
+      return;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (byKey.size >= 16) {
+        return;
+      }
+      if (!entry.isDirectory() || SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) {
+        continue;
+      }
+      scanPackageJson(path.join(dir, entry.name), depth + 1);
+    }
+  };
+  scanPackageJson(canonWs, 0);
+
+  return [...byKey.values()].sort((a, b) => {
+    const la = FIND_LANGUAGE_ORDER.indexOf(a.languageId);
+    const lb = FIND_LANGUAGE_ORDER.indexOf(b.languageId);
+    if (la !== lb) {
+      return la - lb;
+    }
+    return a.projectRoot < b.projectRoot ? -1 : a.projectRoot > b.projectRoot ? 1 : 0;
+  });
 }
 
 function languageKind(languageId: string): LanguageId | undefined {
@@ -1153,6 +1292,23 @@ export class ProjectPool {
       // A dead server is still replaceable.
     }
     await this.get(projectRoot, languageId);
+  }
+
+  warmLanguageEntries(): Array<{ projectRoot: string; languageId: LanguageId }> {
+    const out: Array<{ projectRoot: string; languageId: LanguageId }> = [];
+    for (const [key, entry] of this.entries) {
+      if (entry.state === "error") {
+        continue;
+      }
+      if (entry.handle !== undefined && entry.handle.healthy !== undefined && !entry.handle.healthy()) {
+        continue;
+      }
+      const [languageId, projectRoot] = key.split("\u0000");
+      if (languageId && projectRoot) {
+        out.push({ projectRoot, languageId: languageId as LanguageId });
+      }
+    }
+    return out;
   }
 
   async status(): Promise<ExtractorStatus[]> {

@@ -5,7 +5,13 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { formatCandidateSummary, parseCallableTargetSpec, type AmbiguousCandidate, type CallableSpec } from "../addressing";
+import {
+  ambiguousSummaryMaxBytes,
+  formatCandidateSummary,
+  parseCallableTargetSpec,
+  type AmbiguousCandidate,
+  type CallableSpec,
+} from "../addressing";
 import { isInsideWorkspace } from "../callersCore";
 import { ensureDaemon, requestOnce } from "../daemonClient";
 import { languageForFile } from "../language";
@@ -14,17 +20,16 @@ import {
   DEFAULT_PACK_MAX_CALLERS,
   DEFAULT_PACK_MAX_LINES,
   DEFAULT_PACK_MAX_TYPES,
+  formatPackText,
   type PackOutcomeData,
   type PackResult,
 } from "../packCore";
 import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
-import { formatInactiveCfgCandidatesLines, inactiveFeatureWarningsFor } from "../rustFeatures";
+import { inactiveFeatureWarningsFor } from "../rustFeatures";
 import { EXIT_OK, EXIT_REFUSAL, type CliEnvelope, type CliErrorCode } from "../protocol";
-import type { ShapeResult } from "../shapeCore";
 import { MAX_CONTEXT_LINES, MIN_CONTEXT_LINES } from "../verbatimWindows";
-import { formatBodyText } from "./body";
 
 export interface PackOptions {
   target: string;
@@ -62,131 +67,11 @@ const PACK_LANGUAGES = new Set([
   "csharp",
 ]);
 
-function displayPath(absPath: string, workspaceRoot: string): string {
-  const realFile = canonicalRoot(absPath);
-  const realRoot = canonicalRoot(workspaceRoot);
-  if (isInsideWorkspace(realFile, realRoot)) {
-    const rel = path.relative(realRoot, realFile);
-    if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      return rel.split(path.sep).join("/");
-    }
-  }
-  return realFile;
-}
-
 function resolveTargetFilePath(rawFile: string, cwd: string, explicitRoot?: string): string {
   return resolveCommandFilePath(rawFile, cwd, explicitRoot);
 }
 
-function formatPackShape(shape: ShapeResult, workspaceRoot: string): string {
-  const loc =
-    shape.definedIn !== undefined
-      ? shape.definedLine !== undefined
-        ? `${displayPath(shape.definedIn, workspaceRoot)}:${shape.definedLine}`
-        : displayPath(shape.definedIn, workspaceRoot)
-      : "?";
-  return [
-    `${shape.typeName} (${shape.languageId}) in ${loc}`,
-    ...(shape.importLine !== undefined ? [`import: ${shape.importLine}`] : []),
-    shape.block.trimEnd(),
-  ]
-    .filter((part) => part.length > 0)
-    .join("\n");
-}
-
-/** Format a resolved `PackResult` into section-delimited scannable text. */
-export function formatPackText(result: PackResult, workspaceRoot: string): string {
-  const sections: string[] = [];
-
-  sections.push(`=== body ===\n${formatBodyText(result.body, workspaceRoot)}`);
-
-  if (result.imports !== undefined) {
-    sections.push(
-      `--- imports (${displayPath(result.file, workspaceRoot)}:${result.imports.startLine}-${result.imports.endLine}) ---\n${result.imports.text}`,
-    );
-  }
-
-  if (result.shapes !== undefined) {
-    const body =
-      result.shapes.length === 0
-        ? "  (none)"
-        : result.shapes.map((s) => formatPackShape(s, workspaceRoot)).join("\n\n");
-    sections.push(`=== shapes ===\n${body}`);
-  }
-
-  if (result.reach !== undefined) {
-    const body =
-      result.reach.length === 0
-        ? "  (none)"
-        : result.reach
-            .map((r) => `  ${displayPath(r.file, workspaceRoot)}:${r.line}  ${r.name}  | ${r.signature}`)
-            .join("\n");
-    sections.push(`=== reach ===\n${body}`);
-  }
-
-  if (result.callers !== undefined) {
-    const c = result.callers;
-    const lines: string[] = [];
-    if (c.entries.length === 0 && c.provenZero) {
-      lines.push("0 callers (provenZero)");
-    } else if (c.entries.length === 0 && !c.truncated && c.blastCount === 0) {
-      const baseReason = c.unverifiedReason ?? "unknown";
-      const extraTestNote =
-        c.filteredTestCount !== undefined && c.filteredTestCount > 0 && !baseReason.includes("--no-tests")
-          ? `; ${c.filteredTestCount} ${c.filteredTestCount === 1 ? "test caller" : "test callers"} excluded by --no-tests`
-          : "";
-      lines.push(`0 callers (unverified: ${baseReason}${extraTestNote})`);
-    } else {
-      const unit = c.blastCount === 1 ? "caller" : "callers";
-      const suffixParts: string[] = [];
-      if (c.filteredTestCount !== undefined && c.filteredTestCount > 0) {
-        const testUnit = c.filteredTestCount === 1 ? "test caller" : "test callers";
-        suffixParts.push(`${c.filteredTestCount} ${testUnit} excluded by --no-tests`);
-      }
-      if (c.truncated) {
-        suffixParts.push("truncated");
-      }
-      if (c.unverifiedReason !== undefined && c.unverifiedReason.length > 0) {
-        suffixParts.push(`unverified: ${c.unverifiedReason}`);
-      }
-      const suffix = suffixParts.length > 0 ? ` (${suffixParts.join("; ")})` : "";
-      lines.push(`${c.blastCount} ${unit}${suffix}`);
-      for (const entry of c.entries) {
-        const loc = `${displayPath(entry.file, workspaceRoot)}:${entry.line}`;
-        lines.push(entry.snippet !== undefined ? `  ${loc}  ${entry.name}  | ${entry.snippet}` : `  ${loc}  ${entry.name}`);
-      }
-    }
-    const inactiveLines = formatInactiveCfgCandidatesLines(c.inactiveCfgCandidates, workspaceRoot);
-    if (inactiveLines.length > 0) {
-      lines.push(...inactiveLines);
-    }
-    sections.push(`=== callers ===\n${lines.join("\n")}`);
-
-    if (c.usages !== undefined) {
-      const body =
-        c.usages.length === 0
-          ? "  (none)"
-          : c.usages
-              .map((u) => `${displayPath(u.file, workspaceRoot)}:${u.startLine}-${u.endLine}\n${u.text}`)
-              .join("\n");
-      sections.push(`=== usages ===\n${body}`);
-    }
-  }
-
-  const budgetBase =
-    result.budget.limitTokens === null
-      ? `budget: ${result.budget.usedTokens} tokens (unlimited)`
-      : `budget: ${result.budget.usedTokens}/${result.budget.limitTokens} tokens`;
-  const droppedSuffix =
-    result.budget.dropped.length > 0
-      ? ` (dropped: ${result.budget.dropped
-          .map((d) => (d.name !== undefined ? `${d.section}:${d.name}(${d.cause})` : `${d.section}(${d.cause})`))
-          .join(", ")})`
-      : "";
-  sections.push(`${budgetBase}${droppedSuffix}`);
-
-  return sections.join("\n\n");
-}
+export { formatPackText };
 
 function failure(
   workspaceRoot: string,
@@ -325,6 +210,8 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
       ? { kind: "symbol", symbolSpec: parsed.symbolSpec }
       : { kind: "line", line: parsed.line };
 
+  const effectiveBudget = opts.budget ?? DEFAULT_PACK_BUDGET;
+
   try {
     await ensureDaemon(workspaceRoot);
     const reply = (await requestOnce(
@@ -336,7 +223,7 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
         languageId,
         file: targetFile,
         target: spec,
-        budget: opts.budget ?? DEFAULT_PACK_BUDGET,
+        budget: effectiveBudget,
         maxTypes: opts.maxTypes ?? DEFAULT_PACK_MAX_TYPES,
         maxLines: opts.maxLines ?? DEFAULT_PACK_MAX_LINES,
         maxCallers: opts.maxCallers ?? DEFAULT_PACK_MAX_CALLERS,
@@ -378,7 +265,7 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
     }
     if (outcome.status === "ambiguous") {
       const candidates: AmbiguousCandidate[] = Array.isArray(outcome.candidates) ? outcome.candidates : [];
-      const summary = formatCandidateSummary(candidates);
+      const summary = formatCandidateSummary(candidates, ambiguousSummaryMaxBytes(effectiveBudget));
       const msg = summary ? `${outcome.message} (${summary})` : outcome.message;
       return failure(
         workspaceRoot,

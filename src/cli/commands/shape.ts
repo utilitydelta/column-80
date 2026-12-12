@@ -11,10 +11,14 @@ import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
 import { ensureDaemon, requestOnce } from "../daemonClient";
 import { languagesAtRoot, projectRootForFile, projectRootForLanguage } from "../projectPool";
 import { languageForFile, parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
-import { formatCandidateSummary, type AmbiguousCandidate } from "../addressing";
+import {
+  ambiguousSummaryMaxBytes,
+  formatCandidateSummary,
+  type AmbiguousCandidate,
+} from "../addressing";
 import { isInsideWorkspace } from "../callersCore";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
-import { DEFAULT_SHAPE_BATCH_BUDGET, type ShapeResult } from "../shapeCore";
+import { DEFAULT_SHAPE_BATCH_BUDGET, SHAPE_SHELL_SAFE_BYTES, sliceUtf8Safe, type ShapeResult } from "../shapeCore";
 import type { BatchShapeItem, BatchShapeResult, CliEnvelope, CliErrorCode } from "../protocol";
 import { EXIT_OK, EXIT_REFUSAL } from "../protocol";
 
@@ -84,7 +88,7 @@ export function formatShapeText(shape: ShapeResult, workspaceRoot?: string): str
     .join("\n");
 }
 
-const DEFAULT_SHAPE_BATCH_BYTE_CEILING = 10_000;
+const DEFAULT_SHAPE_BATCH_BYTE_CEILING = SHAPE_SHELL_SAFE_BYTES;
 const BATCH_SHAPE_TRUNC_MARKER = "// ... truncated by batch budget";
 
 function enforceDefaultBatchShapeByteCap(
@@ -112,8 +116,10 @@ function enforceDefaultBatchShapeByteCap(
     }
   }
 
+  const origIndices = items.map((_, i) => i);
+
   const rebuildItem = (idx: number): void => {
-    const st = states.get(idx);
+    const st = states.get(origIndices[idx]);
     const item = items[idx];
     if (st === undefined || !item.ok || item.result === undefined) {
       return;
@@ -288,8 +294,42 @@ function enforceDefaultBatchShapeByteCap(
     syncSectionBytes(bestIdx);
   }
 
+  // Pass 2b: Before dropping sibling types, slice oversized 1-line blocks at
+  // UTF-8 codepoint boundaries (keeping a readable floor so large batches still
+  // drop excess trailing types cleanly in Pass 3).
+  const MIN_SIBLING_LINE_BYTES = 160;
+  while (totalBytes > byteCeiling) {
+    let bestIdx = -1;
+    let bestBlockBytes = MIN_SIBLING_LINE_BYTES;
+    for (const [idx, st] of states.entries()) {
+      if (st.keptCount !== 1) {
+        continue;
+      }
+      const lineBytes = Buffer.byteLength(st.baseLines[0] ?? "", "utf8");
+      if (lineBytes > bestBlockBytes) {
+        bestBlockBytes = lineBytes;
+        bestIdx = idx;
+      }
+    }
+    if (bestIdx < 0) {
+      break;
+    }
+    const st = states.get(bestIdx)!;
+    const curLine = st.baseLines[0] ?? "";
+    const excess = totalBytes - byteCeiling;
+    const targetBytes = Math.max(MIN_SIBLING_LINE_BYTES, bestBlockBytes - excess);
+    const sliced = sliceUtf8Safe(curLine, targetBytes, " ...");
+    if (sliced === curLine || Buffer.byteLength(sliced, "utf8") >= bestBlockBytes) {
+      break;
+    }
+    st.baseLines = [sliced];
+    rebuildItem(bestIdx);
+    syncSectionBytes(bestIdx);
+  }
+
   // Pass 3: Extreme fallback when minimal 1-line blocks + headers still exceed
-  // `byteCeiling`: omit trailing items with a concise footer.
+  // `byteCeiling`: omit failed items from the tail first before ever dropping
+  // resolved types, preserving relative order of surviving items and exit 0.
   let omittedCount = 0;
   const formatFooter = (count: number): string =>
     count > 0 ? `\n... (+${count} more ${count === 1 ? "type" : "types"} omitted by batch budget)` : "";
@@ -298,11 +338,49 @@ function enforceDefaultBatchShapeByteCap(
     if (totalBytes + footerBytes <= byteCeiling) {
       break;
     }
-    const removedBytes = sectionBytes.pop() ?? 0;
-    items.pop();
-    textSections.pop();
+    let removeIdx = -1;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (!items[i].ok) {
+        removeIdx = i;
+        break;
+      }
+    }
+    if (removeIdx < 0) {
+      removeIdx = items.length - 1;
+    }
+    const [removedBytes = 0] = sectionBytes.splice(removeIdx, 1);
+    items.splice(removeIdx, 1);
+    textSections.splice(removeIdx, 1);
+    origIndices.splice(removeIdx, 1);
     totalBytes -= removedBytes + sepBytes;
     omittedCount += 1;
+  }
+
+  // Pass 4: Final UTF-8 single-line slice when even a single remaining 1-line
+  // item (+ optional footer) still exceeds `byteCeiling` (covering both resolved
+  // items and oversized failed items such as ambiguous/error messages).
+  const finalFooterBytes = Buffer.byteLength(formatFooter(omittedCount), "utf8");
+  if (totalBytes + finalFooterBytes > byteCeiling && items.length === 1) {
+    const st = states.get(origIndices[0]);
+    if (st !== undefined && st.keptCount === 1) {
+      const curLine = st.baseLines[0] ?? "";
+      const curLineBytes = Buffer.byteLength(curLine, "utf8");
+      const excess = totalBytes + finalFooterBytes - byteCeiling;
+      const targetBytes = Math.max(16, curLineBytes - excess);
+      const sliced = sliceUtf8Safe(curLine, targetBytes, " ...");
+      if (sliced !== curLine && Buffer.byteLength(sliced, "utf8") < curLineBytes) {
+        st.baseLines = [sliced];
+        rebuildItem(0);
+        syncSectionBytes(0);
+      }
+    } else if (st === undefined) {
+      const availBytes = Math.max(0, byteCeiling - finalFooterBytes);
+      const sliced = sliceUtf8Safe(textSections[0] ?? "", availBytes, " ...");
+      if (sliced !== textSections[0]) {
+        textSections[0] = sliced;
+        syncSectionBytes(0);
+      }
+    }
   }
 
   return `${textSections.join("\n---\n")}${formatFooter(omittedCount)}`;
@@ -325,6 +403,40 @@ export function buildBatchShapeOutcome(params: {
     params;
   const items: BatchShapeItem[] = [];
   const textSections: string[] = [];
+  const byteCeiling =
+    rawItems.length > 1 && budgetSpecified === false
+      ? DEFAULT_SHAPE_BATCH_BYTE_CEILING
+      : rawItems.length > 1 && budget !== undefined && budget > 0
+        ? budget * 4
+        : undefined;
+  let okCount = 0;
+  let ambiguousCount = 0;
+  let overheadBytes = Math.max(0, rawItems.length - 1) * 5 + 1;
+  for (const raw of rawItems) {
+    if (raw.status === "ok") {
+      okCount += 1;
+    } else if (raw.status === "ambiguous") {
+      ambiguousCount += 1;
+      const prefix = `${raw.typeName}: ambiguous-symbol: multiple ${languageId} declarations named ${raw.typeName} found ()`;
+      overheadBytes += Buffer.byteLength(prefix, "utf8");
+    } else if (raw.status === "error") {
+      const missing = isToolchainMissingError(undefined, raw.message, raw.errorCode);
+      const code: CliErrorCode = missing ? "toolchain-missing" : "daemon-error";
+      overheadBytes += Buffer.byteLength(`${raw.typeName}: ${code}: ${raw.message}`, "utf8");
+    } else {
+      const message = `no ${languageId} type named ${raw.typeName} resolved from ${projectRoot}`;
+      overheadBytes += Buffer.byteLength(`${raw.typeName}: not-found: ${message}`, "utf8");
+    }
+  }
+  const perItemAmbiguousMaxBytes =
+    ambiguousCount > 0 && byteCeiling !== undefined
+      ? ambiguousSummaryMaxBytes(budgetSpecified === true ? budget : undefined, ambiguousCount, {
+          okCount,
+          totalItems: rawItems.length,
+          overheadBytes,
+          maxTotalBytes: byteCeiling,
+        })
+      : undefined;
 
   for (const raw of rawItems) {
     if (raw.status === "ok") {
@@ -332,7 +444,7 @@ export function buildBatchShapeOutcome(params: {
       textSections.push(formatShapeText(raw.shape, workspaceRoot));
     } else if (raw.status === "ambiguous") {
       const candidates = Array.isArray(raw.candidates) ? raw.candidates : [];
-      const summary = formatCandidateSummary(candidates);
+      const summary = formatCandidateSummary(candidates, perItemAmbiguousMaxBytes);
       const message = `multiple ${languageId} declarations named ${raw.typeName} found${summary ? ` (${summary})` : ""}`;
       items.push({
         typeName: raw.typeName,
@@ -364,12 +476,6 @@ export function buildBatchShapeOutcome(params: {
     }
   }
 
-  const byteCeiling =
-    items.length > 1 && budgetSpecified === false
-      ? DEFAULT_SHAPE_BATCH_BYTE_CEILING
-      : items.length > 1 && budget !== undefined && budget > 0
-        ? budget * 4
-        : undefined;
   const joinedText =
     byteCeiling !== undefined
       ? enforceDefaultBatchShapeByteCap(items, textSections, workspaceRoot, byteCeiling)
@@ -703,6 +809,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
       "shape",
       {
         projectRoot: root,
+        workspaceRoot,
         languageId,
         typeName: singleTypeName,
         budget: opts.budget,
@@ -724,7 +831,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
     }
     if (result !== null && "ambiguous" in result && result.ambiguous === true) {
       const candidates = Array.isArray(result.candidates) ? result.candidates : [];
-      const summary = formatCandidateSummary(candidates);
+      const summary = formatCandidateSummary(candidates, ambiguousSummaryMaxBytes(opts.budget));
       return failure(
         workspaceRoot,
         started,

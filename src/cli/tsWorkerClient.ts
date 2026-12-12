@@ -125,6 +125,10 @@ export class TsWorkerClient {
     return await this.request("documentSymbols", { uri });
   }
 
+  async workspaceSymbols(query: string): Promise<unknown> {
+    return await this.request("workspaceSymbols", { query });
+  }
+
   async resolveType(name: string): Promise<SourceCursor | undefined> {
     const result = (await this.request("resolveType", { name })) as SourceCursor | null;
     return result ?? undefined;

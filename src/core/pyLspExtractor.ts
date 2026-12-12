@@ -800,7 +800,9 @@ export class PyLspExtractor implements SurfaceExtractor, CallHierarchyCapable {
     }
   }
 
-  private async queryWorkspaceTypeCandidates(name: string): Promise<ReturnType<typeof workspaceSymbolCandidates>> {
+  /** Raw `workspace/symbol` LSP query for CLI-side Python discovery. Preserves
+   *  the startup-file open and cold-index settle guard before issuing the RPC. */
+  async workspaceSymbols(query: string): Promise<unknown> {
     // If pyright started on an empty workspace (0 `.py` files) or all files
     // were closed, lazily open the first `.py` file now so `workspace/symbol`
     // is armed on projects that added Python files after startup.
@@ -819,8 +821,12 @@ export class PyLspExtractor implements SurfaceExtractor, CallHierarchyCapable {
         await this.ready(uri);
       }
     }
+    return this.request("workspace/symbol", { query });
+  }
+
+  private async queryWorkspaceTypeCandidates(name: string): Promise<ReturnType<typeof workspaceSymbolCandidates>> {
     return workspaceSymbolCandidates(
-      await this.request("workspace/symbol", { query: name }),
+      await this.workspaceSymbols(name),
       pyLspSymbolRole,
     );
   }

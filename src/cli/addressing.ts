@@ -23,12 +23,149 @@ export interface AmbiguousCandidate {
   label?: string;
 }
 
-export function formatCandidateSummary(candidates: readonly AmbiguousCandidate[]): string {
-  return candidates
-    .map((c) =>
-      c.label !== undefined && c.label.length > 0 ? `${c.file}:${c.line} (${c.label})` : `${c.file}:${c.line}`,
-    )
-    .join(", ");
+/** Default UTF-8 byte cap for `ambiguous-symbol` text summaries so single- and
+ *  multi-target refusals stay beneath the 10 KB shell-truncation ceiling while
+ *  `--json` continues to return the full `candidates[]` list. */
+export const DEFAULT_AMBIGUOUS_SUMMARY_MAX_BYTES = 7_500;
+
+/** Shell-safe UTF-8 byte ceiling used for multi-target ambiguous batches. */
+export const AMBIGUOUS_BATCH_SHELL_SAFE_BYTES = 9_500;
+
+/** Combined UTF-8 byte cap for ambiguous summaries in mixed batches that also
+ *  contain resolved (`ok: true`) targets, reserving >= 75% of batch budget for
+ *  valid results. */
+export const MIXED_BATCH_AMBIGUOUS_SUMMARY_MAX_BYTES = 1_800;
+
+export interface AmbiguousSummaryBudgetOptions {
+  /** Number of resolved (`ok: true`) items in the same batch. When `> 0`,
+   *  ambiguous summaries are bounded to a minority share so valid targets are
+   *  not starved. */
+  okCount?: number;
+  /** Total items in the batch (resolved + failed). */
+  totalItems?: number;
+  /** Committed non-summary UTF-8 bytes (error wrappers, non-ambiguous error
+   *  lines, `\n---\n` batch separators, and trailing newline). */
+  overheadBytes?: number;
+  /** Overall UTF-8 byte ceiling for the batch (defaults to 9,500 B when exact
+   *  overhead/ceiling accounting is supplied). */
+  maxTotalBytes?: number;
+}
+
+/** Compute the per-item byte cap for `formatCandidateSummary`.
+ *  - `budgetTokens === 0` disables capping (`undefined`, unlimited).
+ *  - Mixed batches (`okCount > 0`) bound combined ambiguous summaries to a
+ *    minority share (`min(1_800, floor(effectiveTotalCap * 0.25))`), also
+ *    bounded by remaining headroom above `overheadBytes`, so valid targets
+ *    retain >= 75% of the batch budget.
+ *  - Multi-target all-failed batches subtract `overheadBytes` from the
+ *    effective batch ceiling and divide cleanly by `ambiguousCount` without a
+ *    128 B floor so large batches cannot overflow the shell-truncation cap.
+ *  - Single ambiguous targets keep a 128 B readable floor bounded by
+ *    `DEFAULT_AMBIGUOUS_SUMMARY_MAX_BYTES` and explicit `--budget`. */
+export function ambiguousSummaryMaxBytes(
+  budgetTokens: number | undefined,
+  ambiguousCount = 1,
+  opts?: AmbiguousSummaryBudgetOptions,
+): number | undefined {
+  if (budgetTokens === 0) {
+    return undefined;
+  }
+  const count = Math.max(1, Number.isFinite(ambiguousCount) ? Math.trunc(ambiguousCount) : 1);
+  const okCount = Math.max(
+    0,
+    opts?.okCount !== undefined && Number.isFinite(opts.okCount) ? Math.trunc(opts.okCount) : 0,
+  );
+  const totalItems = Math.max(
+    count + okCount,
+    opts?.totalItems !== undefined && Number.isFinite(opts.totalItems) ? Math.trunc(opts.totalItems) : count + okCount,
+  );
+  const overheadBytes = Math.max(
+    0,
+    opts?.overheadBytes !== undefined && Number.isFinite(opts.overheadBytes) ? Math.trunc(opts.overheadBytes) : 0,
+  );
+  const budgetBytes =
+    budgetTokens !== undefined && Number.isFinite(budgetTokens) && budgetTokens > 0
+      ? Math.trunc(budgetTokens * 4)
+      : undefined;
+  const explicitMaxTotal =
+    opts?.maxTotalBytes !== undefined && Number.isFinite(opts.maxTotalBytes)
+      ? Math.max(0, Math.trunc(opts.maxTotalBytes))
+      : undefined;
+
+  if (okCount > 0) {
+    const baseCap = explicitMaxTotal ?? AMBIGUOUS_BATCH_SHELL_SAFE_BYTES;
+    const effectiveTotalCap = budgetBytes !== undefined ? Math.min(baseCap, budgetBytes) : baseCap;
+    const minorityShare = Math.min(
+      MIXED_BATCH_AMBIGUOUS_SUMMARY_MAX_BYTES,
+      Math.floor(effectiveTotalCap * 0.25),
+    );
+    const headroom = Math.max(0, effectiveTotalCap - overheadBytes);
+    return Math.floor(Math.min(minorityShare, headroom) / count);
+  }
+
+  const hasExactAccounting = opts?.overheadBytes !== undefined || opts?.maxTotalBytes !== undefined;
+  if (totalItems > 1 || count > 1) {
+    const rawCap =
+      explicitMaxTotal ??
+      (hasExactAccounting ? AMBIGUOUS_BATCH_SHELL_SAFE_BYTES : DEFAULT_AMBIGUOUS_SUMMARY_MAX_BYTES);
+    const effectiveCap = budgetBytes !== undefined ? Math.min(rawCap, budgetBytes) : rawCap;
+    const headroom = Math.max(0, effectiveCap - overheadBytes);
+    return Math.floor(headroom / count);
+  }
+
+  const singleCap =
+    budgetBytes !== undefined
+      ? Math.min(DEFAULT_AMBIGUOUS_SUMMARY_MAX_BYTES, Math.max(128, budgetBytes))
+      : DEFAULT_AMBIGUOUS_SUMMARY_MAX_BYTES;
+  if (hasExactAccounting) {
+    const rawCap = explicitMaxTotal ?? AMBIGUOUS_BATCH_SHELL_SAFE_BYTES;
+    const headroom = Math.max(0, rawCap - overheadBytes);
+    return Math.min(singleCap, headroom);
+  }
+  return singleCap;
+}
+
+export function formatCandidateSummary(candidates: readonly AmbiguousCandidate[], maxBytes?: number): string {
+  const entries = candidates.map((c) =>
+    c.label !== undefined && c.label.length > 0 ? `${c.file}:${c.line} (${c.label})` : `${c.file}:${c.line}`,
+  );
+  const full = entries.join(", ");
+  if (maxBytes === undefined || maxBytes === Infinity) {
+    return full;
+  }
+  // Zero/non-positive (or NaN) byte cap means zero headroom: suppress the text
+  // summary cleanly instead of falling back to the uncapped list.
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    return "";
+  }
+  if (Buffer.byteLength(full, "utf8") <= maxBytes) {
+    return full;
+  }
+  const kept: string[] = [];
+  let keptBytes = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const entryBytes = Buffer.byteLength(entry, "utf8");
+    const sepBytes = kept.length > 0 ? 2 : 0;
+    const remaining = entries.length - (i + 1);
+    const suffix = remaining > 0 ? `, ... (+${remaining} more)` : "";
+    const suffixBytes = Buffer.byteLength(suffix, "utf8");
+    if (keptBytes + sepBytes + entryBytes + suffixBytes > maxBytes) {
+      break;
+    }
+    kept.push(entry);
+    keptBytes += sepBytes + entryBytes;
+  }
+  if (kept.length === 0) {
+    const suffix = `... (+${entries.length} more)`;
+    if (Buffer.byteLength(suffix, "utf8") <= maxBytes) {
+      return suffix;
+    }
+    const compact = `+${entries.length} more`;
+    return Buffer.byteLength(compact, "utf8") <= maxBytes ? compact : "";
+  }
+  const omitted = entries.length - kept.length;
+  return omitted > 0 ? `${kept.join(", ")}, ... (+${omitted} more)` : kept.join(", ");
 }
 
 export type TypeResolveResult =
@@ -2600,6 +2737,154 @@ export function parseCallableTargetSpec(raw: string): ParsedCallableTarget | und
     return { kind: "line", filePath, line };
   }
   return undefined;
+}
+
+const RECOGNIZED_FILE_EXTENSIONS = new Set([
+  ".rs",
+  ".go",
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".pyi",
+  ".cs",
+  ".csx",
+  ".vb",
+  ".fs",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".h",
+  ".hh",
+  ".hpp",
+  ".java",
+  ".kt",
+  ".swift",
+  ".rb",
+  ".php",
+  ".json",
+  ".toml",
+  ".yaml",
+  ".yml",
+  ".xml",
+  ".md",
+  ".txt",
+  ".csproj",
+  ".sln",
+  ".slnx",
+]);
+
+function hasRecognizedFileExtension(candidate: string): boolean {
+  const dot = candidate.lastIndexOf(".");
+  if (dot <= 0) {
+    return false;
+  }
+  return RECOGNIZED_FILE_EXTENSIONS.has(candidate.slice(dot).toLowerCase());
+}
+
+function looksLikeFilePathToken(raw: string): boolean {
+  if (raw.includes("/") || raw.includes("\\")) {
+    return true;
+  }
+  if (raw.startsWith(".")) {
+    return true;
+  }
+  return hasRecognizedFileExtension(raw);
+}
+
+function hasStraySingleColon(raw: string): boolean {
+  let paren = 0;
+  let angle = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "<") angle += 1;
+    else if (ch === ">" && angle > 0) angle -= 1;
+    else if (ch === ":" && paren === 0 && angle === 0) {
+      if (raw[i + 1] === ":") {
+        i += 1;
+      } else {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasOuterWhitespace(raw: string): boolean {
+  let paren = 0;
+  let angle = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "<") angle += 1;
+    else if (ch === ">" && angle > 0) angle -= 1;
+    else if (/\s/.test(ch) && paren === 0 && angle === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type TargetInputClassification =
+  | { kind: "file"; parsed: ParsedCallableTarget }
+  | { kind: "bare-symbol"; symbolSpec: string }
+  | { kind: "invalid" };
+
+/** Classify a CLI target token for `body`, `callers`, and `refs` into an
+ *  explicit `<file>::<sym>` / `<file>:<line>` target, a workspace bare-symbol
+ *  target (`collectUsageWindows`, `ShardCore::admit_writes`, `Table.Size`,
+ *  `Options::BloomFalsePositive`), or invalid syntax. Missing file-path
+ *  targets (containing `/`, `\`, or a recognized file extension before `::`/`:`)
+ *  always classify as `"file"` so they never silently fall back to bare-symbol
+ *  search. */
+export function classifyTargetInput(
+  raw: string,
+  fileExists: (filePath: string) => boolean,
+): TargetInputClassification {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { kind: "invalid" };
+  }
+  const parsed = parseCallableTargetSpec(trimmed);
+  if (parsed !== undefined) {
+    if (parsed.kind === "line") {
+      return { kind: "file", parsed };
+    }
+    if (fileExists(parsed.filePath) || looksLikeFilePathToken(parsed.filePath)) {
+      return { kind: "file", parsed };
+    }
+    if (
+      trimmed.startsWith("::") ||
+      trimmed.endsWith("::") ||
+      trimmed.includes(":::") ||
+      hasStraySingleColon(trimmed) ||
+      hasOuterWhitespace(trimmed)
+    ) {
+      return { kind: "invalid" };
+    }
+    return { kind: "bare-symbol", symbolSpec: trimmed };
+  }
+  if (
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes(":") ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith(".") ||
+    fileExists(trimmed) ||
+    hasOuterWhitespace(trimmed)
+  ) {
+    return { kind: "invalid" };
+  }
+  return { kind: "bare-symbol", symbolSpec: trimmed };
 }
 
 function callableKindsFor(kindScheme: KindScheme, languageId?: string): ReadonlySet<number> {
@@ -5956,6 +6241,14 @@ function formatAnySymbolDisplayName(entry: FlattenedAnySymbol, languageId: strin
   return `${entry.primaryContainers.join(sep)}${sep}${entry.bareName}`;
 }
 
+/** Emit a copy-pasteable C# qualified target (`<Containers>.<Name><TypeParams><ParamList>`)
+ *  without trailing ` : <ReturnType>` so ambiguous candidate labels round-trip
+ *  directly into `c80 body`/`callers`/`refs`. */
+function formatCSharpQualifiedTargetLabel(entry: FlattenedAnySymbol): string {
+  const prefix = entry.primaryContainers.length > 0 ? `${entry.primaryContainers.join(".")}.` : "";
+  return `${prefix}${entry.bareName}${entry.typeParams ?? ""}${entry.paramList ?? ""}`;
+}
+
 function toResolvedSymbolTarget(entry: FlattenedAnySymbol, languageId: string | undefined): ResolvedSymbolTarget {
   return {
     symbol: formatAnySymbolDisplayName(entry, languageId),
@@ -6119,7 +6412,9 @@ export async function resolveAnySymbolTarget(
           toCandidate(
             p.resolved.cursor,
             languageId === "csharp"
-              ? p.entry.signatureLabel
+              ? options?.includeQualifiedLabels === true
+                ? formatCSharpQualifiedTargetLabel(p.entry)
+                : p.entry.signatureLabel
               : options?.includeQualifiedLabels === true
                 ? p.resolved.symbol
                 : undefined,
@@ -6355,7 +6650,9 @@ export async function resolveAnySymbolTarget(
       toCandidate(
         p.resolved.cursor,
         languageId === "csharp"
-          ? p.entry.signatureLabel
+          ? options?.includeQualifiedLabels === true
+            ? formatCSharpQualifiedTargetLabel(p.entry)
+            : p.entry.signatureLabel
           : options?.includeQualifiedLabels === true
             ? p.resolved.symbol
             : undefined,

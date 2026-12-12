@@ -32,6 +32,7 @@ import { csharpRestoreHealthFor, type CSharpRestoreHealth } from "./roslynDiscov
 import {
   discoverCargoOptionalFeatures,
   extractCandidateFeatureNames,
+  formatInactiveCfgCandidatesLines,
   isSiteInDefiniteInactiveRustCfg,
   scanInactiveRustFeatureCandidates,
   type CargoOptionalFeatures,
@@ -48,6 +49,7 @@ import {
 export type { InactiveCfgCandidate };
 
 export const DEFAULT_REFS_BUDGET = 2_000;
+export const REFS_SHELL_SAFE_BYTES = 9_500;
 export const DEFAULT_REFS_MAX = 25;
 export const DEFAULT_REFS_CONTEXT = 1;
 
@@ -74,6 +76,10 @@ export interface RefsResult {
   refs: RefEntry[];
   /** Verbatim disk-indented context windows covering the emitted `refs`. */
   windows: UsageWindowEntry[];
+  /** Verbatim disk-indented window around the target symbol's own declaration line
+   *  (omitted when `--no-def` is passed or disk line is unreadable). Never counted
+   *  in `refs[]`, `totalWorkspaceRefs`, `shownRefs`, or `provenZero`. */
+  definitionWindow?: UsageWindowEntry;
   /** Total workspace-owned references after declaration exclusion and optional `--no-tests`. */
   totalWorkspaceRefs: number;
   /** Number of emitted workspace references (`refs.length`). */
@@ -101,6 +107,8 @@ export interface RefsParams {
   target: CallableSpec;
   /** When true, exclude test references before slicing to `maxRefs` and `budget`. */
   noTests?: boolean;
+  /** When true, omit the target symbol's own `definitionWindow`. */
+  noDef?: boolean;
   /** Verbatim context lines above and below each reference site (`0..20`, default `1`). */
   context?: number;
   /** Maximum reference sites to emit (`>= 1`, default `25`). */
@@ -460,8 +468,50 @@ export async function refsWithExtractor(
         )
       : 0;
 
+  let definitionWindow: UsageWindowEntry | undefined;
+  let defOverheadBytes = 0;
+  if (params.noDef !== true && targetLines !== undefined && defLine0 >= 0 && defLine0 < targetLines.length) {
+    const readDefLines = (candidate: string): readonly string[] | undefined =>
+      canonicalRoot(candidate) === file ? targetLines : readWorkspaceLines(candidate);
+    const defMaxBytes = budget > 0 ? Math.max(0, budget * 4 - headerOverhead) : 0;
+    const defHeaderChars = (wFile: string, startLine: number, endLine: number): number =>
+      Buffer.byteLength(`--- definition (${displayRelPath(wFile, workspaceRoot)}:${startLine}-${endLine}) ---\n`, "utf8");
+    const collectDef = (ctxLines: number) =>
+      collectVerbatimWindows([{ file, line: defLine0 }], {
+        linesBefore: ctxLines,
+        linesAfter: ctxLines,
+        maxWindows: 1,
+        maxChars: defMaxBytes,
+        measureBytes: budget > 0,
+        stopOnBudgetOverflow: budget > 0,
+        windowHeaderChars: defHeaderChars,
+        readLines: readDefLines,
+      });
+    if (budget === 0 || defMaxBytes > 0) {
+      let defCollected = collectDef(context);
+      if (defCollected.windows.length === 0 && context > 0 && budget > 0) {
+        defCollected = collectDef(0);
+      }
+      if (defCollected.windows.length > 0) {
+        const w = defCollected.windows[0];
+        definitionWindow = {
+          file: w.file,
+          startLine: w.startLine,
+          endLine: w.endLine,
+          text: w.text,
+        };
+        if (budget > 0) {
+          defOverheadBytes = Buffer.byteLength(
+            `--- definition (${displayRelPath(w.file, workspaceRoot)}:${w.startLine}-${w.endLine}) ---\n${w.text}\n`,
+            "utf8",
+          );
+        }
+      }
+    }
+  }
+
   if (capped.length > 0) {
-    const maxWindowBytes = budget > 0 ? budget * 4 - headerOverhead : 0;
+    const maxWindowBytes = budget > 0 ? budget * 4 - headerOverhead - defOverheadBytes : 0;
 
     if (budget > 0 && maxWindowBytes <= 0) {
       windowsTruncated = true;
@@ -563,7 +613,7 @@ export async function refsWithExtractor(
         ? Math.max(
             1,
             Math.min(
-              Math.max(1, budget * 4 - headerOverhead - activeWindowsBytes),
+              Math.max(1, budget * 4 - headerOverhead - defOverheadBytes - activeWindowsBytes),
               Math.max(1024, Math.floor((budget * 4) / 2)),
             ),
           )
@@ -646,6 +696,7 @@ export async function refsWithExtractor(
     languageId: params.languageId,
     refs,
     windows,
+    ...(definitionWindow !== undefined ? { definitionWindow } : {}),
     totalWorkspaceRefs,
     shownRefs,
     truncated,
@@ -657,4 +708,300 @@ export async function refsWithExtractor(
   };
 
   return { status: "ok", result };
+}
+
+/** Format a resolved `RefsResult` into compact direct-to-edit text with
+ *  verbatim disk-indented context windows. Shared by `commands/refs.ts` and
+ *  `applyBatchRefsBudget` so batch budgeting measures exact emitted UTF-8 bytes. */
+export function formatRefsResultText(result: RefsResult, workspaceRoot: string): string {
+  const canonWs = canonicalRoot(workspaceRoot);
+  const lines: string[] = [];
+  const targetLoc = `${displayRelPath(result.file, canonWs)}:${result.line}`;
+  lines.push(`${result.symbol} (${result.kind}, ${result.languageId}) in ${targetLoc}`);
+
+  if (result.definitionWindow !== undefined) {
+    const def = result.definitionWindow;
+    lines.push(`--- definition (${displayRelPath(def.file, canonWs)}:${def.startLine}-${def.endLine}) ---`);
+    lines.push(def.text);
+  }
+
+  if (result.totalWorkspaceRefs === 0 && result.provenZero) {
+    lines.push("0 refs (provenZero)");
+  } else if (result.totalWorkspaceRefs === 0) {
+    const baseReason = result.unverifiedReason ?? "unknown";
+    const extraTestNote =
+      result.filteredTestCount !== undefined &&
+      result.filteredTestCount > 0 &&
+      !baseReason.includes("--no-tests")
+        ? `; ${result.filteredTestCount} ${result.filteredTestCount === 1 ? "test ref" : "test refs"} excluded by --no-tests`
+        : "";
+    lines.push(`0 refs (unverified: ${baseReason}${extraTestNote})`);
+  } else {
+    const unit = result.totalWorkspaceRefs === 1 && result.shownRefs === 1 ? "ref" : "refs";
+    const countLabel =
+      result.shownRefs === result.totalWorkspaceRefs
+        ? String(result.totalWorkspaceRefs)
+        : `${result.shownRefs}/${result.totalWorkspaceRefs}`;
+    const suffixParts: string[] = [];
+    if (result.filteredTestCount !== undefined && result.filteredTestCount > 0) {
+      const testUnit = result.filteredTestCount === 1 ? "test ref" : "test refs";
+      suffixParts.push(`${result.filteredTestCount} ${testUnit} excluded by --no-tests`);
+    }
+    if (result.truncated) {
+      suffixParts.push("truncated");
+    }
+    if (result.unverifiedReason !== undefined && result.unverifiedReason.length > 0) {
+      suffixParts.push(`unverified: ${result.unverifiedReason}`);
+    }
+    const suffix = suffixParts.length > 0 ? ` (${suffixParts.join("; ")})` : "";
+    lines.push(`${countLabel} ${unit}${suffix}`);
+
+    for (const w of result.windows) {
+      lines.push(`${displayRelPath(w.file, canonWs)}:${w.startLine}-${w.endLine}`);
+      lines.push(w.text);
+    }
+  }
+
+  const inactiveLines = formatInactiveCfgCandidatesLines(result.inactiveCfgCandidates, canonWs);
+  if (inactiveLines.length > 0) {
+    lines.push(...inactiveLines);
+  }
+
+  return lines.join("\n");
+}
+
+export function formatBatchRefsOmittedFooter(omittedCount: number): string {
+  return omittedCount > 0 ? `\n... (+${omittedCount} more target(s) omitted by --budget)` : "";
+}
+
+export interface BatchRefsBudgetItem {
+  target: string;
+  ok: boolean;
+  result?: RefsResult;
+  error?: { code: string; message: string };
+}
+
+export interface BatchRefsBudgetOutcome<T extends BatchRefsBudgetItem> {
+  items: T[];
+  truncated: boolean;
+  omittedCount: number;
+}
+
+function formatBatchRefsItemText(item: BatchRefsBudgetItem, canonWs: string): string {
+  if (item.ok && item.result !== undefined) {
+    return formatRefsResultText(item.result, canonWs);
+  }
+  const err = item.error ?? { code: "internal", message: "refs failed" };
+  return `${item.target}: ${err.code}: ${err.message}`;
+}
+
+/** Share a single UTF-8 byte budget across a multi-target `c80 refs` batch:
+ *  water-fill trims trailing reference windows from the longest resolved items
+ *  first (keeping `definitionWindow` and `totalWorkspaceRefs` intact), then
+ *  trims `inactiveCfgCandidates`, then `definitionWindow`, and finally omits
+ *  trailing items while prioritizing `ok: true` targets ahead of failed items
+ *  so partial-success exit `0` is preserved. `--budget 0` stays unlimited. */
+export function applyBatchRefsBudget<T extends BatchRefsBudgetItem>(params: {
+  items: readonly T[];
+  budget: number;
+  workspaceRoot: string;
+}): BatchRefsBudgetOutcome<T> {
+  const { items, budget, workspaceRoot } = params;
+  if (!Number.isInteger(budget) || budget <= 0 || items.length === 0) {
+    return { items: [...items], truncated: false, omittedCount: 0 };
+  }
+
+  const canonWs = canonicalRoot(workspaceRoot);
+  const rawMaxBytes = budget * 4;
+  const maxBytes = budget <= DEFAULT_REFS_BUDGET ? Math.min(rawMaxBytes, REFS_SHELL_SAFE_BYTES) : rawMaxBytes;
+  const sepBytes = Buffer.byteLength("\n---\n", "utf8");
+
+  const working: T[] = items.map((it) =>
+    it.ok && it.result !== undefined
+      ? {
+          ...it,
+          result: {
+            ...it.result,
+            refs: [...it.result.refs],
+            windows: [...it.result.windows],
+            ...(it.result.inactiveCfgCandidates !== undefined
+              ? { inactiveCfgCandidates: [...it.result.inactiveCfgCandidates] }
+              : {}),
+          },
+        }
+      : it,
+  );
+
+  const sectionBytes = working.map((it) => Buffer.byteLength(formatBatchRefsItemText(it, canonWs), "utf8"));
+  let totalBytes =
+    sectionBytes.reduce((sum, b) => sum + b, 0) + Math.max(0, working.length - 1) * sepBytes;
+  if (totalBytes <= maxBytes) {
+    return { items: [...items], truncated: false, omittedCount: 0 };
+  }
+
+  const updateItemBytes = (idx: number): void => {
+    const nextBytes = Buffer.byteLength(formatBatchRefsItemText(working[idx], canonWs), "utf8");
+    totalBytes += nextBytes - sectionBytes[idx];
+    sectionBytes[idx] = nextBytes;
+  };
+
+  // Pass 1: Water-fill trim trailing reference windows from the longest resolved
+  // items first, keeping `definitionWindow` and `totalWorkspaceRefs` intact.
+  while (totalBytes > maxBytes) {
+    let bestIdx = -1;
+    let bestBytes = -1;
+    let bestWinCount = -1;
+    for (let i = 0; i < working.length; i++) {
+      const it = working[i];
+      if (!it.ok || it.result === undefined || it.result.windows.length === 0) {
+        continue;
+      }
+      if (
+        sectionBytes[i] > bestBytes ||
+        (sectionBytes[i] === bestBytes && it.result.windows.length > bestWinCount)
+      ) {
+        bestBytes = sectionBytes[i];
+        bestWinCount = it.result.windows.length;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) {
+      break;
+    }
+    const res = working[bestIdx].result!;
+    const survivingWindows = res.windows.slice(0, -1);
+    const survivingRefs = res.refs.filter((r) =>
+      survivingWindows.some(
+        (w) => (w.file === r.file || canonicalRoot(w.file) === canonicalRoot(r.file)) && r.line >= w.startLine && r.line <= w.endLine,
+      ),
+    );
+    let nextUnverified = res.unverifiedReason;
+    if (survivingRefs.length === 0 && res.totalWorkspaceRefs > 0) {
+      const note = "references were truncated by --budget bound";
+      if (nextUnverified === undefined) {
+        nextUnverified = note;
+      } else if (!nextUnverified.includes(note)) {
+        nextUnverified = `${nextUnverified}; ${note}`;
+      }
+    }
+    const nextRes: RefsResult = {
+      ...res,
+      refs: survivingRefs,
+      windows: survivingWindows,
+      shownRefs: survivingRefs.length,
+      truncated: true,
+      provenZero: false,
+      ...(nextUnverified !== undefined ? { unverifiedReason: nextUnverified } : {}),
+    };
+    working[bestIdx] = { ...working[bestIdx], result: nextRes };
+    updateItemBytes(bestIdx);
+  }
+
+  // Pass 2: Trim trailing inactive `#[cfg(feature)]` candidates from longest items.
+  while (totalBytes > maxBytes) {
+    let bestIdx = -1;
+    let bestBytes = -1;
+    for (let i = 0; i < working.length; i++) {
+      const it = working[i];
+      if (!it.ok || it.result === undefined || (it.result.inactiveCfgCandidates?.length ?? 0) === 0) {
+        continue;
+      }
+      if (sectionBytes[i] > bestBytes) {
+        bestBytes = sectionBytes[i];
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) {
+      break;
+    }
+    const res = working[bestIdx].result!;
+    const nextInactive = res.inactiveCfgCandidates!.slice(0, -1);
+    const nextRes: RefsResult = {
+      ...res,
+      truncated: true,
+      provenZero: false,
+    };
+    if (nextInactive.length > 0) {
+      nextRes.inactiveCfgCandidates = nextInactive;
+    } else {
+      delete nextRes.inactiveCfgCandidates;
+    }
+    working[bestIdx] = { ...working[bestIdx], result: nextRes };
+    updateItemBytes(bestIdx);
+  }
+
+  // Pass 3: Drop `definitionWindow` from longest items only after ref windows
+  // and inactive candidates are already exhausted.
+  while (totalBytes > maxBytes) {
+    let bestIdx = -1;
+    let bestBytes = -1;
+    for (let i = 0; i < working.length; i++) {
+      const it = working[i];
+      if (!it.ok || it.result === undefined || it.result.definitionWindow === undefined) {
+        continue;
+      }
+      if (sectionBytes[i] > bestBytes) {
+        bestBytes = sectionBytes[i];
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) {
+      break;
+    }
+    const nextRes: RefsResult = { ...working[bestIdx].result!, truncated: true };
+    delete nextRes.definitionWindow;
+    working[bestIdx] = { ...working[bestIdx], result: nextRes };
+    updateItemBytes(bestIdx);
+  }
+
+  if (totalBytes <= maxBytes) {
+    return { items: working, truncated: true, omittedCount: 0 };
+  }
+
+  // Pass 4: Omit trailing items while prioritizing `ok: true` targets ahead of
+  // failed items so partial-success exit `0` is preserved and original relative
+  // order among admitted targets stays intact.
+  const totalItems = working.length;
+  const anyOk = working.some((it) => it.ok);
+  const okIndices: number[] = [];
+  const failedIndices: number[] = [];
+  for (let i = 0; i < totalItems; i++) {
+    if (working[i].ok) {
+      okIndices.push(i);
+    } else {
+      failedIndices.push(i);
+    }
+  }
+  const priorityOrder = [...okIndices, ...failedIndices];
+  const picked: number[] = [];
+  let pickedOkCount = 0;
+  let runningBytes = 0;
+  for (const idx of priorityOrder) {
+    if (!working[idx].ok && anyOk && pickedOkCount === 0) {
+      break;
+    }
+    const newLen = picked.length + 1;
+    const omitted = totalItems - newLen;
+    const footerBytes = Buffer.byteLength(formatBatchRefsOmittedFooter(omitted), "utf8");
+    const candidateBytes = runningBytes + sectionBytes[idx] + (newLen - 1) * sepBytes + footerBytes;
+    if (candidateBytes <= maxBytes) {
+      picked.push(idx);
+      runningBytes += sectionBytes[idx];
+      if (working[idx].ok) {
+        pickedOkCount += 1;
+      }
+    }
+  }
+
+  if (picked.length === 0) {
+    const firstOkIdx = working.findIndex((it) => it.ok);
+    picked.push(firstOkIdx >= 0 ? firstOkIdx : 0);
+  }
+  picked.sort((a, b) => a - b);
+  const omittedCount = totalItems - picked.length;
+  return {
+    items: picked.map((idx) => working[idx]),
+    truncated: true,
+    omittedCount,
+  };
 }

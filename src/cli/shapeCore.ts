@@ -18,7 +18,7 @@ import {
 } from "../core/crossFileShape";
 import { walkDataShape } from "../core/dataShape";
 import { importLineFor } from "../core/tightenRatify";
-import { contextBoundsFor, walkTokMaxFor } from "../core/budgetProfile";
+import { contextBoundsFor } from "../core/budgetProfile";
 import { isPrimitiveAliasHover } from "../core/tsExtraction";
 import { isGoExportedName, parseGoPackageClause } from "../core/goExtraction";
 import { MEMBER_CAP, type CompletionMember, type SourceCursor, type SurfaceExtractor } from "../core/extraction";
@@ -38,7 +38,9 @@ import {
 } from "./addressing";
 
 const FRONTIER_SHAPE_BOUNDS = contextBoundsFor("frontier");
-export const DEFAULT_SHAPE_BUDGET = FRONTIER_SHAPE_BOUNDS.surfaceBudgetTok;
+/** Shell-safe default token budget for single-type `c80 shape` (~8.8 KB,
+ *  strictly under the 10 KB shell-truncation cap; `--budget 0` is unlimited). */
+export const DEFAULT_SHAPE_BUDGET = 2200;
 const UNLIMITED_SHAPE_TOKENS = 1_000_000_000;
 const MAX_CROSS_MODULE_IMPL_FILES = 24;
 
@@ -58,6 +60,7 @@ export interface ShapeResult {
 /** Shell-safe default combined token budget for multi-type `c80 shape` batches
  *  (>= 2 types when `--budget` is omitted), keeping output well under 10,240B. */
 export const DEFAULT_SHAPE_BATCH_BUDGET = 2200;
+export const SHAPE_SHELL_SAFE_BYTES = 9500;
 
 export type ShapeOutcomeData =
   | { status: "ok"; shape: ShapeResult; emittedDefKeys?: string[] }
@@ -90,6 +93,8 @@ export interface ShapeParams {
    *  walk to use full slot budget minus actual method reserve (instead of
    *  reserving 1/3 even for method-less types). */
   batchSlot?: boolean;
+  /** Optional workspace root used to display relative file paths in budget footers. */
+  workspaceRoot?: string;
 }
 
 function canonicalUriKey(uri: string): string {
@@ -745,45 +750,173 @@ function shapeHooksForCli(
   };
 }
 
-/** Fit `Methods of \`typeName\`:` into the remaining character budget so a
+/** Compute the data-shape walk token cap with strict root-type field priority:
+ *  the queried root type's declaration + fields gets first claim on `budget`
+ *  ahead of transitive nested types AND overflow inherent methods. Only the
+ *  surplus remaining after the root def may reserve up to 1/3 for methods. */
+export function computeRootPriorityWalkBudget(params: {
+  budget: number;
+  rootDefChars: number;
+  methodsCharNeed: number;
+}): { walkTokMax: number; methodReserveTok: number } {
+  if (params.budget <= 0) {
+    return { walkTokMax: UNLIMITED_SHAPE_TOKENS, methodReserveTok: 0 };
+  }
+  const rootNeedTok = params.rootDefChars > 0 ? Math.ceil((params.rootDefChars + 4) / 4) : 0;
+  const surplusAfterRoot = Math.max(0, params.budget - rootNeedTok);
+  const methodReserveTok =
+    params.methodsCharNeed > 0 && surplusAfterRoot > 0
+      ? Math.min(Math.floor(surplusAfterRoot / 3), Math.ceil(params.methodsCharNeed / 4))
+      : 0;
+  return {
+    walkTokMax: Math.max(1, params.budget - methodReserveTok),
+    methodReserveTok,
+  };
+}
+
+/** Fit `Methods of \`typeName\`:` into the remaining UTF-8 byte budget so a
  *  tight `--budget` never appends an unbounded method list or an orphan
  *  `// in <path>` provenance comment with zero methods underneath. */
-function renderBudgetedMethods(typeName: string, methods: readonly string[], remainingChars: number): string {
-  if (methods.length === 0 || remainingChars <= 0) {
-    return "";
+function renderBudgetedMethods(
+  typeName: string,
+  methods: readonly string[],
+  remainingBytes: number,
+): { block: string; omittedCount: number } {
+  const totalMethodLines = methods.filter((line) => !line.startsWith("// in ")).length;
+  if (totalMethodLines === 0 || remainingBytes <= 0) {
+    return { block: "", omittedCount: totalMethodLines };
   }
   const header = `Methods of \`${typeName}\`:`;
-  if (header.length + 1 >= remainingChars) {
-    return "";
+  const headerBytes = Buffer.byteLength(header, "utf8");
+  if (headerBytes + 1 >= remainingBytes) {
+    return { block: "", omittedCount: totalMethodLines };
   }
   const kept: string[] = [];
-  let used = header.length;
+  let keptMethodLines = 0;
+  let used = headerBytes;
   for (let i = 0; i < methods.length; i++) {
     const line = methods[i];
+    const lineBytes = Buffer.byteLength(line, "utf8");
     if (line.startsWith("// in ")) {
       const next = methods[i + 1];
       if (next === undefined || next.startsWith("// in ")) {
         continue;
       }
-      const pairCost = 1 + line.length + 1 + next.length;
-      if (used + pairCost > remainingChars) {
+      const pairCost = 1 + lineBytes + 1 + Buffer.byteLength(next, "utf8");
+      if (used + pairCost > remainingBytes) {
         break;
       }
       kept.push(line);
-      used += 1 + line.length;
+      used += 1 + lineBytes;
       continue;
     }
-    const cost = 1 + line.length;
-    if (used + cost > remainingChars) {
+    const cost = 1 + lineBytes;
+    if (used + cost > remainingBytes) {
       break;
     }
     kept.push(line);
+    keptMethodLines += 1;
     used += cost;
   }
   while (kept.length > 0 && kept[kept.length - 1].startsWith("// in ")) {
     kept.pop();
   }
-  return kept.length > 0 ? `${header}\n${kept.join("\n")}` : "";
+  return {
+    block: kept.length > 0 ? `${header}\n${kept.join("\n")}` : "",
+    omittedCount: Math.max(0, totalMethodLines - keptMethodLines),
+  };
+}
+
+function formatShapeOmittedFooter(
+  definedInFile: string | undefined,
+  workspaceRoot: string | undefined,
+): string {
+  let shown = "<file>";
+  if (definedInFile !== undefined) {
+    if (workspaceRoot !== undefined) {
+      const realFile = canonicalRoot(definedInFile);
+      const realRoot = canonicalRoot(workspaceRoot);
+      const prefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+      if (realFile === realRoot || realFile.startsWith(prefix)) {
+        const rel = path.relative(realRoot, realFile);
+        if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+          shown = rel.split(path.sep).join("/");
+        }
+      }
+    }
+    if (shown === "<file>") {
+      shown = path.basename(definedInFile);
+    }
+  }
+  return `... (omitted by --budget; re-run with --budget 0 or c80 outline ${shown} --match <re>)`;
+}
+
+/** Slice `text` so its UTF-8 byte length (including `suffix` when truncated)
+ *  stays strictly `<= maxBytes`, never splitting a multi-byte UTF-8 sequence or
+ *  UTF-16 surrogate pair. */
+export function sliceUtf8Safe(text: string, maxBytes: number, suffix = " ..."): string {
+  if (maxBytes <= 0) {
+    return "";
+  }
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const targetBytes = Math.max(0, maxBytes - suffixBytes);
+  if (targetBytes === 0) {
+    return suffixBytes <= maxBytes ? suffix : "";
+  }
+  let usedBytes = 0;
+  let cutIdx = 0;
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const cpBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (usedBytes + cpBytes > targetBytes) {
+      break;
+    }
+    usedBytes += cpBytes;
+    i += step;
+    cutIdx = i;
+  }
+  return `${text.slice(0, cutIdx).trimEnd()}${suffix}`;
+}
+
+function trimRootDefToUtf8Bytes(defText: string, maxBytes: number): string {
+  if (Buffer.byteLength(defText, "utf8") <= maxBytes) {
+    return defText;
+  }
+  const lines = defText.split("\n");
+  if (lines.length <= 1) {
+    return sliceUtf8Safe(lines[0] ?? "", maxBytes, " ...");
+  }
+  const lastLine = lines[lines.length - 1];
+  const hasClosingBrace = /^\s*[}\]]\s*;?\s*$/.test(lastLine);
+  const marker = "  // ...";
+  const tailLines = hasClosingBrace ? [marker, lastLine] : [marker];
+  const tailBytes = Buffer.byteLength(`\n${tailLines.join("\n")}`, "utf8");
+  const headBudget = maxBytes - tailBytes;
+  if (headBudget <= 0) {
+    return sliceUtf8Safe(lines[0], maxBytes, " ...");
+  }
+  const firstLine =
+    Buffer.byteLength(lines[0], "utf8") > headBudget ? sliceUtf8Safe(lines[0], headBudget, " ...") : lines[0];
+  const kept: string[] = [firstLine];
+  let used = Buffer.byteLength(firstLine, "utf8");
+  const limit = hasClosingBrace ? lines.length - 1 : lines.length;
+  for (let i = 1; i < limit; i++) {
+    const cost = 1 + Buffer.byteLength(lines[i], "utf8");
+    if (used + cost + tailBytes > maxBytes) {
+      break;
+    }
+    kept.push(lines[i]);
+    used += cost;
+  }
+  const assembled = [...kept, ...tailLines].join("\n");
+  if (Buffer.byteLength(assembled, "utf8") <= maxBytes) {
+    return assembled;
+  }
+  return sliceUtf8Safe(lines[0], maxBytes, " ...");
 }
 
 // ---------------------------------------------------------------------------
@@ -3281,24 +3414,6 @@ export async function shapeWithExtractor(
     rootMethods = prioritizeGoMethods(rootMethods, MEMBER_CAP);
   }
 
-  const unlimitedBudget = params.budget === 0;
-  let walkTokMax: number;
-  if (unlimitedBudget) {
-    walkTokMax = UNLIMITED_SHAPE_TOKENS;
-  } else if (params.batchSlot === true) {
-    const methodsCharNeed =
-      rootMethods.length > 0
-        ? `Methods of \`${walkRootName}\`:`.length +
-          rootMethods.reduce((sum, m) => sum + 1 + m.length, 0) +
-          2
-        : 0;
-    const methodReserveTok =
-      methodsCharNeed > 0 ? Math.min(Math.floor(params.budget / 3), Math.ceil(methodsCharNeed / 4)) : 0;
-    walkTokMax = Math.max(1, params.budget - methodReserveTok);
-  } else {
-    walkTokMax = walkTokMaxFor(params.budget);
-  }
-  const walkCharBudget = unlimitedBudget ? UNLIMITED_SHAPE_TOKENS * 4 : walkTokMax * 4;
   const seenTransitiveSet =
     params.seenTransitive !== undefined && params.seenTransitive.length > 0
       ? new Set(params.seenTransitive)
@@ -3337,6 +3452,23 @@ export async function shapeWithExtractor(
     }
     return res;
   };
+
+  const unlimitedBudget = params.budget === 0;
+  const rootPreview = resolveStruct(walkRootName);
+  const rootDefChars = rootPreview !== undefined ? Buffer.byteLength(rootPreview.def, "utf8") : 0;
+  const methodsCharNeed =
+    rootMethods.length > 0
+      ? Buffer.byteLength(`Methods of \`${walkRootName}\`:`, "utf8") +
+        rootMethods.reduce((sum, m) => sum + 1 + Buffer.byteLength(m, "utf8"), 0) +
+        2
+      : 0;
+  const walkBudgetPlan = computeRootPriorityWalkBudget({
+    budget: params.budget,
+    rootDefChars,
+    methodsCharNeed,
+  });
+  const walkTokMax = unlimitedBudget ? UNLIMITED_SHAPE_TOKENS : walkBudgetPlan.walkTokMax;
+  const walkCharBudget = unlimitedBudget ? UNLIMITED_SHAPE_TOKENS * 4 : walkTokMax * 4;
 
   const walk = walkDataShape(walkRootName, resolveStruct, {
     D_MAX: FRONTIER_SHAPE_BOUNDS.depth,
@@ -3558,27 +3690,98 @@ export async function shapeWithExtractor(
     imported = resolveCSharpImportLine("");
   }
 
-  const rootRendered = finalDefs.length > 0 || finalWalkBlock.length > 0;
-  // Honor `--budget` across both data defs and root methods (~4 chars/token); 0 = unlimited.
-  const totalCharBudget = unlimitedBudget ? UNLIMITED_SHAPE_TOKENS * 4 : Math.max(0, params.budget * 4);
-  const remainingForMethods = rootRendered
-    ? unlimitedBudget
-      ? UNLIMITED_SHAPE_TOKENS * 4
-      : Math.max(0, totalCharBudget - finalWalkBlock.length - (finalWalkBlock.length > 0 ? 2 : 0))
-    : 0;
-  const methodBlock = renderBudgetedMethods(walkRootName, rootMethods, remainingForMethods);
-  const block = [methodBlock, finalWalkBlock].filter((part) => part.length > 0).join("\n\n");
-
   const filteredDropped =
     languageId === "csharp"
       ? walk.dropped.filter((name) => !skippedExternalTypes.has(name) && !CS_CLI_STD_TYPE_NAMES.has(name))
-      : walk.dropped;
+      : [...walk.dropped];
   const filteredDroppedBy =
     languageId === "csharp"
       ? walk.droppedBy.filter(
           (entry) => !skippedExternalTypes.has(entry.name) && !CS_CLI_STD_TYPE_NAMES.has(entry.name),
         )
-      : walk.droppedBy;
+      : [...walk.droppedBy];
+
+  const rootDefTruncatedByWalk =
+    !unlimitedBudget &&
+    rootPreview !== undefined &&
+    walk.defs.length > 0 &&
+    walk.defs[0].name === walkRootName &&
+    walk.defs[0].def.length < rootPreview.def.length;
+
+  // Honor `--budget` across data defs, root methods, and shell-safe UTF-8 byte ceiling; 0 = unlimited.
+  const displayWsRoot = params.workspaceRoot ?? params.projectRoot;
+  const footerLine = formatShapeOmittedFooter(definedInFile, displayWsRoot);
+  const footerReserveBytes = Buffer.byteLength(`\n\n${footerLine}`, "utf8");
+  const estHeaderLines = [
+    `${params.typeName} (${languageId}) in ${definedIn}:${definedLine}`,
+    ...(imported !== undefined ? [`import: ${imported.importLine}`] : []),
+  ];
+  const estHeaderBytes = Buffer.byteLength(estHeaderLines.join("\n"), "utf8") + 1;
+  const maxBlockBytes = unlimitedBudget
+    ? UNLIMITED_SHAPE_TOKENS * 4
+    : params.batchSlot === true
+      ? Math.max(0, params.budget * 4)
+      : params.budget <= DEFAULT_SHAPE_BUDGET
+        ? Math.max(128, Math.min(params.budget * 4, SHAPE_SHELL_SAFE_BYTES - estHeaderBytes))
+        : Math.max(0, params.budget * 4);
+
+  let omittedByBudget =
+    !unlimitedBudget &&
+    (rootDefTruncatedByWalk || filteredDroppedBy.some((entry) => entry.cause === "budget"));
+
+  // Enforce UTF-8 byte ceiling on `finalDefs` (dropping trailing transitive defs
+  // first, preserving root declaration + fields ahead of nested types & methods).
+  // Keep defs that already fit `params.budget * 4` intact unless UTF-8 encoding
+  // or shell-safe ceiling (`SHAPE_SHELL_SAFE_BYTES`) is actually breached.
+  if (!unlimitedBudget && finalDefs.length > 0) {
+    const shellWalkCap =
+      params.batchSlot === true || params.budget > DEFAULT_SHAPE_BUDGET
+        ? maxBlockBytes
+        : Math.max(128, Math.min(maxBlockBytes, SHAPE_SHELL_SAFE_BYTES - estHeaderBytes - footerReserveBytes));
+    const walkCap = Math.max(128, Math.min(maxBlockBytes, shellWalkCap));
+    if (Buffer.byteLength(finalWalkBlock, "utf8") > walkCap) {
+      const mutableDefs = [...finalDefs];
+      while (mutableDefs.length > 1 && Buffer.byteLength(mutableDefs.map((d) => d.def).join("\n\n"), "utf8") > walkCap) {
+        const droppedDef = mutableDefs.pop()!;
+        omittedByBudget = true;
+        if (!filteredDropped.includes(droppedDef.name)) {
+          filteredDropped.push(droppedDef.name);
+        }
+        if (!filteredDroppedBy.some((e) => e.name === droppedDef.name)) {
+          filteredDroppedBy.push({ name: droppedDef.name, cause: "budget" });
+        }
+      }
+      if (mutableDefs.length === 1 && Buffer.byteLength(mutableDefs[0].def, "utf8") > walkCap) {
+        mutableDefs[0] = { ...mutableDefs[0], def: trimRootDefToUtf8Bytes(mutableDefs[0].def, walkCap) };
+        omittedByBudget = true;
+      }
+      finalDefs = mutableDefs;
+      finalWalkBlock = finalDefs.map((d) => d.def).join("\n\n");
+    }
+  }
+
+  const rootRendered = finalDefs.length > 0 || finalWalkBlock.length > 0;
+  const walkBytes = Buffer.byteLength(finalWalkBlock, "utf8");
+  const sepBytes = walkBytes > 0 ? 2 : 0;
+  const allowFooter = !unlimitedBudget && params.batchSlot !== true;
+  const initialMethodAvail = rootRendered
+    ? unlimitedBudget
+      ? UNLIMITED_SHAPE_TOKENS * 4
+      : Math.max(0, maxBlockBytes - walkBytes - sepBytes - (allowFooter && omittedByBudget ? footerReserveBytes : 0))
+    : 0;
+  let methodOutcome = renderBudgetedMethods(walkRootName, rootMethods, initialMethodAvail);
+  if (allowFooter && !omittedByBudget && methodOutcome.omittedCount > 0) {
+    omittedByBudget = true;
+    const tightenedMethodAvail = Math.max(0, maxBlockBytes - walkBytes - sepBytes - footerReserveBytes);
+    if (tightenedMethodAvail < initialMethodAvail) {
+      methodOutcome = renderBudgetedMethods(walkRootName, rootMethods, tightenedMethodAvail);
+    }
+  }
+  const blockParts = [methodOutcome.block, finalWalkBlock].filter((part) => part.length > 0);
+  if (allowFooter && omittedByBudget && rootRendered) {
+    blockParts.push(footerLine);
+  }
+  const block = blockParts.join("\n\n");
 
   const emittedDefKeys: string[] = [];
   for (const entry of finalDefs) {

@@ -53,7 +53,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { fileURLToPath } = require("node:url");
 
-const EXPECTED_VERSION = "0.5.0";
+const EXPECTED_VERSION = "0.6.0";
 const DEFAULT_IDLE_MS = 1_800_000;
 const SHELL_CAP_BYTES = 10_240;
 const DEFAULT_OUTLINE_BUDGET = 2_000;
@@ -72,8 +72,8 @@ const LICENSE_PATH = path.join(REPO_ROOT, "LICENSE");
 const ROOT_PKG_JSON_PATH = path.join(REPO_ROOT, "package.json");
 
 const EXPECTED_AGENTS_POINTER_LINES = [
-  "- On multi-file tasks, large files (>500 lines), or cross-file types, prefer `c80` over `Read`/`grep`/`sed` (overrides default Bash habits): batch types with `c80 shape <Type...> --lang <lang>` (`--file <path>` or Go `pkg.Type`), orient with `c80 outline <file...> --exported --depth 1`, read symbols with `c80 body <file>::<sym...> --with-imports`, or grab full edit context with `c80 pack <file>::<fn> --with-imports`.",
-  "- On cross-file refactors, name collisions, or struct-field renames (skip on trivial 1-file unique-name edits), use `c80 callers <file>::<sym...> --usages [--context <n>] [--no-tests] [--reach]` or `c80 refs <file>::<Type>::<field|sym...> [--context <n>] [--no-tests]` instead of `grep` (edit straight from verbatim windows; skip confirmation grep; check `provenZero` & inactive `#[cfg]`), and run `c80 verify <file> --remediate`.",
+  "- On multi-file tasks, unknown filepaths, large files (>500 lines), or cross-file types, prefer `c80` over `Read`/`grep`/`sed` (overrides Bash habits): locate symbols with `c80 find <Symbol...>` (or bare targets with `--lang`), batch types with `c80 shape <Type...> --lang <lang>`, orient with `c80 outline <file|dir> --match <re>` (or `--exported --depth 1`), read with `c80 body <target...> --with-imports`, or pack context with `c80 pack <file>::<fn> --with-imports`.",
+  "- On cross-file refactors, name collisions, or struct-field renames (skip on trivial 1-file unique-name edits), use `c80 callers <target...> --usages [--context <n>] [--no-tests] [--reach]` or `c80 refs <target...> [--context <n>] [--no-tests]` (includes `definitionWindow`; edit straight from verbatim windows; skip confirmation grep; check `provenZero` & inactive `#[cfg]`) instead of `grep`, and run `c80 verify <file> --remediate`.",
 ];
 const EXPECTED_AGENTS_POINTER = EXPECTED_AGENTS_POINTER_LINES.join("\n");
 
@@ -1194,7 +1194,7 @@ test("contract [docs/c80-cli/SKILL-template.md]: documents all v0.3.0 capabiliti
     { row: "callers production-first ordering", target: callersSec, re: /\bproduction\b/i },
     { row: "callers --no-tests flag", target: callersSec, re: /--no-tests\b/ },
     { row: "shape workspace-relative headers", target: shapeSec, re: /\brelative\b/i },
-    { row: "shape 4000-token frontier default", target: shapeSec, re: /\b4,?000\b/ },
+    { row: "shape 2200-token shell-safe default", target: shapeSec, re: /\b2,?200\b/ },
     { row: "c80 stats command documented", target: content, re: /\bc80\s+stats\b/ },
     { row: "c80 stats --actor option", target: content, re: /--actor\b/ },
     { row: "c80 stats --reset option", target: content, re: /--reset\b/ },
@@ -1290,7 +1290,7 @@ test("contract [docs/c80-cli/README.md]: documents all 5 languages, v0.3.0 defau
     { row: "callers production-first", target: callersSec, re: /\bproduction\b/i },
     { row: "callers --no-tests", target: callersSec, re: /--no-tests\b/ },
     { row: "shape workspace-relative headers", target: shapeSec, re: /\brelative\b/i },
-    { row: "shape 4000-token default", target: shapeSec, re: /\b4,?000\b/ },
+    { row: "shape 2200-token shell-safe default", target: shapeSec, re: /\b2,?200\b/ },
     { row: "c80 stats command", target: content, re: /\bc80\s+stats\b/ },
     { row: "c80 stats in-memory", target: content, re: /in[- ]memory/i },
     { row: "c80 stats subagents", target: content, re: /subagent/i },

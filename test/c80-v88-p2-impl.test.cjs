@@ -1040,8 +1040,8 @@ test("callersWithExtractor: suppresses redundant same-file import lines in --usa
   assert.strictEqual(out.result.usages.some((u) => u.file === reexpRs), true);
 });
 
-test("applyBodyBudget, applyBatchBodyBudget & buildBatchBodyOutcome: unlimited 0, single truncation, batch trailing drops, first-symbol cap, and variant truncation", () => {
-  assert.strictEqual(mod.DEFAULT_BODY_BUDGET, 0);
+test("applyBodyBudget, applyBatchBodyBudget & buildBatchBodyOutcome: shell-safe 2200 default, unlimited 0, single truncation, batch trailing drops, first-symbol cap, and variant truncation", () => {
+  assert.strictEqual(mod.DEFAULT_BODY_BUDGET, 2200);
 
   const makeResult = (symbol, lineCount) => {
     const lines = Array.from({ length: lineCount }, (_, i) => `  line_${symbol}_${String(i + 1).padStart(2, "0")} = ${i};`);

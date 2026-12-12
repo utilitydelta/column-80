@@ -206,7 +206,7 @@ test("statsCore has zero imports (no fs, net, path, or vscode) and exact frozen 
   assert.strictEqual(mod.MAX_TARGET_LEN, 160);
   assert.deepStrictEqual(
     [...mod.RECORDED_COMMANDS].sort(),
-    ["body", "callers", "outline", "pack", "refs", "shape", "verify", "warm"],
+    ["body", "callers", "find", "outline", "pack", "refs", "shape", "verify", "warm"],
   );
 });
 

@@ -7,6 +7,7 @@
  */
 import * as fs from "fs";
 import * as path from "path";
+import { runFind } from "./commands/find";
 import { runVerify } from "./commands/verify";
 import { runStatus, runStop, runWarm } from "./commands/daemon";
 import { runShape } from "./commands/shape";
@@ -17,10 +18,17 @@ import { runBody } from "./commands/body";
 import { runPack } from "./commands/pack";
 import { runSkill, type SkillInstallTarget } from "./commands/skill";
 import { runStats, tryRecordStat } from "./commands/stats";
+import { classifyTargetInput } from "./addressing";
+import { DEFAULT_FIND_BUDGET, DEFAULT_FIND_MAX_RESULTS, parseFindKindFilter } from "./findCore";
 import { DEFAULT_MAX_CALLERS, isInsideWorkspace } from "./callersCore";
 import { DEFAULT_REFS_BUDGET, DEFAULT_REFS_CONTEXT, DEFAULT_REFS_MAX } from "./refsCore";
 import { DEFAULT_SHAPE_BUDGET, type ShapeResult } from "./shapeCore";
-import { DEFAULT_OUTLINE_BUDGET, DEFAULT_OUTLINE_DEPTH } from "./outlineCore";
+import {
+  DEFAULT_OUTLINE_BUDGET,
+  DEFAULT_OUTLINE_DEPTH,
+  compileOutlineMatchPattern,
+  parseOutlineKindFilter,
+} from "./outlineCore";
 import { DEFAULT_BODY_BUDGET, DEFAULT_BODY_MAX_LINES } from "./bodyCore";
 import {
   DEFAULT_PACK_BUDGET,
@@ -48,11 +56,13 @@ import {
   EXIT_REFUSAL,
   type BatchBodyResult,
   type BatchCallersResult,
+  type BatchFindResult,
   type BatchOutlineResult,
   type BatchRefsResult,
   type BatchShapeResult,
   type BodyResult,
   type CallersResult,
+  type FindResult,
   type OutlineResult,
   type PackResult,
   type RefsResult,
@@ -76,12 +86,13 @@ function realPath(p: string): string {
 const USAGE = `c80 <command> [options]
 
 Commands:
+  find <query...> [--lang <id>] [--kind <kinds>] [--file <path|substr>] [--max-results <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   verify <file> [--remediate] [--root <dir>] [--json] [--wait-ready <ms>] [--no-wait]
   shape <TypeName...> [--file <path>|--lang <id>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
-  callers <target...> [--usages] [--context <n>] [--reach] [--no-tests] [--max-callers <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
-  refs <target...> [--no-tests] [--context <n>] [--max-refs <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
-  outline <file...> [--exported] [--depth <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
-  body <target...> [--no-doc] [--max-lines <n>] [--context <n>] [--budget <tokens>] [--raw] [--with-imports] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  callers <target...> [--lang <id>] [--usages] [--context <n>] [--reach] [--no-tests] [--max-callers <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  refs <target...> [--lang <id>] [--no-tests] [--no-def] [--context <n>] [--max-refs <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  outline <file|dir...> [--exported] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  body <target...> [--lang <id>] [--no-doc] [--max-lines <n>] [--context <n>] [--budget <tokens>] [--raw] [--with-imports] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   pack <target> [--budget <tokens>] [--max-types <n>] [--max-lines <n>] [--max-callers <n>] [--context <n>] [--with-imports] [--no-shapes] [--no-reach] [--no-callers] [--no-tests] [--usages] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   skill [--pointer] [--install [--target claude|agents|all] [--dir <path>]] [--json]
   stats [--root <dir>] [--actor <id>] [--since <iso|duration>] [--recent <n>] [--reset] [--json]
@@ -91,7 +102,7 @@ Commands:
 
 Notes:
   --lang <id>        rust (rs), typescript (ts), javascript (js), go, python (py), csharp (cs)
-  --budget <tokens>  0 = unlimited on shape, outline, pack, refs, and body (default 0 on body)
+  --budget <tokens>  0 = unlimited on find, shape, outline, pack, refs, and body (default 2200 on shape/body)
   pack               --no-tests with --no-callers is ignored with a warning in meta.warnings
 
 Options:
@@ -124,6 +135,17 @@ function relativizePath(rawPath: string, workspaceRoot: string, explicitRoot?: s
 }
 
 function relativizeTargetSpec(rawTarget: string, workspaceRoot: string, explicitRoot?: string): string {
+  const classified = classifyTargetInput(rawTarget, (filePart) => {
+    const resolved = resolveCommandFilePath(filePart, process.cwd(), explicitRoot);
+    try {
+      return fs.statSync(resolved).isFile();
+    } catch {
+      return false;
+    }
+  });
+  if (classified.kind === "bare-symbol") {
+    return rawTarget;
+  }
   const dcolon = rawTarget.indexOf("::");
   if (dcolon > 0) {
     return `${relativizePath(rawTarget.slice(0, dcolon), workspaceRoot, explicitRoot)}${rawTarget.slice(dcolon)}`;
@@ -212,6 +234,7 @@ async function emitRecordedOutcome(
 }
 
 const COMMANDS_WITH_ROOT: ReadonlySet<CliCommand> = new Set([
+  "find",
   "verify",
   "shape",
   "warm",
@@ -230,12 +253,13 @@ const COMMANDS_WITH_TARGET_SPEC: ReadonlySet<CliCommand> = new Set([
 ]);
 
 const VALUE_FLAGS_BY_COMMAND: Readonly<Partial<Record<CliCommand, ReadonlySet<string>>>> = {
+  find: new Set(["--lang", "--kind", "--file", "--max-results", "--budget", "--root", "--wait-ready"]),
   verify: new Set(["--wait-ready", "--root"]),
   shape: new Set(["--file", "--lang", "--budget", "--wait-ready", "--root"]),
-  callers: new Set(["--max-callers", "--context", "--wait-ready", "--root"]),
-  refs: new Set(["--context", "--max-refs", "--budget", "--wait-ready", "--root"]),
-  outline: new Set(["--depth", "--budget", "--root", "--wait-ready"]),
-  body: new Set(["--max-lines", "--context", "--budget", "--root", "--wait-ready"]),
+  callers: new Set(["--lang", "--max-callers", "--context", "--wait-ready", "--root"]),
+  refs: new Set(["--lang", "--context", "--max-refs", "--budget", "--wait-ready", "--root"]),
+  outline: new Set(["--depth", "--match", "--kind", "--budget", "--root", "--wait-ready"]),
+  body: new Set(["--lang", "--max-lines", "--context", "--budget", "--root", "--wait-ready"]),
   pack: new Set(["--budget", "--max-types", "--max-lines", "--max-callers", "--context", "--root", "--wait-ready"]),
   warm: new Set(["--root", "--lang"]),
 };
@@ -298,7 +322,7 @@ function resolveUsageRepoRoot(
   if (pathHint !== undefined && pathHint.trim().length > 0) {
     candidates.push(pathHint);
   }
-  if (command === "shape") {
+  if (command === "shape" || command === "find") {
     const fileFlag = extractFlagValue(rest, "--file");
     if (fileFlag !== undefined) {
       candidates.push(fileFlag);
@@ -422,6 +446,7 @@ function parseContextInt(raw: string): number | undefined {
 }
 
 const KNOWN_COMMANDS: readonly CliCommand[] = [
+  "find",
   "verify",
   "shape",
   "callers",
@@ -615,6 +640,145 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "find") {
+    const queries: string[] = [];
+    let lang: string | undefined;
+    let kind: string | undefined;
+    let file: string | undefined;
+    let maxResults = DEFAULT_FIND_MAX_RESULTS;
+    let budget = DEFAULT_FIND_BUDGET;
+    let root: string | undefined;
+    let waitReadyMs = 45_000;
+    let noWait = false;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
+      if (arg === "--json") {
+        continue;
+      }
+      if (arg === "--no-wait") {
+        noWait = true;
+        continue;
+      }
+      const opt = parseValueOption(rest, i, [
+        "--lang",
+        "--kind",
+        "--file",
+        "--max-results",
+        "--budget",
+        "--root",
+        "--wait-ready",
+      ]);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          await emitUsageError("find", opt.error, json, rest, root);
+          return;
+        }
+        if (opt.flag === "--lang") {
+          const parsedLang = parseLanguageFlag(opt.value);
+          if (parsedLang === undefined) {
+            await emitUsageError(
+              "find",
+              `invalid --lang '${opt.value}'; expected one of: ${VALID_LANGUAGE_FLAG_LIST}`,
+              json,
+              rest,
+              root,
+            );
+            return;
+          }
+          lang = parsedLang;
+        } else if (opt.flag === "--kind") {
+          const parsedKind = parseFindKindFilter(opt.value);
+          if (!parsedKind.ok) {
+            await emitUsageError("find", parsedKind.message, json, rest, root);
+            return;
+          }
+          kind = opt.value;
+        } else if (opt.flag === "--file") {
+          if (opt.value.trim().length === 0) {
+            await emitUsageError("find", "--file must not be empty", json, rest, root);
+            return;
+          }
+          file = opt.value;
+        } else if (opt.flag === "--max-results") {
+          const parsed = parsePositiveInt(opt.value);
+          if (parsed === undefined) {
+            await emitUsageError("find", "--max-results must be a positive integer", json, rest, root);
+            return;
+          }
+          maxResults = parsed;
+        } else if (opt.flag === "--budget") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            await emitUsageError("find", "--budget must be a non-negative integer", json, rest, root);
+            return;
+          }
+          budget = parsed;
+        } else if (opt.flag === "--wait-ready") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            await emitUsageError("find", "--wait-ready must be a non-negative integer", json, rest, root);
+            return;
+          }
+          waitReadyMs = parsed;
+        } else {
+          root = opt.value;
+        }
+        i = opt.nextIndex;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        await emitUsageError("find", `unknown option ${arg}`, json, rest, root);
+        return;
+      }
+      if (arg.trim().length === 0) {
+        await emitUsageError("find", "find query must not be empty", json, rest, root);
+        return;
+      }
+      queries.push(arg);
+    }
+
+    if (queries.length === 0) {
+      await emitUsageError("find", "find needs at least one symbol query", json, rest, root);
+      return;
+    }
+
+    const outcome = await runFind({
+      queries,
+      ...(lang !== undefined ? { lang } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      ...(file !== undefined ? { file } : {}),
+      maxResults,
+      budget,
+      ...(root !== undefined ? { root } : {}),
+      waitReadyMs,
+      noWait,
+      processStartMs: PROCESS_START_MS,
+    });
+    const findRes = outcome.envelope.result as FindResult | BatchFindResult | undefined;
+    const findTruncated =
+      findRes !== undefined && "batch" in findRes && findRes.batch === true
+        ? findRes.truncated === true || findRes.results.some((item) => item.ok && item.result?.truncated === true)
+        : findRes !== undefined && !("batch" in findRes) && findRes.truncated === true;
+    const findLang =
+      findRes !== undefined && "batch" in findRes && findRes.batch === true
+        ? extractBatchLanguage(findRes.results) ?? lang
+        : findRes !== undefined && !("batch" in findRes)
+          ? findRes.languageId ?? lang
+          : lang;
+    await emitRecordedOutcome("find", outcome, json, {
+      target: queries.join(", "),
+      batchCount: queries.length,
+      languageId: findLang,
+      truncated: findTruncated,
+    });
+    return;
+  }
+
   if (command === "shape") {
     const typeNames: string[] = [];
     let file: string | undefined;
@@ -729,6 +893,7 @@ async function main(): Promise<void> {
 
   if (command === "callers") {
     const targets: string[] = [];
+    let lang: string | undefined;
     let usages = false;
     let context: number | undefined;
     let reach = false;
@@ -763,13 +928,27 @@ async function main(): Promise<void> {
         noWait = true;
         continue;
       }
-      const opt = parseValueOption(rest, i, ["--max-callers", "--context", "--wait-ready", "--root"]);
+      const opt = parseValueOption(rest, i, ["--lang", "--max-callers", "--context", "--wait-ready", "--root"]);
       if (opt !== undefined) {
         if ("error" in opt) {
           await emitUsageError("callers", opt.error, json, rest, root, targets[0]);
           return;
         }
-        if (opt.flag === "--max-callers") {
+        if (opt.flag === "--lang") {
+          const parsedLang = parseLanguageFlag(opt.value);
+          if (parsedLang === undefined) {
+            await emitUsageError(
+              "callers",
+              `invalid --lang '${opt.value}'; expected one of: ${VALID_LANGUAGE_FLAG_LIST}`,
+              json,
+              rest,
+              root,
+              targets[0],
+            );
+            return;
+          }
+          lang = parsedLang;
+        } else if (opt.flag === "--max-callers") {
           const parsed = parsePositiveInt(opt.value);
           if (parsed === undefined) {
             await emitUsageError("callers", "--max-callers must be a positive integer", json, rest, root, targets[0]);
@@ -826,6 +1005,7 @@ async function main(): Promise<void> {
     const outcome = await runCallers({
       target: targets[0],
       targets,
+      ...(lang !== undefined ? { lang } : {}),
       usages,
       ...(context !== undefined ? { context } : {}),
       reach,
@@ -858,7 +1038,9 @@ async function main(): Promise<void> {
 
   if (command === "refs") {
     const targets: string[] = [];
+    let lang: string | undefined;
     let noTests = false;
+    let noDef = false;
     let context = DEFAULT_REFS_CONTEXT;
     let maxRefs = DEFAULT_REFS_MAX;
     let budget = DEFAULT_REFS_BUDGET;
@@ -879,17 +1061,35 @@ async function main(): Promise<void> {
         noTests = true;
         continue;
       }
+      if (arg === "--no-def") {
+        noDef = true;
+        continue;
+      }
       if (arg === "--no-wait") {
         noWait = true;
         continue;
       }
-      const opt = parseValueOption(rest, i, ["--context", "--max-refs", "--budget", "--wait-ready", "--root"]);
+      const opt = parseValueOption(rest, i, ["--lang", "--context", "--max-refs", "--budget", "--wait-ready", "--root"]);
       if (opt !== undefined) {
         if ("error" in opt) {
           await emitUsageError("refs", opt.error, json, rest, root, targets[0]);
           return;
         }
-        if (opt.flag === "--context") {
+        if (opt.flag === "--lang") {
+          const parsedLang = parseLanguageFlag(opt.value);
+          if (parsedLang === undefined) {
+            await emitUsageError(
+              "refs",
+              `invalid --lang '${opt.value}'; expected one of: ${VALID_LANGUAGE_FLAG_LIST}`,
+              json,
+              rest,
+              root,
+              targets[0],
+            );
+            return;
+          }
+          lang = parsedLang;
+        } else if (opt.flag === "--context") {
           const parsed = parseContextInt(opt.value);
           if (parsed === undefined) {
             await emitUsageError(
@@ -956,7 +1156,9 @@ async function main(): Promise<void> {
     const outcome = await runRefs({
       target: targets[0],
       targets,
+      ...(lang !== undefined ? { lang } : {}),
       noTests,
+      noDef,
       context,
       maxRefs,
       budget,
@@ -968,7 +1170,9 @@ async function main(): Promise<void> {
     const refsRes = outcome.envelope.result as RefsResult | BatchRefsResult | undefined;
     const refsTruncated =
       refsRes !== undefined && "batch" in refsRes && refsRes.batch === true
-        ? refsRes.results.some((item) => item.ok && item.result?.truncated === true)
+        ? refsRes.truncated === true ||
+          (refsRes.omittedCount ?? 0) > 0 ||
+          refsRes.results.some((item) => item.ok && item.result?.truncated === true)
         : refsRes !== undefined && !("batch" in refsRes) && refsRes.truncated === true;
     const refsLang =
       refsRes !== undefined && "batch" in refsRes && refsRes.batch === true
@@ -988,8 +1192,11 @@ async function main(): Promise<void> {
   if (command === "outline") {
     const files: string[] = [];
     let exportedOnly = false;
+    let exportedSpecified = false;
     let depth = DEFAULT_OUTLINE_DEPTH;
     let depthSpecified = false;
+    let match: string | undefined;
+    let kind: string | undefined;
     let budget = DEFAULT_OUTLINE_BUDGET;
     let budgetSpecified = false;
     let root: string | undefined;
@@ -1007,13 +1214,14 @@ async function main(): Promise<void> {
       }
       if (arg === "--exported") {
         exportedOnly = true;
+        exportedSpecified = true;
         continue;
       }
       if (arg === "--no-wait") {
         noWait = true;
         continue;
       }
-      const opt = parseValueOption(rest, i, ["--depth", "--budget", "--root", "--wait-ready"]);
+      const opt = parseValueOption(rest, i, ["--depth", "--match", "--kind", "--budget", "--root", "--wait-ready"]);
       if (opt !== undefined) {
         if ("error" in opt) {
           await emitUsageError("outline", opt.error, json, rest, root, files[0]);
@@ -1027,6 +1235,20 @@ async function main(): Promise<void> {
           }
           depth = parsed;
           depthSpecified = true;
+        } else if (opt.flag === "--match") {
+          const compiled = compileOutlineMatchPattern(opt.value);
+          if (!compiled.ok) {
+            await emitUsageError("outline", compiled.message, json, rest, root, files[0]);
+            return;
+          }
+          match = compiled.pattern;
+        } else if (opt.flag === "--kind") {
+          const parsedKinds = parseOutlineKindFilter(opt.value);
+          if (!parsedKinds.ok) {
+            await emitUsageError("outline", parsedKinds.message, json, rest, root, files[0]);
+            return;
+          }
+          kind = opt.value;
         } else if (opt.flag === "--budget") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
@@ -1067,8 +1289,11 @@ async function main(): Promise<void> {
     const outcome = await runOutline({
       files,
       exportedOnly,
+      exportedSpecified,
       depth,
       depthSpecified,
+      ...(match !== undefined ? { match } : {}),
+      ...(kind !== undefined ? { kind } : {}),
       budget,
       budgetSpecified,
       ...(root !== undefined ? { root } : {}),
@@ -1079,7 +1304,8 @@ async function main(): Promise<void> {
     const outlineRes = outcome.envelope.result as OutlineResult | BatchOutlineResult | undefined;
     const outlineTruncated =
       outlineRes !== undefined && "batch" in outlineRes && outlineRes.batch === true
-        ? outlineRes.results.some((item) => item.ok && item.result?.truncated === true)
+        ? outlineRes.results.some((item) => item.ok && item.result?.truncated === true) ||
+          (outlineRes.omittedFiles ?? 0) > 0
         : outlineRes !== undefined && !("batch" in outlineRes) && outlineRes.truncated === true;
     const outlineLang =
       outlineRes !== undefined && "batch" in outlineRes && outlineRes.batch === true
@@ -1098,6 +1324,7 @@ async function main(): Promise<void> {
 
   if (command === "body") {
     const targets: string[] = [];
+    let lang: string | undefined;
     let noDoc = false;
     let maxLines = DEFAULT_BODY_MAX_LINES;
     let context = 0;
@@ -1133,13 +1360,27 @@ async function main(): Promise<void> {
         noWait = true;
         continue;
       }
-      const opt = parseValueOption(rest, i, ["--max-lines", "--context", "--budget", "--root", "--wait-ready"]);
+      const opt = parseValueOption(rest, i, ["--lang", "--max-lines", "--context", "--budget", "--root", "--wait-ready"]);
       if (opt !== undefined) {
         if ("error" in opt) {
           await emitUsageError("body", opt.error, json, rest, root, targets[0]);
           return;
         }
-        if (opt.flag === "--max-lines") {
+        if (opt.flag === "--lang") {
+          const parsedLang = parseLanguageFlag(opt.value);
+          if (parsedLang === undefined) {
+            await emitUsageError(
+              "body",
+              `invalid --lang '${opt.value}'; expected one of: ${VALID_LANGUAGE_FLAG_LIST}`,
+              json,
+              rest,
+              root,
+              targets[0],
+            );
+            return;
+          }
+          lang = parsedLang;
+        } else if (opt.flag === "--max-lines") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
             await emitUsageError("body", "--max-lines must be a non-negative integer", json, rest, root, targets[0]);
@@ -1198,6 +1439,7 @@ async function main(): Promise<void> {
 
     const outcome = await runBody({
       targets,
+      ...(lang !== undefined ? { lang } : {}),
       noDoc,
       maxLines,
       context,

@@ -12,13 +12,45 @@ import { randomUUID } from "crypto";
 import { StringDecoder } from "string_decoder";
 import { fileURLToPath, pathToFileURL } from "url";
 import { canonicalRoot, lockPathFor, socketPathFor } from "./paths";
-import { languagesAtRoot, projectRootForFile, projectRootForLanguage, ProjectPool } from "./projectPool";
+import {
+  discoverWorkspaceLanguages,
+  languagesAtRoot,
+  projectRootForFile,
+  projectRootForLanguage,
+  ProjectPool,
+  type LanguageId,
+} from "./projectPool";
 import { DiskSync } from "./diskSync";
 import { languageForFile } from "./language";
-import type { CallableSpec } from "./addressing";
+import { csharpWarningsFor } from "./roslynDiscovery";
+import {
+  resolveAnySymbolTarget,
+  type AmbiguousCandidate,
+  type CallableSpec,
+  type OutlineSymbolKind,
+} from "./addressing";
+import {
+  DEFAULT_FIND_BUDGET,
+  DEFAULT_FIND_MAX_RESULTS,
+  applyBatchFindBudget,
+  applyFindBudget,
+  canonicalFindLanguage,
+  dedupeAndRankFindCandidates,
+  extractExplicitOverloadSuffix,
+  extractFindQueryTerm,
+  findRelPath,
+  flattenDocumentSymbolsForFind,
+  normalizeWorkspaceSymbols,
+  preserveExplicitTargetSuffix,
+  resolveFindResultLanguageId,
+  selectExactBareCandidates,
+  type BatchFindItem,
+  type RankedFindCandidate,
+  type RawWorkspaceSymbol,
+} from "./findCore";
 import { DEFAULT_MAX_CALLERS, isInsideWorkspace } from "./callersCore";
 import { DEFAULT_REFS_BUDGET, DEFAULT_REFS_CONTEXT, DEFAULT_REFS_MAX } from "./refsCore";
-import { DEFAULT_SHAPE_BATCH_BUDGET, DEFAULT_SHAPE_BUDGET, type ShapeResult } from "./shapeCore";
+import { DEFAULT_SHAPE_BATCH_BUDGET, DEFAULT_SHAPE_BUDGET, SHAPE_SHELL_SAFE_BYTES, type ShapeResult } from "./shapeCore";
 import {
   DEFAULT_OUTLINE_BUDGET,
   DEFAULT_OUTLINE_DEPTH,
@@ -535,6 +567,625 @@ async function ensureOpenAndSync(projectRoot: string, languageId: string, uris: 
   await disk.sync(projectRoot, languageId, uniqueUris);
 }
 
+interface FindTargetRoot {
+  projectRoot: string;
+  languageId: LanguageId;
+}
+
+type ResolveFindTargetsOutcome =
+  | { ok: true; targets: FindTargetRoot[]; filterLanguageId?: string }
+  | { ok: false; code: "unsupported-language"; message: string };
+
+function poolLanguageIdFor(languageId: string): LanguageId | undefined {
+  switch (languageId) {
+    case "rust":
+      return "rust";
+    case "typescript":
+    case "typescriptreact":
+    case "javascript":
+    case "javascriptreact":
+      return "typescript";
+    case "go":
+      return "go";
+    case "python":
+      return "python";
+    case "csharp":
+      return "csharp";
+    default:
+      return undefined;
+  }
+}
+
+function resolveFindTargets(
+  workspaceRoot: string,
+  explicitLang?: string,
+  fileFilter?: string,
+): ResolveFindTargetsOutcome {
+  const canonWs = canonicalRoot(workspaceRoot);
+  let effectiveLang = explicitLang;
+  if (effectiveLang === undefined && fileFilter !== undefined && fileFilter.trim().length > 0) {
+    const inferred = languageForFile(fileFilter.trim().replace(/\\/g, "/"));
+    if (inferred !== undefined) {
+      effectiveLang = canonicalFindLanguage(fileFilter.trim(), inferred);
+    }
+  }
+
+  const warm = pool.warmLanguageEntries();
+  const discovered = discoverWorkspaceLanguages(canonWs, warm);
+
+  if (effectiveLang !== undefined) {
+    const poolLang = poolLanguageIdFor(effectiveLang);
+    if (poolLang === undefined) {
+      return {
+        ok: false,
+        code: "unsupported-language",
+        message: `unsupported language '${effectiveLang}'`,
+      };
+    }
+    const filterLanguageId =
+      effectiveLang === "typescriptreact"
+        ? "typescript"
+        : effectiveLang === "javascriptreact"
+          ? "javascript"
+          : effectiveLang;
+    const matched = discovered.filter((d) => d.languageId === poolLang);
+    if (matched.length > 0) {
+      return { ok: true, targets: matched, filterLanguageId };
+    }
+    const directRoot = projectRootForLanguage(canonWs, effectiveLang);
+    if (directRoot !== undefined) {
+      return { ok: true, targets: [{ projectRoot: canonicalRoot(directRoot), languageId: poolLang }], filterLanguageId };
+    }
+    if (poolLang === "typescript" && fs.existsSync(path.join(canonWs, "package.json"))) {
+      return { ok: true, targets: [{ projectRoot: canonWs, languageId: "typescript" }], filterLanguageId };
+    }
+    return { ok: true, targets: [], filterLanguageId };
+  }
+
+  if (discovered.length === 0) {
+    return {
+      ok: false,
+      code: "unsupported-language",
+      message: `no supported language project found under ${canonWs}`,
+    };
+  }
+  return { ok: true, targets: discovered };
+}
+
+type PreparedFindExtractors =
+  | { status: "ready"; targets: FindTargetRoot[]; warnings: string[] }
+  | { status: "warming"; languageId: string; projectRoot: string }
+  | { status: "error"; message: string; errorCode?: string };
+
+async function prepareFindExtractors(
+  params: Record<string, unknown>,
+  targets: readonly FindTargetRoot[],
+): Promise<PreparedFindExtractors> {
+  if (targets.length === 0) {
+    return { status: "ready", targets: [], warnings: [] };
+  }
+  const outcomes = await Promise.all(
+    targets.map(async (target) => {
+      try {
+        const ready = await ensureReady(params, target.projectRoot, target.languageId);
+        if (!ready) {
+          return { status: "warming" as const, target };
+        }
+        await disk.sync(target.projectRoot, target.languageId);
+        return { status: "ready" as const, target };
+      } catch (err) {
+        return {
+          status: "error" as const,
+          target,
+          message: err instanceof Error ? err.message : String(err),
+          errorCode: errorCodeOf(err),
+        };
+      }
+    }),
+  );
+
+  for (const outcome of outcomes) {
+    if (outcome.status === "warming") {
+      return {
+        status: "warming",
+        languageId: outcome.target.languageId,
+        projectRoot: outcome.target.projectRoot,
+      };
+    }
+  }
+
+  const readyTargets: FindTargetRoot[] = [];
+  const warnings: string[] = [];
+  const warningSet = new Set<string>();
+  const addWarning = (warning: string): void => {
+    if (warning.length > 0 && !warningSet.has(warning)) {
+      warningSet.add(warning);
+      warnings.push(warning);
+    }
+  };
+  let firstError: { message: string; errorCode?: string } | undefined;
+  for (const outcome of outcomes) {
+    if (outcome.status === "ready") {
+      readyTargets.push(outcome.target);
+      // Surface unrestored C# project warnings on every `find` and bare-symbol
+      // path (including `not-found` and `ambiguous-symbol` refusals) so callers
+      // can distinguish a missing NuGet restore from a genuine symbol miss.
+      for (const w of csharpWarningsFor(outcome.target.languageId, outcome.target.projectRoot)) {
+        addWarning(w);
+      }
+    } else if (outcome.status === "error") {
+      firstError = firstError ?? { message: outcome.message, errorCode: outcome.errorCode };
+      addWarning(`${outcome.target.languageId} (${outcome.target.projectRoot}): ${outcome.message}`);
+    }
+  }
+
+  if (readyTargets.length === 0 && firstError !== undefined) {
+    return {
+      status: "error",
+      message: firstError.message,
+      ...(firstError.errorCode !== undefined ? { errorCode: firstError.errorCode } : {}),
+    };
+  }
+  return { status: "ready", targets: readyTargets, warnings };
+}
+
+const MAX_CONTAINER_FALLBACK_FILES = 10;
+const RAW_WORKSPACE_SYMBOL_CAP_THRESHOLD = 100;
+
+interface DirectWorkspaceSymbolsResult {
+  candidates: RankedFindCandidate[];
+  rawCapped: boolean;
+}
+
+async function queryDirectWorkspaceSymbols(
+  readyTargets: readonly FindTargetRoot[],
+  workspaceRoot: string,
+  rawQuery: string,
+  opts: {
+    filterLanguageId?: string;
+    kindFilter?: ReadonlySet<OutlineSymbolKind>;
+    fileFilter?: string;
+  },
+): Promise<DirectWorkspaceSymbolsResult> {
+  const term = extractFindQueryTerm(rawQuery);
+  const perTarget = await Promise.all(
+    readyTargets.map(async (target) => {
+      try {
+        return await pool.withRead(target.projectRoot, target.languageId, async (handle) => {
+          if (typeof handle.workspaceSymbols !== "function") {
+            return { candidates: [] as RankedFindCandidate[], rawCapped: false };
+          }
+          const normOpts = {
+            query: rawQuery,
+            extractorLanguageId: target.languageId,
+            workspaceRoot,
+            ...(opts.filterLanguageId !== undefined ? { filterLanguageId: opts.filterLanguageId } : {}),
+            ...(opts.kindFilter !== undefined ? { kindFilter: opts.kindFilter } : {}),
+            ...(opts.fileFilter !== undefined ? { fileFilter: opts.fileFilter } : {}),
+          };
+          const rawFirst = await handle.workspaceSymbols(term.lspQuery);
+          let rawCapped = Array.isArray(rawFirst) && rawFirst.length >= RAW_WORKSPACE_SYMBOL_CAP_THRESHOLD;
+          let normalized =
+            Array.isArray(rawFirst) && rawFirst.length > 0
+              ? normalizeWorkspaceSymbols({ ...normOpts, rawItems: rawFirst })
+              : [];
+          if ((normalized.length === 0 || rawCapped) && term.lspQuery !== term.raw) {
+            const retryQueries: string[] = [term.raw];
+            if (term.raw.includes("::")) {
+              const dotJoined = term.raw.replace(/::/g, ".");
+              if (dotJoined !== term.lspQuery && !retryQueries.includes(dotJoined)) {
+                retryQueries.push(dotJoined);
+              }
+            }
+            let anyRetryCapped = false;
+            let anyRetryUncappedWithHits = false;
+            for (const retryQuery of retryQueries) {
+              const rawRetry = await handle.workspaceSymbols(retryQuery);
+              const retryLen = Array.isArray(rawRetry) ? rawRetry.length : 0;
+              if (retryLen >= RAW_WORKSPACE_SYMBOL_CAP_THRESHOLD) {
+                anyRetryCapped = true;
+              }
+              if (retryLen > 0 && Array.isArray(rawRetry)) {
+                const retryNorm = normalizeWorkspaceSymbols({ ...normOpts, rawItems: rawRetry });
+                if (retryNorm.length > 0) {
+                  normalized = dedupeAndRankFindCandidates([...normalized, ...retryNorm]);
+                  if (retryLen < RAW_WORKSPACE_SYMBOL_CAP_THRESHOLD) {
+                    anyRetryUncappedWithHits = true;
+                  }
+                }
+              }
+            }
+            rawCapped = anyRetryCapped || (rawCapped && !anyRetryUncappedWithHits);
+          }
+          return { candidates: normalized, rawCapped };
+        });
+      } catch {
+        return { candidates: [] as RankedFindCandidate[], rawCapped: false };
+      }
+    }),
+  );
+
+  const merged: RankedFindCandidate[] = [];
+  let rawCapped = false;
+  for (const res of perTarget) {
+    merged.push(...res.candidates);
+    if (res.rawCapped) {
+      rawCapped = true;
+    }
+  }
+  return {
+    candidates: dedupeAndRankFindCandidates(merged),
+    rawCapped,
+  };
+}
+
+async function queryWorkspaceSymbolsFor(
+  readyTargets: readonly FindTargetRoot[],
+  workspaceRoot: string,
+  rawQuery: string,
+  opts: {
+    filterLanguageId?: string;
+    kindFilter?: ReadonlySet<OutlineSymbolKind>;
+    fileFilter?: string;
+  },
+): Promise<RankedFindCandidate[]> {
+  const direct = await queryDirectWorkspaceSymbols(readyTargets, workspaceRoot, rawQuery, opts);
+  const term = extractFindQueryTerm(rawQuery);
+  const needsContainerFallback =
+    term.isQualified &&
+    term.containers.length > 0 &&
+    (direct.candidates.length === 0 ||
+      direct.rawCapped ||
+      !direct.candidates.some((c) => c.matchTier === 0));
+  if (!needsContainerFallback) {
+    return direct.candidates;
+  }
+
+  // Bounded container fallback executed outside `pool.withRead` (preserving
+  // lock order: `ensureOpenAndSync` before `pool.withRead`) when an LSP server
+  // caps unqualified leaf `workspace/symbol` hits (e.g. >=100/128 `new` methods)
+  // or omits exact matches for a qualified query.
+  const containerOpts = {
+    ...(opts.filterLanguageId !== undefined ? { filterLanguageId: opts.filterLanguageId } : {}),
+    ...(opts.fileFilter !== undefined ? { fileFilter: opts.fileFilter } : {}),
+  };
+  const containerQuery = term.containers.join(".");
+  let containerRes = await queryDirectWorkspaceSymbols(readyTargets, workspaceRoot, containerQuery, containerOpts);
+  if (containerRes.candidates.length === 0 && term.containers.length > 1) {
+    containerRes = await queryDirectWorkspaceSymbols(
+      readyTargets,
+      workspaceRoot,
+      term.containers[term.containers.length - 1],
+      containerOpts,
+    );
+  }
+  const exactContainers = selectExactBareCandidates(containerRes.candidates);
+  if (exactContainers.length === 0) {
+    return direct.candidates;
+  }
+
+  const canonWs = canonicalRoot(workspaceRoot);
+  const grouped = new Map<
+    string,
+    { projectRoot: string; poolLang: LanguageId; files: Array<{ file: string; uri: string }> }
+  >();
+  const seenFiles = new Set<string>();
+  for (const cand of exactContainers) {
+    if (seenFiles.size >= MAX_CONTAINER_FALLBACK_FILES) {
+      break;
+    }
+    if (seenFiles.has(cand.file)) {
+      continue;
+    }
+    const poolLang = poolLanguageIdFor(cand.languageId);
+    if (poolLang === undefined) {
+      continue;
+    }
+    const directRoot = projectRootForFile(cand.file, cand.languageId);
+    const matchedTarget = readyTargets.find((t) => t.languageId === poolLang);
+    const projectRoot =
+      directRoot !== undefined
+        ? canonicalRoot(directRoot)
+        : matchedTarget !== undefined
+          ? matchedTarget.projectRoot
+          : canonWs;
+    seenFiles.add(cand.file);
+    const key = `${poolLang}\u0000${projectRoot}`;
+    let grp = grouped.get(key);
+    if (grp === undefined) {
+      grp = { projectRoot, poolLang, files: [] };
+      grouped.set(key, grp);
+    }
+    grp.files.push({ file: cand.file, uri: pathToFileURL(cand.file).href });
+  }
+
+  const lastContainer = term.containers[term.containers.length - 1];
+  const fallbackCandidates: RankedFindCandidate[] = [];
+  for (const grp of grouped.values()) {
+    try {
+      await ensureOpenAndSync(
+        grp.projectRoot,
+        grp.poolLang,
+        grp.files.map((f) => f.uri),
+      );
+      const rawItems = await pool.withRead(grp.projectRoot, grp.poolLang, async (handle) => {
+        const collected: RawWorkspaceSymbol[] = [];
+        for (const f of grp.files) {
+          try {
+            const docSyms = await handle.documentSymbols(f.uri);
+            collected.push(
+              ...flattenDocumentSymbolsForFind(docSyms, f.uri, {
+                leafSubstr: term.leafName,
+                containerHint: lastContainer,
+              }),
+            );
+          } catch {
+            // keep scanning remaining container files
+          }
+        }
+        return collected;
+      });
+      if (rawItems.length > 0) {
+        fallbackCandidates.push(
+          ...normalizeWorkspaceSymbols({
+            query: rawQuery,
+            rawItems,
+            extractorLanguageId: grp.poolLang,
+            workspaceRoot,
+            ...(opts.filterLanguageId !== undefined ? { filterLanguageId: opts.filterLanguageId } : {}),
+            ...(opts.kindFilter !== undefined ? { kindFilter: opts.kindFilter } : {}),
+            ...(opts.fileFilter !== undefined ? { fileFilter: opts.fileFilter } : {}),
+          }),
+        );
+      }
+    } catch {
+      // ignore failed group
+    }
+  }
+
+  return dedupeAndRankFindCandidates([...direct.candidates, ...fallbackCandidates]);
+}
+
+type BareTargetResolution =
+  | { status: "ok"; file: string; languageId: string; projectRoot: string; spec: CallableSpec; warnings?: string[] }
+  | { status: "not-found"; message: string; warnings?: string[] }
+  | { status: "ambiguous"; message: string; candidates: AmbiguousCandidate[]; warnings?: string[] }
+  | { status: "unsupported-language"; message: string; warnings?: string[] }
+  | { status: "warming"; languageId: string; projectRoot: string; message: string }
+  | { status: "error"; message: string; errorCode?: string };
+
+interface PreparedFindCacheEntry {
+  resolvedTargets: ResolveFindTargetsOutcome;
+  prepared?: PreparedFindExtractors;
+}
+
+async function resolveBareTargetInDaemon(
+  params: Record<string, unknown>,
+  rawBareSymbol: string,
+  workspaceRoot: string,
+  explicitLang?: string,
+  prepCache?: Map<string, PreparedFindCacheEntry>,
+): Promise<BareTargetResolution> {
+  const canonWs = canonicalRoot(workspaceRoot);
+  const cacheKey = `${canonWs}\u0000${explicitLang ?? ""}`;
+  let cached = prepCache?.get(cacheKey);
+  if (cached === undefined) {
+    cached = { resolvedTargets: resolveFindTargets(canonWs, explicitLang, undefined) };
+    prepCache?.set(cacheKey, cached);
+  }
+  if (!cached.resolvedTargets.ok) {
+    return { status: "unsupported-language", message: cached.resolvedTargets.message };
+  }
+  const { targets, filterLanguageId } = cached.resolvedTargets;
+  if (targets.length === 0) {
+    return {
+      status: "not-found",
+      message: `no ${explicitLang ?? "workspace"} project found for symbol '${rawBareSymbol}'`,
+    };
+  }
+  if (cached.prepared === undefined) {
+    cached.prepared = await prepareFindExtractors(params, targets);
+  }
+  if (cached.prepared.status === "warming") {
+    return {
+      status: "warming",
+      languageId: cached.prepared.languageId,
+      projectRoot: cached.prepared.projectRoot,
+      message: `the ${cached.prepared.languageId} extractor is still warming; retry, or allow --wait-ready`,
+    };
+  }
+  if (cached.prepared.status === "error") {
+    return {
+      status: "error",
+      message: cached.prepared.message,
+      ...(cached.prepared.errorCode !== undefined ? { errorCode: cached.prepared.errorCode } : {}),
+    };
+  }
+
+  const readyTargets = cached.prepared.targets;
+  const warnings = cached.prepared.warnings;
+  const withWarnings = warnings.length > 0 ? { warnings } : {};
+  const projectRootForMatch = (file: string, languageId: string): string => {
+    const direct = projectRootForFile(file, languageId);
+    if (direct !== undefined) {
+      return canonicalRoot(direct);
+    }
+    const pLang = poolLanguageIdFor(languageId);
+    const matched = readyTargets.find((t) => t.languageId === pLang);
+    return matched !== undefined ? matched.projectRoot : canonWs;
+  };
+
+  const resolveAcrossCandidateFiles = async (
+    entries: ReadonlyArray<{ file: string; languageId: string }>,
+  ): Promise<BareTargetResolution> => {
+    const uniqueFiles = new Map<string, { file: string; languageId: string; projectRoot: string }>();
+    for (const c of entries) {
+      if (!uniqueFiles.has(c.file)) {
+        uniqueFiles.set(c.file, {
+          file: c.file,
+          languageId: c.languageId,
+          projectRoot: projectRootForMatch(c.file, c.languageId),
+        });
+      }
+    }
+
+    const hits: Array<{
+      file: string;
+      languageId: string;
+      projectRoot: string;
+      line: number;
+      qualifiedName: string;
+    }> = [];
+    const seenHits = new Set<string>();
+    for (const entry of uniqueFiles.values()) {
+      const uri = pathToFileURL(entry.file).href;
+      await ensureOpenAndSync(entry.projectRoot, entry.languageId, [uri]);
+      const resolved = await pool.withRead(entry.projectRoot, entry.languageId, async (handle) =>
+        resolveAnySymbolTarget(
+          handle,
+          entry.file,
+          { kind: "symbol", symbolSpec: rawBareSymbol },
+          "lsp",
+          entry.languageId,
+          {
+            includeQualifiedLabels: true,
+            keepFieldCollisionsAmbiguous: true,
+            allowLineFallback: true,
+          },
+        ),
+      );
+      if (resolved.status === "ok") {
+        const qn = preserveExplicitTargetSuffix(resolved.target.symbol || rawBareSymbol, rawBareSymbol);
+        const key = `${entry.file}\u0000${resolved.target.defLine}\u0000${qn}`;
+        if (!seenHits.has(key)) {
+          seenHits.add(key);
+          hits.push({
+            file: entry.file,
+            languageId: entry.languageId,
+            projectRoot: entry.projectRoot,
+            line: resolved.target.defLine,
+            qualifiedName: qn,
+          });
+        }
+      } else if (resolved.status === "ambiguous") {
+        for (const cand of resolved.candidates) {
+          const qn = cand.label || rawBareSymbol;
+          const key = `${entry.file}\u0000${cand.line}\u0000${qn}`;
+          if (!seenHits.has(key)) {
+            seenHits.add(key);
+            hits.push({
+              file: entry.file,
+              languageId: entry.languageId,
+              projectRoot: entry.projectRoot,
+              line: cand.line,
+              qualifiedName: qn,
+            });
+          }
+        }
+      }
+    }
+
+    if (hits.length === 1) {
+      const hit = hits[0];
+      return {
+        status: "ok",
+        file: hit.file,
+        languageId: hit.languageId,
+        projectRoot: hit.projectRoot,
+        spec: { kind: "symbol", symbolSpec: rawBareSymbol },
+        ...withWarnings,
+      };
+    }
+    if (hits.length >= 2) {
+      return {
+        status: "ambiguous",
+        message: `ambiguous symbol '${rawBareSymbol}'; re-run with an explicit <file>::<symbol> target`,
+        candidates: hits.map((m) => {
+          const rel = findRelPath(m.file, canonWs);
+          return {
+            file: rel,
+            line: m.line,
+            character: 0,
+            label: `${rel}::${m.qualifiedName}`,
+          };
+        }),
+        ...withWarnings,
+      };
+    }
+    return { status: "not-found", message: `no workspace symbol matching '${rawBareSymbol}'`, ...withWarnings };
+  };
+
+  const candidates = await queryWorkspaceSymbolsFor(readyTargets, canonWs, rawBareSymbol, {
+    ...(filterLanguageId !== undefined ? { filterLanguageId } : {}),
+  });
+  const exact = selectExactBareCandidates(candidates);
+  const hasExplicitSuffix = extractExplicitOverloadSuffix(rawBareSymbol).length > 0;
+
+  if (exact.length === 1) {
+    const hit = exact[0];
+    return {
+      status: "ok",
+      file: hit.file,
+      languageId: hit.languageId,
+      projectRoot: projectRootForMatch(hit.file, hit.languageId),
+      spec: { kind: "symbol", symbolSpec: hasExplicitSuffix ? rawBareSymbol : hit.qualifiedName },
+      ...withWarnings,
+    };
+  }
+  if (exact.length >= 2) {
+    const seenTargets = new Set<string>();
+    let hasDuplicateTarget = false;
+    for (const m of exact) {
+      if (seenTargets.has(m.target)) {
+        hasDuplicateTarget = true;
+        break;
+      }
+      seenTargets.add(m.target);
+    }
+    if (hasExplicitSuffix || hasDuplicateTarget) {
+      return resolveAcrossCandidateFiles(exact);
+    }
+    return {
+      status: "ambiguous",
+      message: `ambiguous symbol '${rawBareSymbol}'; re-run with an explicit <file>::<symbol> target`,
+      candidates: exact.map((m) => ({
+        file: findRelPath(m.file, canonWs),
+        line: m.line,
+        character: 0,
+        label: m.target,
+      })),
+      ...withWarnings,
+    };
+  }
+
+  // Fallback for qualified `Container::member` / `Container.member` targets
+  // whose member (e.g. a Rust/Go struct field or unindexed method) is not
+  // emitted directly by the language server's `workspace/symbol` index.
+  const term = extractFindQueryTerm(rawBareSymbol);
+  if (term.isQualified && term.containers.length > 0) {
+    const containerQuery = term.containers.join(".");
+    let containerCands = await queryWorkspaceSymbolsFor(readyTargets, canonWs, containerQuery, {
+      ...(filterLanguageId !== undefined ? { filterLanguageId } : {}),
+    });
+    if (containerCands.length === 0 && term.containers.length > 1) {
+      containerCands = await queryWorkspaceSymbolsFor(
+        readyTargets,
+        canonWs,
+        term.containers[term.containers.length - 1],
+        {
+          ...(filterLanguageId !== undefined ? { filterLanguageId } : {}),
+        },
+      );
+    }
+    const exactContainers = selectExactBareCandidates(containerCands);
+    if (exactContainers.length > 0) {
+      return resolveAcrossCandidateFiles(exactContainers);
+    }
+  }
+
+  return { status: "not-found", message: `no workspace symbol matching '${rawBareSymbol}'`, ...withWarnings };
+}
+
 async function dispatch(request: DaemonRequest): Promise<unknown> {
   const params = (request.params ?? {}) as Record<string, unknown>;
   switch (request.method) {
@@ -663,6 +1314,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         }
       }
       const shapeBudget = typeof params.budget === "number" ? params.budget : DEFAULT_SHAPE_BUDGET;
+      const shapeWorkspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
       const runShapePass = async (onUnopened?: (uri: string) => void) =>
         await pool.withRead(projectRoot, languageId, async (handle) => {
           if (handle.shape === undefined) {
@@ -675,6 +1327,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
               budget: shapeBudget,
               ...(targetFile !== undefined ? { targetFile } : {}),
               projectRoot,
+              workspaceRoot: shapeWorkspaceRoot,
             },
             onUnopened,
           );
@@ -723,7 +1376,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           ? params.budget
           : DEFAULT_SHAPE_BATCH_BUDGET;
       const batchBudget = budgetSpecified ? rawBudget : DEFAULT_SHAPE_BATCH_BUDGET;
-      const maxBatchBytes = !budgetSpecified ? 10_000 : batchBudget > 0 ? batchBudget * 4 : 0;
+      const maxBatchBytes = !budgetSpecified ? SHAPE_SHELL_SAFE_BYTES : batchBudget > 0 ? batchBudget * 4 : 0;
       if (targetUri !== undefined) {
         await ensureOpenAndSync(projectRoot, languageId, [targetUri]);
       } else {
@@ -900,19 +1553,45 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       return { items };
     }
     case "callers": {
-      const projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";
       const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
-      const languageId = typeof params.languageId === "string" ? params.languageId : "";
-      const rawFile = typeof params.file === "string" ? params.file : "";
-      const file =
-        rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
-      const rawTarget = params.target as Partial<CallableSpec> | undefined;
-      const validTarget =
-        rawTarget !== undefined &&
-        ((rawTarget.kind === "symbol" && typeof rawTarget.symbolSpec === "string" && rawTarget.symbolSpec.length > 0) ||
-          (rawTarget.kind === "line" && typeof rawTarget.line === "number" && Number.isInteger(rawTarget.line) && rawTarget.line >= 1));
-      if (projectRoot === "" || languageId === "" || file === "" || !validTarget) {
-        throw new Error("callers needs projectRoot, languageId, file, and a valid target");
+      let projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";
+      let languageId = typeof params.languageId === "string" ? params.languageId : "";
+      let file = "";
+      let targetSpec: CallableSpec | undefined;
+      let bareWarnings: string[] = [];
+
+      if (typeof params.bareSymbol === "string" && params.bareSymbol.trim().length > 0) {
+        const bareLang = languageId.length > 0 ? languageId : undefined;
+        const resolved = await resolveBareTargetInDaemon(params, params.bareSymbol.trim(), workspaceRoot, bareLang);
+        if (resolved.status === "warming") {
+          return { warming: true, languageId: resolved.languageId, projectRoot: resolved.projectRoot };
+        }
+        if (resolved.status === "error") {
+          const err = new Error(resolved.message) as Error & { code?: string };
+          if (resolved.errorCode !== undefined) err.code = resolved.errorCode;
+          throw err;
+        }
+        if (resolved.status !== "ok") {
+          return resolved;
+        }
+        file = resolved.file;
+        languageId = resolved.languageId;
+        projectRoot = resolved.projectRoot;
+        targetSpec = resolved.spec;
+        bareWarnings = resolved.warnings ?? [];
+      } else {
+        const rawFile = typeof params.file === "string" ? params.file : "";
+        file =
+          rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
+        const rawTarget = params.target as Partial<CallableSpec> | undefined;
+        const validTarget =
+          rawTarget !== undefined &&
+          ((rawTarget.kind === "symbol" && typeof rawTarget.symbolSpec === "string" && rawTarget.symbolSpec.length > 0) ||
+            (rawTarget.kind === "line" && typeof rawTarget.line === "number" && Number.isInteger(rawTarget.line) && rawTarget.line >= 1));
+        if (projectRoot === "" || languageId === "" || file === "" || !validTarget) {
+          throw new Error("callers needs projectRoot, languageId, file, and a valid target");
+        }
+        targetSpec = rawTarget as CallableSpec;
       }
       if (!(await ensureReady(params, projectRoot, languageId))) {
         return { warming: true, languageId, projectRoot };
@@ -938,7 +1617,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         params.context <= MAX_CONTEXT_LINES
           ? params.context
           : undefined;
-      return await pool.withRead(projectRoot, languageId, async (handle) => {
+      const callersOutcome = await pool.withRead(projectRoot, languageId, async (handle) => {
         if (handle.callers === undefined) {
           throw new Error(`no callers pipeline for ${languageId}`);
         }
@@ -947,7 +1626,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           languageId,
           projectRoot,
           workspaceRoot,
-          target: rawTarget as CallableSpec,
+          target: targetSpec!,
           usages: params.usages === true,
           ...(callersContext !== undefined ? { context: callersContext } : {}),
           reach: params.reach === true,
@@ -958,6 +1637,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
               : DEFAULT_MAX_CALLERS,
         });
       });
+      return bareWarnings.length > 0 ? { ...callersOutcome, warnings: bareWarnings } : callersOutcome;
     }
     case "callersBatch": {
       const rawItems = Array.isArray(params.items) ? params.items : [];
@@ -999,10 +1679,51 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         spec: CallableSpec;
       }
       const groups = new Map<string, GroupedCallersItem[]>();
+      const barePrepCache = new Map<string, PreparedFindCacheEntry>();
+      const bareWarningSet = new Set<string>();
 
       for (let i = 0; i < rawItems.length; i++) {
         const entry = (rawItems[i] ?? {}) as Record<string, unknown>;
         const targetRaw = typeof entry.targetRaw === "string" ? entry.targetRaw : "";
+        if (typeof entry.bareSymbol === "string" && entry.bareSymbol.trim().length > 0) {
+          const entryLang =
+            typeof entry.languageId === "string" && entry.languageId.length > 0 ? entry.languageId : undefined;
+          const resolved = await resolveBareTargetInDaemon(
+            params,
+            entry.bareSymbol.trim(),
+            workspaceRoot,
+            entryLang,
+            barePrepCache,
+          );
+          if ("warnings" in resolved && Array.isArray(resolved.warnings)) {
+            for (const w of resolved.warnings) {
+              bareWarningSet.add(w);
+            }
+          }
+          if (resolved.status !== "ok") {
+            const { warnings: _ignored, ...rest } = resolved as Exclude<BareTargetResolution, { status: "ok" }> & {
+              warnings?: string[];
+            };
+            results[i] = { target: targetRaw, ...rest };
+            continue;
+          }
+          const key = `${resolved.languageId}\u0000${resolved.projectRoot}`;
+          let group = groups.get(key);
+          if (group === undefined) {
+            group = [];
+            groups.set(key, group);
+          }
+          group.push({
+            index: i,
+            targetRaw,
+            file: resolved.file,
+            uri: pathToFileURL(resolved.file).href,
+            languageId: resolved.languageId,
+            projectRoot: resolved.projectRoot,
+            spec: resolved.spec,
+          });
+          continue;
+        }
         const rawPath = typeof entry.file === "string" ? entry.file : "";
         if (rawPath === "" || !isValidCallableSpec(entry.target)) {
           results[i] = {
@@ -1152,24 +1873,54 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         }
       }
 
-      return { items: results };
+      return {
+        items: results,
+        ...(bareWarningSet.size > 0 ? { warnings: [...bareWarningSet] } : {}),
+      };
     }
     case "refs": {
-      const rawFile = typeof params.file === "string" ? params.file : "";
-      const file =
-        rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
       const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
-      const languageId =
-        typeof params.languageId === "string" && params.languageId.length > 0
-          ? params.languageId
-          : file !== ""
-            ? (languageForFile(file) ?? "")
-            : "";
-      const projectRoot =
-        resolveProjectRootParam(params.projectRoot) ??
-        (file !== "" && languageId !== "" ? canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot) : "");
-      if (projectRoot === "" || languageId === "" || file === "" || !isValidCallableSpec(params.target)) {
-        throw new Error("refs needs projectRoot, languageId, file, and a valid target");
+      let file = "";
+      let languageId = typeof params.languageId === "string" ? params.languageId : "";
+      let projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";
+      let targetSpec: CallableSpec | undefined;
+      let bareWarnings: string[] = [];
+
+      if (typeof params.bareSymbol === "string" && params.bareSymbol.trim().length > 0) {
+        const bareLang = languageId.length > 0 ? languageId : undefined;
+        const resolved = await resolveBareTargetInDaemon(params, params.bareSymbol.trim(), workspaceRoot, bareLang);
+        if (resolved.status === "warming") {
+          return { warming: true, languageId: resolved.languageId, projectRoot: resolved.projectRoot };
+        }
+        if (resolved.status === "error") {
+          const err = new Error(resolved.message) as Error & { code?: string };
+          if (resolved.errorCode !== undefined) err.code = resolved.errorCode;
+          throw err;
+        }
+        if (resolved.status !== "ok") {
+          return resolved;
+        }
+        file = resolved.file;
+        languageId = resolved.languageId;
+        projectRoot = resolved.projectRoot;
+        targetSpec = resolved.spec;
+        bareWarnings = resolved.warnings ?? [];
+      } else {
+        const rawFile = typeof params.file === "string" ? params.file : "";
+        file =
+          rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
+        languageId =
+          languageId.length > 0 ? languageId : file !== "" ? (languageForFile(file) ?? "") : "";
+        projectRoot =
+          projectRoot !== ""
+            ? projectRoot
+            : file !== "" && languageId !== ""
+              ? canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot)
+              : "";
+        if (projectRoot === "" || languageId === "" || file === "" || !isValidCallableSpec(params.target)) {
+          throw new Error("refs needs projectRoot, languageId, file, and a valid target");
+        }
+        targetSpec = params.target as CallableSpec;
       }
       if (!(await ensureReady(params, projectRoot, languageId))) {
         return { warming: true, languageId, projectRoot };
@@ -1191,7 +1942,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
           ? params.budget
           : DEFAULT_REFS_BUDGET;
-      return await pool.withRead(projectRoot, languageId, async (handle) => {
+      const refsOutcome = await pool.withRead(projectRoot, languageId, async (handle) => {
         if (handle.refs === undefined) {
           throw new Error(`no refs pipeline for ${languageId}`);
         }
@@ -1200,13 +1951,15 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           languageId,
           projectRoot,
           workspaceRoot,
-          target: params.target as CallableSpec,
+          target: targetSpec!,
           noTests: params.noTests === true,
+          noDef: params.noDef === true,
           context: refsContext,
           maxRefs,
           budget,
         });
       });
+      return bareWarnings.length > 0 ? { ...refsOutcome, warnings: bareWarnings } : refsOutcome;
     }
     case "refsBatch": {
       const rawItems = Array.isArray(params.items) ? params.items : [];
@@ -1215,6 +1968,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       }
       const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
       const noTests = params.noTests === true;
+      const noDef = params.noDef === true;
       const refsContext =
         typeof params.context === "number" &&
         Number.isInteger(params.context) &&
@@ -1250,10 +2004,51 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         spec: CallableSpec;
       }
       const groups = new Map<string, GroupedRefsItem[]>();
+      const barePrepCache = new Map<string, PreparedFindCacheEntry>();
+      const bareWarningSet = new Set<string>();
 
       for (let i = 0; i < rawItems.length; i++) {
         const entry = (rawItems[i] ?? {}) as Record<string, unknown>;
         const targetRaw = typeof entry.targetRaw === "string" ? entry.targetRaw : "";
+        if (typeof entry.bareSymbol === "string" && entry.bareSymbol.trim().length > 0) {
+          const entryLang =
+            typeof entry.languageId === "string" && entry.languageId.length > 0 ? entry.languageId : undefined;
+          const resolved = await resolveBareTargetInDaemon(
+            params,
+            entry.bareSymbol.trim(),
+            workspaceRoot,
+            entryLang,
+            barePrepCache,
+          );
+          if ("warnings" in resolved && Array.isArray(resolved.warnings)) {
+            for (const w of resolved.warnings) {
+              bareWarningSet.add(w);
+            }
+          }
+          if (resolved.status !== "ok") {
+            const { warnings: _ignored, ...rest } = resolved as Exclude<BareTargetResolution, { status: "ok" }> & {
+              warnings?: string[];
+            };
+            results[i] = { target: targetRaw, ...rest };
+            continue;
+          }
+          const key = `${resolved.languageId}\u0000${resolved.projectRoot}`;
+          let group = groups.get(key);
+          if (group === undefined) {
+            group = [];
+            groups.set(key, group);
+          }
+          group.push({
+            index: i,
+            targetRaw,
+            file: resolved.file,
+            uri: pathToFileURL(resolved.file).href,
+            languageId: resolved.languageId,
+            projectRoot: resolved.projectRoot,
+            spec: resolved.spec,
+          });
+          continue;
+        }
         const rawPath = typeof entry.file === "string" ? entry.file : "";
         if (rawPath === "" || !isValidCallableSpec(entry.target)) {
           results[i] = {
@@ -1355,6 +2150,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   workspaceRoot,
                   target: item.spec,
                   noTests,
+                  noDef,
                   context: refsContext,
                   maxRefs,
                   budget,
@@ -1402,7 +2198,10 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         }
       }
 
-      return { items: results };
+      return {
+        items: results,
+        ...(bareWarningSet.size > 0 ? { warnings: [...bareWarningSet] } : {}),
+      };
     }
     case "outline": {
       const rawFile = typeof params.file === "string" ? params.file : "";
@@ -1437,6 +2236,11 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       const budgetSpecified =
         typeof params.budgetSpecified === "boolean" ? params.budgetSpecified : budget !== DEFAULT_OUTLINE_BUDGET;
       const depthSpecified = params.depthSpecified === true;
+      const match =
+        typeof params.match === "string" && params.match.length > 0 ? params.match : undefined;
+      const kinds = Array.isArray(params.kinds)
+        ? params.kinds.filter((k): k is OutlineSymbolKind => typeof k === "string" && k.length > 0)
+        : undefined;
       return await pool.withRead(projectRoot, languageId, async (handle) =>
         outlineWithExtractor(handle, {
           file,
@@ -1446,6 +2250,8 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           budget,
           budgetSpecified,
           depthSpecified,
+          ...(match !== undefined ? { match } : {}),
+          ...(kinds !== undefined && kinds.length > 0 ? { kinds } : {}),
         }),
       );
     }
@@ -1466,6 +2272,11 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       const budgetSpecified =
         typeof params.budgetSpecified === "boolean" ? params.budgetSpecified : budget !== DEFAULT_OUTLINE_BUDGET;
       const depthSpecified = params.depthSpecified === true;
+      const match =
+        typeof params.match === "string" && params.match.length > 0 ? params.match : undefined;
+      const kinds = Array.isArray(params.kinds)
+        ? params.kinds.filter((k): k is OutlineSymbolKind => typeof k === "string" && k.length > 0)
+        : undefined;
       const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
       const totalBatchItems =
         typeof params.totalBatchItems === "number" &&
@@ -1593,7 +2404,10 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   languageId: item.languageId,
                   exportedOnly,
                   depth,
+                  depthSpecified,
                   budget: 0,
+                  ...(match !== undefined ? { match } : {}),
+                  ...(kinds !== undefined && kinds.length > 0 ? { kinds } : {}),
                 });
                 if (outcome.status === "ok") {
                   results[item.index] = { file: item.rawFile, status: "ok", result: outcome.result };
@@ -1672,20 +2486,48 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       return { items: results };
     }
     case "body": {
-      const rawFile = typeof params.file === "string" ? params.file : "";
-      const file =
-        rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
-      const languageId =
-        typeof params.languageId === "string" && params.languageId.length > 0
-          ? params.languageId
-          : file !== ""
-            ? (languageForFile(file) ?? "")
-            : "";
-      const projectRoot =
-        resolveProjectRootParam(params.projectRoot) ??
-        (file !== "" && languageId !== "" ? canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot) : "");
-      if (projectRoot === "" || languageId === "" || file === "" || !isValidCallableSpec(params.target)) {
-        throw new Error("body needs projectRoot, languageId, file, and a valid target");
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      let file = "";
+      let languageId = typeof params.languageId === "string" ? params.languageId : "";
+      let projectRoot = resolveProjectRootParam(params.projectRoot) ?? "";
+      let targetSpec: CallableSpec | undefined;
+      let bareWarnings: string[] = [];
+
+      if (typeof params.bareSymbol === "string" && params.bareSymbol.trim().length > 0) {
+        const bareLang = languageId.length > 0 ? languageId : undefined;
+        const resolved = await resolveBareTargetInDaemon(params, params.bareSymbol.trim(), workspaceRoot, bareLang);
+        if (resolved.status === "warming") {
+          return { warming: true, languageId: resolved.languageId, projectRoot: resolved.projectRoot };
+        }
+        if (resolved.status === "error") {
+          const err = new Error(resolved.message) as Error & { code?: string };
+          if (resolved.errorCode !== undefined) err.code = resolved.errorCode;
+          throw err;
+        }
+        if (resolved.status !== "ok") {
+          return resolved;
+        }
+        file = resolved.file;
+        languageId = resolved.languageId;
+        projectRoot = resolved.projectRoot;
+        targetSpec = resolved.spec;
+        bareWarnings = resolved.warnings ?? [];
+      } else {
+        const rawFile = typeof params.file === "string" ? params.file : "";
+        file =
+          rawFile !== "" ? canonicalRoot(path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile)) : "";
+        languageId =
+          languageId.length > 0 ? languageId : file !== "" ? (languageForFile(file) ?? "") : "";
+        projectRoot =
+          projectRoot !== ""
+            ? projectRoot
+            : file !== "" && languageId !== ""
+              ? canonicalRoot(projectRootForFile(file, languageId) ?? repoRoot)
+              : "";
+        if (projectRoot === "" || languageId === "" || file === "" || !isValidCallableSpec(params.target)) {
+          throw new Error("body needs projectRoot, languageId, file, and a valid target");
+        }
+        targetSpec = params.target as CallableSpec;
       }
       if (!(await ensureReady(params, projectRoot, languageId))) {
         return { warming: true, languageId, projectRoot };
@@ -1709,13 +2551,12 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
           ? params.budget
           : DEFAULT_BODY_BUDGET;
-      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
       const raw = params.raw === true;
-      return await pool.withRead(projectRoot, languageId, async (handle) =>
+      const bodyOutcome = await pool.withRead(projectRoot, languageId, async (handle) =>
         bodyWithExtractor(handle, {
           file,
           languageId,
-          target: params.target as CallableSpec,
+          target: targetSpec!,
           noDoc,
           maxLines,
           context,
@@ -1725,6 +2566,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           raw,
         }),
       );
+      return bareWarnings.length > 0 ? { ...bodyOutcome, warnings: bareWarnings } : bodyOutcome;
     }
     case "bodyBatch": {
       const rawItems = Array.isArray(params.items) ? params.items : [];
@@ -1764,10 +2606,52 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         spec: CallableSpec;
       }
       const groups = new Map<string, GroupedBodyItem[]>();
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const barePrepCache = new Map<string, PreparedFindCacheEntry>();
+      const bareWarningSet = new Set<string>();
 
       for (let i = 0; i < rawItems.length; i++) {
         const entry = (rawItems[i] ?? {}) as Record<string, unknown>;
         const targetRaw = typeof entry.targetRaw === "string" ? entry.targetRaw : "";
+        if (typeof entry.bareSymbol === "string" && entry.bareSymbol.trim().length > 0) {
+          const entryLang =
+            typeof entry.languageId === "string" && entry.languageId.length > 0 ? entry.languageId : undefined;
+          const resolved = await resolveBareTargetInDaemon(
+            params,
+            entry.bareSymbol.trim(),
+            workspaceRoot,
+            entryLang,
+            barePrepCache,
+          );
+          if ("warnings" in resolved && Array.isArray(resolved.warnings)) {
+            for (const w of resolved.warnings) {
+              bareWarningSet.add(w);
+            }
+          }
+          if (resolved.status !== "ok") {
+            const { warnings: _ignored, ...rest } = resolved as Exclude<BareTargetResolution, { status: "ok" }> & {
+              warnings?: string[];
+            };
+            results[i] = { target: targetRaw, ...rest };
+            continue;
+          }
+          const key = `${resolved.languageId}\u0000${resolved.projectRoot}`;
+          let group = groups.get(key);
+          if (group === undefined) {
+            group = [];
+            groups.set(key, group);
+          }
+          group.push({
+            index: i,
+            targetRaw,
+            file: resolved.file,
+            uri: pathToFileURL(resolved.file).href,
+            languageId: resolved.languageId,
+            projectRoot: resolved.projectRoot,
+            spec: resolved.spec,
+          });
+          continue;
+        }
         const rawPath = typeof entry.file === "string" ? entry.file : "";
         if (rawPath === "" || !isValidCallableSpec(entry.target)) {
           results[i] = {
@@ -1867,6 +2751,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   maxLines,
                   context,
                   withImports,
+                  budget: 0,
                 });
                 if (outcome.status === "ok") {
                   results[item.index] = { target: item.targetRaw, status: "ok", result: outcome.result };
@@ -1911,7 +2796,10 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         }
       }
 
-      return { items: results };
+      return {
+        items: results,
+        ...(bareWarningSet.size > 0 ? { warnings: [...bareWarningSet] } : {}),
+      };
     }
     case "pack": {
       const rawFile = typeof params.file === "string" ? params.file : "";
@@ -2065,6 +2953,200 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         });
       });
       return edit ?? null;
+    }
+    case "find": {
+      const query = typeof params.query === "string" ? params.query.trim() : "";
+      if (query.length === 0) {
+        throw new Error("find needs a non-empty query");
+      }
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const explicitLang =
+        typeof params.languageId === "string" && params.languageId.trim().length > 0
+          ? params.languageId.trim()
+          : undefined;
+      const fileFilter =
+        typeof params.fileFilter === "string" && params.fileFilter.trim().length > 0
+          ? params.fileFilter.trim()
+          : undefined;
+      const kindFilter = Array.isArray(params.kindFilter)
+        ? new Set(params.kindFilter.filter((k): k is OutlineSymbolKind => typeof k === "string"))
+        : undefined;
+      const maxResults =
+        typeof params.maxResults === "number" && Number.isInteger(params.maxResults) && params.maxResults >= 1
+          ? params.maxResults
+          : DEFAULT_FIND_MAX_RESULTS;
+      const budget =
+        typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+          ? params.budget
+          : DEFAULT_FIND_BUDGET;
+
+      const resolvedTargets = resolveFindTargets(workspaceRoot, explicitLang, fileFilter);
+      if (!resolvedTargets.ok) {
+        return { status: "unsupported-language", message: resolvedTargets.message };
+      }
+      if (resolvedTargets.targets.length === 0) {
+        return {
+          status: "not-found",
+          message: `no ${explicitLang ?? "workspace"} project found for find query '${query}'`,
+          warnings: [],
+        };
+      }
+      const prepared = await prepareFindExtractors(params, resolvedTargets.targets);
+      if (prepared.status === "warming") {
+        return { warming: true, languageId: prepared.languageId, projectRoot: prepared.projectRoot };
+      }
+      if (prepared.status === "error") {
+        const err = new Error(prepared.message) as Error & { code?: string };
+        if (prepared.errorCode !== undefined) err.code = prepared.errorCode;
+        throw err;
+      }
+
+      const ranked = await queryWorkspaceSymbolsFor(prepared.targets, workspaceRoot, query, {
+        ...(resolvedTargets.filterLanguageId !== undefined
+          ? { filterLanguageId: resolvedTargets.filterLanguageId }
+          : {}),
+        ...(kindFilter !== undefined && kindFilter.size > 0 ? { kindFilter } : {}),
+        ...(fileFilter !== undefined ? { fileFilter } : {}),
+      });
+      if (ranked.length === 0) {
+        return {
+          status: "not-found",
+          message: `no workspace symbol matching '${query}'`,
+          warnings: prepared.warnings,
+        };
+      }
+      const entries = ranked.map((r) => r.entry);
+      const languageId = resolveFindResultLanguageId(
+        entries,
+        resolvedTargets.filterLanguageId,
+        prepared.targets.length,
+      );
+      const result = applyFindBudget({
+        query,
+        languageId,
+        allMatches: entries,
+        maxResults,
+        budget,
+        workspaceRoot,
+      });
+      return { status: "ok", result, warnings: prepared.warnings };
+    }
+    case "findBatch": {
+      const rawQueries = Array.isArray(params.queries) ? params.queries : [];
+      const queries = rawQueries.filter((q): q is string => typeof q === "string" && q.trim().length > 0);
+      if (queries.length === 0) {
+        throw new Error("findBatch needs non-empty queries");
+      }
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
+      const explicitLang =
+        typeof params.languageId === "string" && params.languageId.trim().length > 0
+          ? params.languageId.trim()
+          : undefined;
+      const fileFilter =
+        typeof params.fileFilter === "string" && params.fileFilter.trim().length > 0
+          ? params.fileFilter.trim()
+          : undefined;
+      const kindFilter = Array.isArray(params.kindFilter)
+        ? new Set(params.kindFilter.filter((k): k is OutlineSymbolKind => typeof k === "string"))
+        : undefined;
+      const maxResults =
+        typeof params.maxResults === "number" && Number.isInteger(params.maxResults) && params.maxResults >= 1
+          ? params.maxResults
+          : DEFAULT_FIND_MAX_RESULTS;
+      const budget =
+        typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+          ? params.budget
+          : DEFAULT_FIND_BUDGET;
+
+      const resolvedTargets = resolveFindTargets(workspaceRoot, explicitLang, fileFilter);
+      if (!resolvedTargets.ok) {
+        return { status: "unsupported-language", message: resolvedTargets.message };
+      }
+      if (resolvedTargets.targets.length === 0) {
+        const rawItems: BatchFindItem[] = queries.map((q) => ({
+          query: q,
+          ok: false,
+          error: {
+            code: "not-found" as const,
+            message: `no ${explicitLang ?? "workspace"} project found for find query '${q}'`,
+          },
+        }));
+        const budgeted = applyBatchFindBudget({
+          items: rawItems,
+          maxResults,
+          budget,
+          workspaceRoot,
+        });
+        return {
+          status: "ok",
+          items: budgeted.items,
+          anyOk: budgeted.anyOk,
+          ...(budgeted.truncated ? { truncated: true } : {}),
+          ...(budgeted.omittedCount > 0 ? { omittedCount: budgeted.omittedCount } : {}),
+          warnings: [],
+        };
+      }
+      const prepared = await prepareFindExtractors(params, resolvedTargets.targets);
+      if (prepared.status === "warming") {
+        return { warming: true, languageId: prepared.languageId, projectRoot: prepared.projectRoot };
+      }
+      if (prepared.status === "error") {
+        const err = new Error(prepared.message) as Error & { code?: string };
+        if (prepared.errorCode !== undefined) err.code = prepared.errorCode;
+        throw err;
+      }
+
+      const rawItems: BatchFindItem[] = [];
+      for (const q of queries) {
+        const ranked = await queryWorkspaceSymbolsFor(prepared.targets, workspaceRoot, q, {
+          ...(resolvedTargets.filterLanguageId !== undefined
+            ? { filterLanguageId: resolvedTargets.filterLanguageId }
+            : {}),
+          ...(kindFilter !== undefined && kindFilter.size > 0 ? { kindFilter } : {}),
+          ...(fileFilter !== undefined ? { fileFilter } : {}),
+        });
+        if (ranked.length === 0) {
+          rawItems.push({
+            query: q,
+            ok: false,
+            error: { code: "not-found", message: `no workspace symbol matching '${q}'` },
+          });
+        } else {
+          const entries = ranked.map((r) => r.entry);
+          const languageId = resolveFindResultLanguageId(
+            entries,
+            resolvedTargets.filterLanguageId,
+            prepared.targets.length,
+          );
+          rawItems.push({
+            query: q,
+            ok: true,
+            result: {
+              query: q,
+              languageId,
+              matches: entries,
+              totalMatches: entries.length,
+              shownMatches: entries.length,
+              truncated: false,
+            },
+          });
+        }
+      }
+
+      const budgeted = applyBatchFindBudget({
+        items: rawItems,
+        maxResults,
+        budget,
+        workspaceRoot,
+      });
+      return {
+        status: "ok",
+        items: budgeted.items,
+        anyOk: budgeted.anyOk,
+        ...(budgeted.truncated ? { truncated: true } : {}),
+        ...(budgeted.omittedCount > 0 ? { omittedCount: budgeted.omittedCount } : {}),
+        warnings: prepared.warnings,
+      };
     }
     default:
       throw new Error(`unknown method ${request.method}`);

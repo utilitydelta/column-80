@@ -34,7 +34,7 @@ import {
   type CallableSpec,
   type DocumentSymbolCapable,
 } from "./addressing";
-import { computeSymbolBodySpan, type BodyResult } from "./bodyCore";
+import { applyBodyBudget, computeSymbolBodySpan, formatBodyText, type BodyResult } from "./bodyCore";
 import {
   isInsideWorkspace,
   type CallerEntry,
@@ -47,10 +47,11 @@ import {
 import { extractFileImports, type ImportsSlice } from "./importsSlice";
 import { canonicalRoot } from "./paths";
 import type { CSharpRestoreHealth } from "./roslynDiscovery";
-import { estimateInactiveCandidateBytes } from "./rustFeatures";
+import { estimateInactiveCandidateBytes, formatInactiveCfgCandidatesLines } from "./rustFeatures";
 import {
   CS_CLI_STD_TYPE_NAMES,
   DEFAULT_SHAPE_BUDGET,
+  sliceUtf8Safe,
   type ShapeOutcomeData,
   type ShapeParams,
   type ShapeResult,
@@ -63,9 +64,18 @@ import {
 } from "./verbatimWindows";
 
 export const DEFAULT_PACK_BUDGET = 2_000;
+export const PACK_SHELL_SAFE_BYTES = 9_500;
 export const DEFAULT_PACK_MAX_TYPES = contextBoundsFor("frontier").rootCap;
 export const DEFAULT_PACK_MAX_LINES = 0;
 export const DEFAULT_PACK_MAX_CALLERS = 15;
+
+/** Compute the protected token reserve for `callers` + `usages` from the
+ *  post-`body`/post-`imports` remaining budget whenever `--usages` is requested,
+ *  preventing giant transitive shapes from starving usage windows. */
+export function computePackUsagesReserve(remainingTokens: number): number {
+  const rem = Math.max(0, Math.floor(remainingTokens));
+  return Math.max(Math.min(700, Math.floor(rem * 0.5)), Math.floor(rem * 0.45));
+}
 
 export interface PackDroppedItem {
   section: "imports" | "shape" | "reach" | "callers" | "usages";
@@ -1044,16 +1054,122 @@ function rebuildDedupedBlock(
 }
 
 function reachEntryChars(entry: ReachEntry, workspaceRoot: string): number {
-  return `  ${displayPath(entry.file, workspaceRoot)}:${entry.line}  ${entry.name}  | ${entry.signature}`.length;
+  return Buffer.byteLength(
+    `  ${displayPath(entry.file, workspaceRoot)}:${entry.line}  ${entry.name}  | ${entry.signature}`,
+    "utf8",
+  );
 }
 
 function callerEntryChars(entry: CallerEntry, workspaceRoot: string): number {
   const base = `  ${displayPath(entry.file, workspaceRoot)}:${entry.line}  ${entry.name}`;
-  return entry.snippet !== undefined ? `${base}  | ${entry.snippet}`.length : base.length;
+  return Buffer.byteLength(entry.snippet !== undefined ? `${base}  | ${entry.snippet}` : base, "utf8");
 }
 
 function usageWindowChars(win: UsageWindowEntry, workspaceRoot: string): number {
-  return `${displayPath(win.file, workspaceRoot)}:${win.startLine}-${win.endLine}\n${win.text}`.length;
+  return Buffer.byteLength(`${displayPath(win.file, workspaceRoot)}:${win.startLine}-${win.endLine}\n${win.text}`, "utf8");
+}
+
+/** Pick the 0-based line index inside `win.text` anchoring the actual call site
+ *  so trimming under tight `--budget` never amputates the call site in favor of
+ *  leading context lines. Prefers the earliest `CallerEntry` in the same file
+ *  within `win.startLine..win.endLine`, falling back to a word-boundary match on
+ *  the target leaf name or `Math.min(usageContext, lines.length - 1)`. */
+export function resolveUsageWindowAnchorIndex(
+  win: UsageWindowEntry,
+  callers: readonly CallerEntry[],
+  targetLeaf: string,
+  usageContext: number,
+): number {
+  const lines = win.text.split("\n");
+  if (lines.length <= 1) {
+    return 0;
+  }
+  const winFile = canonicalRoot(win.file);
+  let earliestLine: number | undefined;
+  for (const entry of callers) {
+    if (entry.line < win.startLine || entry.line > win.endLine) {
+      continue;
+    }
+    if (canonicalRoot(entry.file) !== winFile) {
+      continue;
+    }
+    if (earliestLine === undefined || entry.line < earliestLine) {
+      earliestLine = entry.line;
+    }
+  }
+  if (earliestLine !== undefined) {
+    return Math.max(0, Math.min(lines.length - 1, earliestLine - win.startLine));
+  }
+  const leaf = targetLeaf.trim();
+  if (leaf.length > 0) {
+    const leftB = /^\w/.test(leaf) ? "\\b" : "";
+    const rightB = /\w$/.test(leaf) ? "\\b" : "";
+    const leafRe = new RegExp(`${leftB}${escapeRegExp(leaf)}${rightB}`);
+    for (let i = 0; i < lines.length; i++) {
+      if (leafRe.test(lines[i])) {
+        return i;
+      }
+    }
+  }
+  return Math.max(0, Math.min(Math.max(0, Math.trunc(usageContext)), lines.length - 1));
+}
+
+export function trimUsageWindowToTokens(
+  win: UsageWindowEntry,
+  maxTokens: number,
+  workspaceRoot: string,
+  anchorIdx = 0,
+): { window: UsageWindowEntry; cost: number } | undefined {
+  if (!(maxTokens > 0)) {
+    return undefined;
+  }
+  const lines = win.text.split("\n");
+  if (lines.length === 0) {
+    return undefined;
+  }
+  const safeAnchor = Number.isFinite(anchorIdx) ? Math.trunc(anchorIdx) : 0;
+  const clampedAnchor = Math.max(0, Math.min(lines.length - 1, safeAnchor));
+  const buildCandidate = (startIdx: number, endIdx: number): { window: UsageWindowEntry; cost: number } => {
+    const candidate: UsageWindowEntry = {
+      ...win,
+      startLine: win.startLine + startIdx,
+      endLine: win.startLine + endIdx,
+      text: lines.slice(startIdx, endIdx + 1).join("\n"),
+    };
+    return {
+      window: candidate,
+      cost: estimatePackTokens(usageWindowChars(candidate, workspaceRoot)),
+    };
+  };
+
+  // Every trimmed window must retain the anchored call-site line itself.
+  const anchorOnly = buildCandidate(clampedAnchor, clampedAnchor);
+  if (anchorOnly.cost > maxTokens) {
+    return undefined;
+  }
+
+  // Expand forward through multi-line call arguments before spending remaining
+  // budget on preceding context lines so the call itself is not amputated.
+  let bestEnd = clampedAnchor;
+  let best = anchorOnly;
+  for (let endIdx = clampedAnchor + 1; endIdx < lines.length; endIdx++) {
+    const cand = buildCandidate(clampedAnchor, endIdx);
+    if (cand.cost > maxTokens) {
+      break;
+    }
+    bestEnd = endIdx;
+    best = cand;
+  }
+
+  for (let startIdx = clampedAnchor - 1; startIdx >= 0; startIdx--) {
+    const cand = buildCandidate(startIdx, bestEnd);
+    if (cand.cost > maxTokens) {
+      break;
+    }
+    best = cand;
+  }
+
+  return best;
 }
 
 /** Execute the full `c80 pack` pipeline against a ready extractor handle.
@@ -1120,7 +1236,7 @@ export async function packWithExtractor(
   const bodyText =
     bodyContext > 0 || bodyTruncated ? lines.slice(bodyStartLine - 1, bodyEndLine).join("\n") : fullSlice.body;
 
-  const body: BodyResult = {
+  let body: BodyResult = {
     symbol: target.symbol,
     kind: target.kind ?? "function",
     file,
@@ -1134,18 +1250,54 @@ export async function packWithExtractor(
     body: bodyText,
   };
 
-  let usedTokens = estimatePackTokens(body.body.length);
+  // When `--usages` is explicitly requested (and `--no-callers` is not set),
+  // reserve a protected token floor for `callers` + `usages` ahead of `shapes`
+  // and `reach` so giant transitive types can never starve usage windows.
+  const reserveUsages = budget > 0 && params.usages && !params.noCallers;
+  const shellCapActive = budget > 0 && (budget <= DEFAULT_PACK_BUDGET || (reserveUsages && budget <= 4_000));
+  const effectiveBudget = shellCapActive ? Math.min(budget, Math.floor(PACK_SHELL_SAFE_BYTES / 4)) : budget;
+
   let budgetTruncated = false;
+  if (shellCapActive) {
+    const shellBodyMaxBytes = reserveUsages
+      ? Math.floor(PACK_SHELL_SAFE_BYTES * 0.62)
+      : PACK_SHELL_SAFE_BYTES - 512;
+    if (Buffer.byteLength(formatBodyText(body, workspaceRoot), "utf8") > shellBodyMaxBytes) {
+      const shownPath = displayPath(file, workspaceRoot);
+      const footerAllowance = 220 + Buffer.byteLength(shownPath, "utf8");
+      const bodyBudgetTokens = Math.max(1, Math.floor((shellBodyMaxBytes - footerAllowance) / 4));
+      const cappedBody = applyBodyBudget(body, bodyBudgetTokens, { headerPath: shownPath });
+      if (cappedBody !== body) {
+        body = cappedBody;
+        budgetTruncated = true;
+      }
+    }
+  }
+
+  let usedTokens = estimatePackTokens(Buffer.byteLength(body.body, "utf8"));
   const dropped: PackDroppedItem[] = [];
 
   // 2. Opt-in top-of-file `imports` (priority #2: immediately after `body`, dropped whole if over budget).
+  // Account for actual formatted `=== body ===` bytes and shell headroom when
+  // shell-capping or reserving `--usages` so giant imports cannot consume the
+  // callers/usages budget only to be evicted later by the shell byte cap.
   let imports: ImportsSlice | undefined;
   if (params.withImports === true) {
     const extracted = extractFileImports(rawText, params.languageId);
     if (extracted !== undefined) {
       const importsBlock = `--- imports (${displayPath(file, workspaceRoot)}:${extracted.startLine}-${extracted.endLine}) ---\n${extracted.text}`;
-      const importsTokens = estimatePackTokens(importsBlock.length);
-      if (budget > 0 && usedTokens + importsTokens > budget) {
+      const importsBytes = Buffer.byteLength(importsBlock, "utf8");
+      const importsTokens = estimatePackTokens(importsBytes);
+      const formattedBodyBytes =
+        shellCapActive || (reserveUsages && effectiveBudget > 0)
+          ? Buffer.byteLength(`=== body ===\n${formatBodyText(body, workspaceRoot)}`, "utf8")
+          : 0;
+      const shellReserveBytes = reserveUsages ? 1_024 : 256;
+      const exceedsBudget =
+        (effectiveBudget > 0 && usedTokens + importsTokens > effectiveBudget) ||
+        (shellCapActive && formattedBodyBytes + 2 + importsBytes + shellReserveBytes > PACK_SHELL_SAFE_BYTES) ||
+        (reserveUsages && effectiveBudget > 0 && estimatePackTokens(formattedBodyBytes) + importsTokens > effectiveBudget);
+      if (exceedsBudget) {
         dropped.push({ section: "imports", cause: "budget" });
         budgetTruncated = true;
       } else {
@@ -1156,6 +1308,10 @@ export async function packWithExtractor(
   }
 
   // 3. Deterministic type mining & `shapes` (priority #3; skipped with 0 shape calls when --no-shapes).
+  const remainingAfterBodyImports = effectiveBudget > 0 ? Math.max(0, effectiveBudget - usedTokens) : 0;
+  const usagesReserve = reserveUsages ? computePackUsagesReserve(remainingAfterBodyImports) : 0;
+  const shapesAndReachCeiling = effectiveBudget > 0 ? Math.max(usedTokens, effectiveBudget - usagesReserve) : 0;
+
   let shapes: ShapeResult[] | undefined;
   if (!params.noShapes) {
     shapes = [];
@@ -1216,7 +1372,7 @@ export async function packWithExtractor(
         continue;
       }
 
-      if (budget > 0 && usedTokens >= budget) {
+      if (effectiveBudget > 0 && usedTokens >= shapesAndReachCeiling) {
         dropped.push({ section: "shape", name: candidateName, cause: "budget" });
         budgetTruncated = true;
         continue;
@@ -1227,18 +1383,24 @@ export async function packWithExtractor(
         continue;
       }
 
-      // Always render shapes at frontier budget (`DEFAULT_SHAPE_BUDGET`), then
-      // deduplicate and enforce whole-item pack admission below. Passing tight
-      // `remaining` here would silently clip methods / Go const variants or
-      // trigger `walkTokMaxFor`'s 2/3 strangle on shapes that fit whole.
+      // Under `--usages`, cap each `handle.shape` call to the remaining shapes
+      // share (`min(DEFAULT_SHAPE_BUDGET, shapesRemaining)`) so giant transitive
+      // types trim to root fields instead of overflowing or starving usages.
+      // Without `--usages`, render at `DEFAULT_SHAPE_BUDGET` and enforce
+      // whole-item pack admission below.
+      const shapesRemaining = effectiveBudget > 0 ? Math.max(0, shapesAndReachCeiling - usedTokens) : DEFAULT_SHAPE_BUDGET;
+      const shapeCallBudget = reserveUsages
+        ? Math.max(1, Math.min(DEFAULT_SHAPE_BUDGET, shapesRemaining))
+        : DEFAULT_SHAPE_BUDGET;
       let outcome: ShapeOutcomeData;
       try {
         outcome = await handle.shape({
           typeName: candidateName,
           languageId: params.languageId,
           targetFile: file,
-          budget: DEFAULT_SHAPE_BUDGET,
+          budget: shapeCallBudget,
           projectRoot,
+          workspaceRoot,
         });
       } catch {
         outcome = { status: "not-found" };
@@ -1254,8 +1416,9 @@ export async function packWithExtractor(
                 typeName: `${importPath}.${parsedGo.bareName}`,
                 languageId: params.languageId,
                 targetFile: file,
-                budget: DEFAULT_SHAPE_BUDGET,
+                budget: shapeCallBudget,
                 projectRoot,
+                workspaceRoot,
               });
               outcome =
                 retry.status === "ok"
@@ -1320,8 +1483,8 @@ export async function packWithExtractor(
         dedupedShape = shape;
       }
 
-      const shapeTokens = estimatePackTokens(dedupedShape.block.length);
-      if (budget > 0 && usedTokens + shapeTokens > budget) {
+      const shapeTokens = estimatePackTokens(Buffer.byteLength(dedupedShape.block, "utf8"));
+      if (effectiveBudget > 0 && usedTokens + shapeTokens > shapesAndReachCeiling) {
         dropped.push({ section: "shape", name: candidateName, cause: "budget" });
         budgetTruncated = true;
         continue;
@@ -1398,7 +1561,7 @@ export async function packWithExtractor(
               ? { ...rawEntry, signature: trimSignatureTail(rawEntry.signature, "csharp") }
               : rawEntry;
           const cost = estimatePackTokens(reachEntryChars(entry, workspaceRoot));
-          if (budget > 0 && usedTokens + cost > budget) {
+          if (effectiveBudget > 0 && usedTokens + cost > shapesAndReachCeiling) {
             dropped.push({ section: "reach", name: entry.name, cause: "budget" });
             budgetTruncated = true;
             continue;
@@ -1410,11 +1573,55 @@ export async function packWithExtractor(
 
       // Priority #4: `callers` entries (whole items in order, preserving honest blastCount & provenZero).
       if (!params.noCallers) {
+        const rawUsages = params.usages ? (callersData.usages ?? []) : [];
+        const postShapesRemaining = effectiveBudget > 0 ? Math.max(0, effectiveBudget - usedTokens) : 0;
+        const firstCallerCost =
+          callersData.callers.length > 0
+            ? estimatePackTokens(callerEntryChars(callersData.callers[0], workspaceRoot))
+            : 0;
+        const targetLeaf = bareCallableName(target.symbol, params.languageId);
+        const firstUsageCost =
+          rawUsages.length > 0 ? estimatePackTokens(usageWindowChars(rawUsages[0], workspaceRoot)) : 0;
+        const firstUsageLines = rawUsages.length > 0 ? rawUsages[0].text.split("\n") : [];
+        const firstUsageAnchor =
+          rawUsages.length > 0
+            ? resolveUsageWindowAnchorIndex(rawUsages[0], callersData.callers, targetLeaf, usageContext)
+            : 0;
+        const minFirstUsageCost =
+          rawUsages.length > 0 && firstUsageLines.length > 1
+            ? estimatePackTokens(
+                usageWindowChars(
+                  {
+                    ...rawUsages[0],
+                    startLine: rawUsages[0].startLine + firstUsageAnchor,
+                    endLine: rawUsages[0].startLine + firstUsageAnchor,
+                    text: firstUsageLines[firstUsageAnchor] ?? firstUsageLines[0] ?? "",
+                  },
+                  workspaceRoot,
+                ),
+              )
+            : firstUsageCost;
+        let callersCeiling = effectiveBudget;
+        if (
+          reserveUsages &&
+          rawUsages.length > 0 &&
+          effectiveBudget > 0 &&
+          postShapesRemaining >= firstCallerCost + minFirstUsageCost
+        ) {
+          const desiredUsageFloor =
+            postShapesRemaining >= firstCallerCost + firstUsageCost ? firstUsageCost : minFirstUsageCost;
+          const usagesSubReserve = Math.min(
+            postShapesRemaining - firstCallerCost,
+            Math.max(desiredUsageFloor, Math.floor(postShapesRemaining * 0.55)),
+          );
+          callersCeiling = Math.max(usedTokens, effectiveBudget - usagesSubReserve);
+        }
+
         const keptCallers: CallerEntry[] = [];
         let callersDroppedByBudget = 0;
         for (const entry of callersData.callers) {
           const cost = estimatePackTokens(callerEntryChars(entry, workspaceRoot));
-          if (budget > 0 && usedTokens + cost > budget) {
+          if (effectiveBudget > 0 && usedTokens + cost > callersCeiling) {
             callersDroppedByBudget = callersData.callers.length - keptCallers.length;
             break;
           }
@@ -1441,7 +1648,7 @@ export async function packWithExtractor(
             const candCost =
               estimatePackTokens(estimateInactiveCandidateBytes(cand, workspaceRoot)) +
               (keptInactive.length === 0 ? headerCost : 0);
-            if (budget > 0 && usedTokens + candCost > budget) {
+            if (effectiveBudget > 0 && usedTokens + candCost > callersCeiling) {
               inactiveDroppedByBudget = rawInactive.length - keptInactive.length;
               break;
             }
@@ -1456,13 +1663,16 @@ export async function packWithExtractor(
         const callersTruncated = callersTruncatedBase || inactiveDroppedByBudget > 0;
 
         // Priority #5: opt-in workspace-only `usages` windows.
-        // Never spend leftover slack on lower-priority `usages` when Priority #4
-        // `callers` already had to drop entries due to `--budget`.
+        // Preserve the callers-over-usages cutoff when zero callers fit, while
+        // letting explicit `--usages` spend its protected sub-slice whenever
+        // at least one caller (or zero workspace callers) landed.
         let keptUsages: UsageWindowEntry[] | undefined;
         if (params.usages) {
           keptUsages = [];
-          const rawUsages = callersData.usages ?? [];
-          if (callersDroppedByBudget > 0 || inactiveDroppedByBudget > 0) {
+          const callersStarved =
+            (callersDroppedByBudget > 0 && keptCallers.length === 0) ||
+            (!reserveUsages && (callersDroppedByBudget > 0 || inactiveDroppedByBudget > 0));
+          if (callersStarved) {
             if (rawUsages.length > 0) {
               budgetTruncated = true;
               dropped.push({ section: "usages", cause: "budget" });
@@ -1471,7 +1681,21 @@ export async function packWithExtractor(
             let usagesDroppedByBudget = 0;
             for (const win of rawUsages) {
               const cost = estimatePackTokens(usageWindowChars(win, workspaceRoot));
-              if (budget > 0 && usedTokens + cost > budget) {
+              if (effectiveBudget > 0 && usedTokens + cost > effectiveBudget) {
+                if (reserveUsages && keptUsages.length === 0) {
+                  const availTokens = Math.max(0, effectiveBudget - usedTokens);
+                  const anchorIdx =
+                    win === rawUsages[0]
+                      ? firstUsageAnchor
+                      : resolveUsageWindowAnchorIndex(win, callersData.callers, targetLeaf, usageContext);
+                  const trimmed = trimUsageWindowToTokens(win, availTokens, workspaceRoot, anchorIdx);
+                  if (trimmed !== undefined) {
+                    usedTokens += trimmed.cost;
+                    keptUsages.push(trimmed.window);
+                    usagesDroppedByBudget = Math.max(1, rawUsages.length - 1);
+                    break;
+                  }
+                }
                 usagesDroppedByBudget = rawUsages.length - keptUsages.length;
                 break;
               }
@@ -1510,23 +1734,337 @@ export async function packWithExtractor(
     }
   }
 
-  return {
-    status: "ok",
-    result: {
-      symbol: target.symbol,
-      file,
-      languageId: params.languageId,
-      body,
-      ...(imports !== undefined ? { imports } : {}),
-      ...(shapes !== undefined ? { shapes } : {}),
-      ...(reach !== undefined ? { reach } : {}),
-      ...(callersSummary !== undefined ? { callers: callersSummary } : {}),
-      budget: {
-        limitTokens: budget > 0 ? budget : null,
-        usedTokens,
-        truncated: budgetTruncated,
-        dropped,
-      },
+  const assembled: PackResult = {
+    symbol: target.symbol,
+    file,
+    languageId: params.languageId,
+    body,
+    ...(imports !== undefined ? { imports } : {}),
+    ...(shapes !== undefined ? { shapes } : {}),
+    ...(reach !== undefined ? { reach } : {}),
+    ...(callersSummary !== undefined ? { callers: callersSummary } : {}),
+    budget: {
+      limitTokens: budget > 0 ? budget : null,
+      usedTokens,
+      truncated: budgetTruncated,
+      dropped,
     },
   };
+
+  const finalResult = shellCapActive
+    ? enforcePackShellByteCap(assembled, workspaceRoot, PACK_SHELL_SAFE_BYTES)
+    : assembled;
+
+  return {
+    status: "ok",
+    result: finalResult,
+  };
+}
+
+function formatPackShape(shape: ShapeResult, workspaceRoot: string): string {
+  const loc =
+    shape.definedIn !== undefined
+      ? shape.definedLine !== undefined
+        ? `${displayPath(shape.definedIn, workspaceRoot)}:${shape.definedLine}`
+        : displayPath(shape.definedIn, workspaceRoot)
+      : "?";
+  return [
+    `${shape.typeName} (${shape.languageId}) in ${loc}`,
+    ...(shape.importLine !== undefined ? [`import: ${shape.importLine}`] : []),
+    shape.block.trimEnd(),
+  ]
+    .filter((part) => part.length > 0)
+    .join("\n");
+}
+
+/** Format a resolved `PackResult` into section-delimited scannable text. Shared
+ *  by `commands/pack.ts` and `enforcePackShellByteCap` so byte capping measures
+ *  the exact emitted output. */
+export function formatPackText(result: PackResult, workspaceRoot: string): string {
+  const sections: string[] = [];
+
+  sections.push(`=== body ===\n${formatBodyText(result.body, workspaceRoot)}`);
+
+  if (result.imports !== undefined) {
+    sections.push(
+      `--- imports (${displayPath(result.file, workspaceRoot)}:${result.imports.startLine}-${result.imports.endLine}) ---\n${result.imports.text}`,
+    );
+  }
+
+  if (result.shapes !== undefined) {
+    const body =
+      result.shapes.length === 0
+        ? "  (none)"
+        : result.shapes.map((s) => formatPackShape(s, workspaceRoot)).join("\n\n");
+    sections.push(`=== shapes ===\n${body}`);
+  }
+
+  if (result.reach !== undefined) {
+    const body =
+      result.reach.length === 0
+        ? "  (none)"
+        : result.reach
+            .map((r) => `  ${displayPath(r.file, workspaceRoot)}:${r.line}  ${r.name}  | ${r.signature}`)
+            .join("\n");
+    sections.push(`=== reach ===\n${body}`);
+  }
+
+  if (result.callers !== undefined) {
+    const c = result.callers;
+    const lines: string[] = [];
+    if (c.entries.length === 0 && c.provenZero) {
+      lines.push("0 callers (provenZero)");
+    } else if (c.entries.length === 0 && !c.truncated && c.blastCount === 0) {
+      const baseReason = c.unverifiedReason ?? "unknown";
+      const extraTestNote =
+        c.filteredTestCount !== undefined && c.filteredTestCount > 0 && !baseReason.includes("--no-tests")
+          ? `; ${c.filteredTestCount} ${c.filteredTestCount === 1 ? "test caller" : "test callers"} excluded by --no-tests`
+          : "";
+      lines.push(`0 callers (unverified: ${baseReason}${extraTestNote})`);
+    } else {
+      const unit = c.blastCount === 1 ? "caller" : "callers";
+      const suffixParts: string[] = [];
+      if (c.filteredTestCount !== undefined && c.filteredTestCount > 0) {
+        const testUnit = c.filteredTestCount === 1 ? "test caller" : "test callers";
+        suffixParts.push(`${c.filteredTestCount} ${testUnit} excluded by --no-tests`);
+      }
+      if (c.truncated) {
+        suffixParts.push("truncated");
+      }
+      if (c.unverifiedReason !== undefined && c.unverifiedReason.length > 0) {
+        suffixParts.push(`unverified: ${c.unverifiedReason}`);
+      }
+      const suffix = suffixParts.length > 0 ? ` (${suffixParts.join("; ")})` : "";
+      lines.push(`${c.blastCount} ${unit}${suffix}`);
+      for (const entry of c.entries) {
+        const loc = `${displayPath(entry.file, workspaceRoot)}:${entry.line}`;
+        lines.push(entry.snippet !== undefined ? `  ${loc}  ${entry.name}  | ${entry.snippet}` : `  ${loc}  ${entry.name}`);
+      }
+    }
+    const inactiveLines = formatInactiveCfgCandidatesLines(c.inactiveCfgCandidates, workspaceRoot);
+    if (inactiveLines.length > 0) {
+      lines.push(...inactiveLines);
+    }
+    sections.push(`=== callers ===\n${lines.join("\n")}`);
+
+    if (c.usages !== undefined) {
+      const body =
+        c.usages.length === 0
+          ? "  (none)"
+          : c.usages
+              .map((u) => `${displayPath(u.file, workspaceRoot)}:${u.startLine}-${u.endLine}\n${u.text}`)
+              .join("\n");
+      sections.push(`=== usages ===\n${body}`);
+    }
+  }
+
+  const budgetBase =
+    result.budget.limitTokens === null
+      ? `budget: ${result.budget.usedTokens} tokens (unlimited)`
+      : `budget: ${result.budget.usedTokens}/${result.budget.limitTokens} tokens`;
+  const droppedSuffix =
+    result.budget.dropped.length > 0
+      ? ` (dropped: ${result.budget.dropped
+          .map((d) => (d.name !== undefined ? `${d.section}:${d.name}(${d.cause})` : `${d.section}(${d.cause})`))
+          .join(", ")})`
+      : "";
+  sections.push(`${budgetBase}${droppedSuffix}`);
+
+  return sections.join("\n\n");
+}
+
+/** Enforce a serialized UTF-8 byte ceiling (`PACK_SHELL_SAFE_BYTES = 9500`) on
+ *  budgeted `c80 pack` results by dropping trailing optional `shapes`, then
+ *  `reach`, then trailing `usages` windows whole — keeping at least 1 usage
+ *  window whenever `body + imports + callers + 1 usage` fits — and recording
+ *  every drop in `budget.dropped` with `cause: "budget"`. */
+export function enforcePackShellByteCap(
+  result: PackResult,
+  workspaceRoot: string,
+  maxBytes: number = PACK_SHELL_SAFE_BYTES,
+): PackResult {
+  if (maxBytes <= 0 || Buffer.byteLength(formatPackText(result, workspaceRoot), "utf8") <= maxBytes) {
+    return result;
+  }
+
+  const next: PackResult = {
+    ...result,
+    ...(result.shapes !== undefined ? { shapes: [...result.shapes] } : {}),
+    ...(result.reach !== undefined ? { reach: [...result.reach] } : {}),
+    ...(result.callers !== undefined
+      ? {
+          callers: {
+            ...result.callers,
+            entries: [...result.callers.entries],
+            ...(result.callers.inactiveCfgCandidates !== undefined
+              ? { inactiveCfgCandidates: [...result.callers.inactiveCfgCandidates] }
+              : {}),
+            ...(result.callers.usages !== undefined ? { usages: [...result.callers.usages] } : {}),
+          },
+        }
+      : {}),
+    budget: {
+      ...result.budget,
+      dropped: [...result.budget.dropped],
+    },
+  };
+
+  const recordDrop = (item: PackDroppedItem): void => {
+    const exists = next.budget.dropped.some(
+      (d) => d.section === item.section && d.name === item.name && d.cause === item.cause,
+    );
+    if (!exists) {
+      next.budget.dropped.push(item);
+    }
+    next.budget.truncated = true;
+  };
+
+  const recomputeUsedTokens = (): void => {
+    let used = estimatePackTokens(Buffer.byteLength(next.body.body, "utf8"));
+    if (next.imports !== undefined) {
+      const importsBlock = `--- imports (${displayPath(next.file, workspaceRoot)}:${next.imports.startLine}-${next.imports.endLine}) ---\n${next.imports.text}`;
+      used += estimatePackTokens(Buffer.byteLength(importsBlock, "utf8"));
+    }
+    if (next.shapes !== undefined) {
+      for (const s of next.shapes) {
+        used += estimatePackTokens(Buffer.byteLength(s.block, "utf8"));
+      }
+    }
+    if (next.reach !== undefined) {
+      for (const r of next.reach) {
+        used += estimatePackTokens(reachEntryChars(r, workspaceRoot));
+      }
+    }
+    if (next.callers !== undefined) {
+      for (const c of next.callers.entries) {
+        used += estimatePackTokens(callerEntryChars(c, workspaceRoot));
+      }
+      if (next.callers.inactiveCfgCandidates !== undefined && next.callers.inactiveCfgCandidates.length > 0) {
+        used += estimatePackTokens(56);
+        for (const ic of next.callers.inactiveCfgCandidates) {
+          used += estimatePackTokens(estimateInactiveCandidateBytes(ic, workspaceRoot));
+        }
+      }
+      if (next.callers.usages !== undefined) {
+        for (const u of next.callers.usages) {
+          used += estimatePackTokens(usageWindowChars(u, workspaceRoot));
+        }
+      }
+    }
+    next.budget.usedTokens = used;
+  };
+
+  const shownPath = displayPath(next.file, workspaceRoot);
+  const trimBodyLinesOnce = (curBytes: number, minBodyBytes: number): boolean => {
+    if (!next.body.body.includes("\n")) {
+      return false;
+    }
+    const excess = curBytes - maxBytes;
+    const curBodyTextBytes = Buffer.byteLength(formatBodyText(next.body, workspaceRoot), "utf8");
+    const footerAllowance = 220 + Buffer.byteLength(shownPath, "utf8");
+    const targetBodyBytes = Math.max(minBodyBytes, Math.min(curBodyTextBytes - excess - footerAllowance, curBodyTextBytes - 200));
+    const cappedBody = applyBodyBudget(next.body, Math.max(1, Math.floor(targetBodyBytes / 4)), {
+      headerPath: shownPath,
+    });
+    if (Buffer.byteLength(cappedBody.body, "utf8") < Buffer.byteLength(next.body.body, "utf8")) {
+      next.body = cappedBody;
+      next.budget.truncated = true;
+      recomputeUsedTokens();
+      return true;
+    }
+    return false;
+  };
+
+  let curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+  while (curBytes > maxBytes) {
+    if (next.shapes !== undefined && next.shapes.length > 0) {
+      const droppedShape = next.shapes.pop()!;
+      recordDrop({ section: "shape", name: droppedShape.typeName, cause: "budget" });
+      recomputeUsedTokens();
+      curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+      continue;
+    }
+    if (next.reach !== undefined && next.reach.length > 0) {
+      const droppedReach = next.reach.pop()!;
+      recordDrop({ section: "reach", name: droppedReach.name, cause: "budget" });
+      recomputeUsedTokens();
+      curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+      continue;
+    }
+    if (next.callers?.usages !== undefined && next.callers.usages.length > 1) {
+      next.callers.usages.pop();
+      recordDrop({ section: "usages", cause: "budget" });
+      recomputeUsedTokens();
+      curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+      continue;
+    }
+    if (next.imports !== undefined) {
+      delete next.imports;
+      recordDrop({ section: "imports", cause: "budget" });
+      recomputeUsedTokens();
+      curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+      continue;
+    }
+    if (next.callers?.inactiveCfgCandidates !== undefined && next.callers.inactiveCfgCandidates.length > 0) {
+      next.callers.inactiveCfgCandidates.pop();
+      if (next.callers.inactiveCfgCandidates.length === 0) {
+        delete next.callers.inactiveCfgCandidates;
+      }
+      next.callers.truncated = true;
+      next.callers.provenZero = false;
+      recordDrop({ section: "callers", name: "inactiveCfgCandidates", cause: "budget" });
+      recomputeUsedTokens();
+      curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+      continue;
+    }
+    if (next.callers !== undefined && next.callers.entries.length > 1) {
+      next.callers.entries.pop();
+      next.callers.truncated = true;
+      next.callers.provenZero = false;
+      recordDrop({ section: "callers", cause: "budget" });
+      recomputeUsedTokens();
+      curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+      continue;
+    }
+    if (trimBodyLinesOnce(curBytes, 128)) {
+      curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+      continue;
+    }
+    if (next.callers?.usages !== undefined && next.callers.usages.length > 0) {
+      next.callers.usages.pop();
+      recordDrop({ section: "usages", cause: "budget" });
+      recomputeUsedTokens();
+      curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+      continue;
+    }
+    if (next.callers !== undefined && next.callers.entries.length > 0) {
+      next.callers.entries.pop();
+      next.callers.truncated = true;
+      next.callers.provenZero = false;
+      recordDrop({ section: "callers", cause: "budget" });
+      recomputeUsedTokens();
+      curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+      continue;
+    }
+    if (trimBodyLinesOnce(curBytes, 4)) {
+      curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+      continue;
+    }
+    const curLineBytes = Buffer.byteLength(next.body.body, "utf8");
+    const excess = curBytes - maxBytes;
+    const availLineBytes = curLineBytes - excess - 32;
+    if (availLineBytes > 0 && availLineBytes < curLineBytes) {
+      const sliced = sliceUtf8Safe(next.body.body, availLineBytes, " ...");
+      if (Buffer.byteLength(sliced, "utf8") < curLineBytes) {
+        next.body = { ...next.body, body: sliced, truncated: true, truncatedBy: "budget" };
+        next.budget.truncated = true;
+        recomputeUsedTokens();
+        curBytes = Buffer.byteLength(formatPackText(next, workspaceRoot), "utf8");
+        continue;
+      }
+    }
+    break;
+  }
+
+  return next;
 }

@@ -35,7 +35,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 
-const EXPECTED_VERSION = "0.5.0";
+const EXPECTED_VERSION = "0.6.0";
 const FRONTIER_PACK_BUDGET = 2000;
 
 const REPO_ROOT = fs.realpathSync(path.resolve(__dirname, ".."));
@@ -1313,11 +1313,11 @@ test("dogfood [column-80 / TypeScript]: outline shapeCore.ts, body walkDataShape
       assert.match(textRes.stdout, /L\d+-L\d+/, "outline text must include L<start>-L<end> spans");
     });
 
-    await t.test("c80 body src/core/dataShape.ts::walkDataShape --json", async () => {
+    await t.test("c80 body src/core/dataShape.ts::walkDataShape --budget 0 --json", async () => {
       const expectedDefLine = findUniqueLine(dataShapeAbs, /^\s*export\s+function\s+walkDataShape\b/);
 
       const res = await runC80(
-        ["body", "src/core/dataShape.ts::walkDataShape", "--json"],
+        ["body", "src/core/dataShape.ts::walkDataShape", "--budget", "0", "--json"],
         { cwd: REPO_ROOT, runtimeDir: run.runtimeDir, timeoutMs: 120000 }
       );
       snapshotDaemonTree(run);

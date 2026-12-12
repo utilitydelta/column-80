@@ -477,10 +477,10 @@ test("Phase 1b ADV [Go]: L2-F3 multi-line const exprs, L2-F4 Unicode Go types, L
     });
 
     await t.test("L2-F5: transitive Go const enum must use actual remaining walk budget after truncated root struct", async () => {
-      // At --budget 150, walkTokMax=100 (walkCharBudget=400). WideFieldsRoot truncates to 307 chars,
-      // leaving 91 free chars — enough for the entire 79-char SmallEnum + const block.
+      // At --budget 100 (walkTokMax=100, walkCharBudget=400 under root-priority budgeting),
+      // WideFieldsRoot truncates to 307 chars, leaving 91 free chars — enough for the entire 79-char SmallEnum + const block.
       const res = await runC80(
-        ["shape", "WideFieldsRoot", "--lang", "go", "--budget", "150", "--json"],
+        ["shape", "WideFieldsRoot", "--lang", "go", "--budget", "100", "--json"],
         { cwd: sb.ws, runtimeDir: sb.runtimeDir, envExtra: goEnv, timeoutMs: 30000 },
       );
       assert.strictEqual(res.status, 0, `unexpected exit ${res.status}: ${res.stdout}`);

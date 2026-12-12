@@ -6,6 +6,9 @@
 import * as fs from "fs";
 import * as path from "path";
 import {
+  AMBIGUOUS_BATCH_SHELL_SAFE_BYTES,
+  ambiguousSummaryMaxBytes,
+  classifyTargetInput,
   formatCandidateSummary,
   parseCallableTargetSpec,
   type AmbiguousCandidate,
@@ -18,7 +21,7 @@ import {
   type CallersResult,
 } from "../callersCore";
 import { ensureDaemon, requestOnce } from "../daemonClient";
-import { languageForFile } from "../language";
+import { languageForFile, parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
 import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
@@ -41,6 +44,7 @@ export interface CallersOptions {
   reach: boolean;
   maxCallers: number;
   noTests?: boolean;
+  lang?: string;
   root?: string;
   waitReadyMs: number;
   noWait: boolean;
@@ -154,6 +158,21 @@ export function formatCallersText(result: CallersResult, workspaceRoot: string):
   return lines.join("\n");
 }
 
+function mergeWarnings(...lists: ReadonlyArray<readonly string[] | undefined>): string[] {
+  const seen = new Set<string>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) {
+      continue;
+    }
+    for (const entry of list) {
+      if (typeof entry === "string" && entry.length > 0) {
+        seen.add(entry);
+      }
+    }
+  }
+  return [...seen];
+}
+
 function failure(
   workspaceRoot: string,
   started: number,
@@ -238,14 +257,18 @@ export function buildBatchCallersOutcome(params: {
   };
 }
 
-function mapDaemonCallersItem(raw: DaemonCallersBatchItem, fallbackTarget: string): BatchCallersItem {
+function mapDaemonCallersItem(
+  raw: DaemonCallersBatchItem,
+  fallbackTarget: string,
+  summaryMaxBytes?: number,
+): BatchCallersItem {
   const target = raw.target || fallbackTarget;
   if (raw.status === "ok") {
     return { target, ok: true, result: raw.result };
   }
   if (raw.status === "ambiguous") {
     const candidates = Array.isArray(raw.candidates) ? raw.candidates : [];
-    const summary = formatCandidateSummary(candidates);
+    const summary = formatCandidateSummary(candidates, summaryMaxBytes);
     const message = summary ? `${raw.message} (${summary})` : raw.message;
     return {
       target,
@@ -339,84 +362,149 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
     }
   }
 
-  // Single-target mode: preserves existing single-object envelope byte-for-byte.
-  if (targets.length === 1) {
-    const rawTarget = targets[0];
-    const parsed = parseCallableTargetSpec(rawTarget);
-    if (parsed === undefined) {
+  let normalizedLang: string | undefined;
+  if (opts.lang !== undefined) {
+    normalizedLang = parseLanguageFlag(opts.lang);
+    if (normalizedLang === undefined) {
       return failure(
         fallbackWorkspaceRoot,
         started,
         opts.processStartMs,
         "usage",
-        `invalid target '${rawTarget}'; expected <file>::<symbol> or <file>:<line>`,
+        `invalid --lang '${opts.lang}'; expected one of: ${VALID_LANGUAGE_FLAG_LIST}`,
       );
     }
-
-    const targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
-    const workspaceRoot = explicitRoot ?? repoRootFor(targetFile, cwdRoot);
-
-    let stat: fs.Stats | undefined;
+  }
+  const targetFileExists = (filePart: string): boolean => {
+    const resolved = resolveTargetFilePath(filePart, cwdRoot, explicitRoot);
     try {
-      stat = fs.statSync(targetFile);
+      return fs.statSync(resolved).isFile();
     } catch {
-      stat = undefined;
+      return false;
     }
-    if (stat === undefined || !stat.isFile()) {
-      return failure(workspaceRoot, started, opts.processStartMs, "not-found", `file not found: ${parsed.filePath}`);
-    }
+  };
 
-    const languageId = languageForFile(targetFile);
-    if (languageId === undefined || !CALLERS_LANGUAGES.has(languageId)) {
+  // Single-target mode: preserves existing single-object envelope byte-for-byte.
+  if (targets.length === 1) {
+    const rawTarget = targets[0];
+    const classified = classifyTargetInput(rawTarget, targetFileExists);
+    if (classified.kind === "invalid") {
       return failure(
-        workspaceRoot,
+        fallbackWorkspaceRoot,
         started,
         opts.processStartMs,
-        "unsupported-language",
-        `no callers extractor handles ${path.extname(targetFile) || "this file type"}`,
+        "usage",
+        `invalid target '${rawTarget}'; expected <file>::<symbol>, <file>:<line>, or a bare symbol`,
       );
     }
 
-    const projectRoot = canonicalRoot(
-      projectRootForFile(targetFile, languageId) ??
-        (isInsideWorkspace(targetFile, workspaceRoot) ? workspaceRoot : path.dirname(targetFile)),
-    );
+    let workspaceRoot = fallbackWorkspaceRoot;
+    let targetFile: string | undefined;
+    let languageId: string | undefined;
+    let projectRoot: string | undefined;
+    let daemonParams: Record<string, unknown>;
 
-    const spec: CallableSpec =
-      parsed.kind === "symbol"
-        ? { kind: "symbol", symbolSpec: parsed.symbolSpec }
-        : { kind: "line", line: parsed.line };
+    if (classified.kind === "file") {
+      const parsed = classified.parsed;
+      targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
+      workspaceRoot = explicitRoot ?? repoRootFor(targetFile, cwdRoot);
+
+      let stat: fs.Stats | undefined;
+      try {
+        stat = fs.statSync(targetFile);
+      } catch {
+        stat = undefined;
+      }
+      if (stat === undefined || !stat.isFile()) {
+        return failure(workspaceRoot, started, opts.processStartMs, "not-found", `file not found: ${parsed.filePath}`);
+      }
+
+      languageId = languageForFile(targetFile);
+      if (languageId === undefined || !CALLERS_LANGUAGES.has(languageId)) {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "unsupported-language",
+          `no callers extractor handles ${path.extname(targetFile) || "this file type"}`,
+        );
+      }
+
+      projectRoot = canonicalRoot(
+        projectRootForFile(targetFile, languageId) ??
+          (isInsideWorkspace(targetFile, workspaceRoot) ? workspaceRoot : path.dirname(targetFile)),
+      );
+
+      const spec: CallableSpec =
+        parsed.kind === "symbol"
+          ? { kind: "symbol", symbolSpec: parsed.symbolSpec }
+          : { kind: "line", line: parsed.line };
+
+      daemonParams = {
+        projectRoot,
+        workspaceRoot,
+        languageId,
+        file: targetFile,
+        target: spec,
+        usages: opts.usages,
+        ...(opts.context !== undefined ? { context: opts.context } : {}),
+        reach: opts.reach,
+        maxCallers: opts.maxCallers ?? DEFAULT_MAX_CALLERS,
+        noTests: opts.noTests === true,
+        waitReadyMs: opts.waitReadyMs,
+        noWait: opts.noWait,
+      };
+    } else {
+      daemonParams = {
+        bareSymbol: classified.symbolSpec,
+        workspaceRoot,
+        ...(normalizedLang !== undefined ? { languageId: normalizedLang } : {}),
+        usages: opts.usages,
+        ...(opts.context !== undefined ? { context: opts.context } : {}),
+        reach: opts.reach,
+        maxCallers: opts.maxCallers ?? DEFAULT_MAX_CALLERS,
+        noTests: opts.noTests === true,
+        waitReadyMs: opts.waitReadyMs,
+        noWait: opts.noWait,
+      };
+    }
 
     try {
       await ensureDaemon(workspaceRoot);
       const reply = (await requestOnce(
         workspaceRoot,
         "callers",
-        {
-          projectRoot,
-          workspaceRoot,
-          languageId,
-          file: targetFile,
-          target: spec,
-          usages: opts.usages,
-          ...(opts.context !== undefined ? { context: opts.context } : {}),
-          reach: opts.reach,
-          maxCallers: opts.maxCallers ?? DEFAULT_MAX_CALLERS,
-          noTests: opts.noTests === true,
-          waitReadyMs: opts.waitReadyMs,
-          noWait: opts.noWait,
-        },
+        daemonParams,
         opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
-      )) as CallersOutcomeData | { warming: true };
+      )) as
+        | (CallersOutcomeData & { warnings?: string[] })
+        | { status: "unsupported-language"; message: string; warnings?: string[] }
+        | { warming: true; languageId?: string; projectRoot?: string };
 
-      if ("warming" in reply && reply.warming === true) {
+      if ("warming" in reply) {
+        const warmLang = reply.languageId ?? languageId ?? normalizedLang ?? "language";
+        const warmRoot = reply.projectRoot ?? projectRoot ?? workspaceRoot;
         return failure(
           workspaceRoot,
           started,
           opts.processStartMs,
           "warming",
-          `the ${languageId} extractor is still warming; retry, or allow --wait-ready`,
-          { languageId, projectRoot },
+          `the ${warmLang} extractor is still warming; retry, or allow --wait-ready`,
+          { languageId: warmLang, projectRoot: warmRoot },
+        );
+      }
+
+      const replyWarnings = Array.isArray(reply.warnings) ? reply.warnings : [];
+
+      if (reply.status === "unsupported-language") {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "unsupported-language",
+          reply.message,
+          undefined,
+          mergeWarnings(replyWarnings),
         );
       }
 
@@ -429,12 +517,17 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
           "not-found",
           outcome.message,
           undefined,
-          csharpWarningsFor(languageId, projectRoot, targetFile),
+          mergeWarnings(
+            languageId !== undefined && projectRoot !== undefined && targetFile !== undefined
+              ? csharpWarningsFor(languageId, projectRoot, targetFile)
+              : undefined,
+            replyWarnings,
+          ),
         );
       }
       if (outcome.status === "ambiguous") {
         const candidates: AmbiguousCandidate[] = Array.isArray(outcome.candidates) ? outcome.candidates : [];
-        const summary = formatCandidateSummary(candidates);
+        const summary = formatCandidateSummary(candidates, ambiguousSummaryMaxBytes(undefined));
         const msg = summary ? `${outcome.message} (${summary})` : outcome.message;
         return failure(
           workspaceRoot,
@@ -443,20 +536,34 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
           "ambiguous-symbol",
           msg,
           {
-            languageId,
-            projectRoot,
-            file: targetFile,
+            ...(languageId !== undefined ? { languageId } : {}),
+            ...(projectRoot !== undefined ? { projectRoot } : {}),
+            ...(targetFile !== undefined ? { file: targetFile } : {}),
             candidates,
           },
-          csharpWarningsFor(languageId, projectRoot, targetFile),
+          mergeWarnings(
+            languageId !== undefined && projectRoot !== undefined && targetFile !== undefined
+              ? csharpWarningsFor(languageId, projectRoot, targetFile)
+              : undefined,
+            replyWarnings,
+          ),
         );
       }
 
       const result = outcome.result;
-      const warnings = [
-        ...csharpWarningsFor(languageId, projectRoot, targetFile),
-        ...inactiveFeatureWarningsFor(result.inactiveCfgCandidates, result.unverifiedReason),
-      ];
+      const resolvedFile = targetFile ?? result.file;
+      const resolvedLang = languageId ?? result.languageId;
+      const resolvedProjectRoot =
+        projectRoot ??
+        canonicalRoot(
+          projectRootForFile(resolvedFile, resolvedLang) ??
+            (isInsideWorkspace(resolvedFile, workspaceRoot) ? workspaceRoot : path.dirname(resolvedFile)),
+        );
+      const warnings = mergeWarnings(
+        csharpWarningsFor(resolvedLang, resolvedProjectRoot, resolvedFile),
+        inactiveFeatureWarningsFor(result.inactiveCfgCandidates, result.unverifiedReason),
+        replyWarnings,
+      );
       return {
         exitCode: EXIT_OK,
         text: formatCallersText(result, workspaceRoot),
@@ -466,8 +573,8 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
           result,
           meta: {
             workspaceRoot,
-            projectRoot,
-            languageId,
+            projectRoot: resolvedProjectRoot,
+            languageId: resolvedLang,
             ...(opts.processStartMs !== undefined ? { coldStartMs: Math.max(0, started - opts.processStartMs) } : {}),
             queryMs: Date.now() - started,
             warnings,
@@ -489,14 +596,22 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
 
   // Multi-target batch mode: isolate per-target errors and execute over one warm sync.
   const slots = new Array<BatchCallersItem>(targets.length);
-  const daemonPayloads: Array<{
-    index: number;
-    targetRaw: string;
-    file: string;
-    languageId: string;
-    projectRoot: string;
-    target: CallableSpec;
-  }> = [];
+  type BatchCallersPayload =
+    | {
+        index: number;
+        targetRaw: string;
+        file: string;
+        languageId: string;
+        projectRoot: string;
+        target: CallableSpec;
+      }
+    | {
+        index: number;
+        targetRaw: string;
+        bareSymbol: string;
+        languageId?: string;
+      };
+  const daemonPayloads: BatchCallersPayload[] = [];
 
   let firstExistingFile: string | undefined;
   for (const rawTarget of targets) {
@@ -518,18 +633,28 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
 
   for (let i = 0; i < targets.length; i++) {
     const rawTarget = targets[i];
-    const parsed = parseCallableTargetSpec(rawTarget);
-    if (parsed === undefined) {
+    const classified = classifyTargetInput(rawTarget, targetFileExists);
+    if (classified.kind === "invalid") {
       slots[i] = {
         target: rawTarget,
         ok: false,
         error: {
           code: "usage",
-          message: `invalid target '${rawTarget}'; expected <file>::<symbol> or <file>:<line>`,
+          message: `invalid target '${rawTarget}'; expected <file>::<symbol>, <file>:<line>, or a bare symbol`,
         },
       };
       continue;
     }
+    if (classified.kind === "bare-symbol") {
+      daemonPayloads.push({
+        index: i,
+        targetRaw: rawTarget,
+        bareSymbol: classified.symbolSpec,
+        ...(normalizedLang !== undefined ? { languageId: normalizedLang } : {}),
+      });
+      continue;
+    }
+    const parsed = classified.parsed;
     const targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
     let isFile = false;
     try {
@@ -591,13 +716,21 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
       "callersBatch",
       {
         workspaceRoot,
-        items: daemonPayloads.map((p) => ({
-          targetRaw: p.targetRaw,
-          file: p.file,
-          languageId: p.languageId,
-          projectRoot: p.projectRoot,
-          target: p.target,
-        })),
+        items: daemonPayloads.map((p) =>
+          "bareSymbol" in p
+            ? {
+                targetRaw: p.targetRaw,
+                bareSymbol: p.bareSymbol,
+                ...(p.languageId !== undefined ? { languageId: p.languageId } : {}),
+              }
+            : {
+                targetRaw: p.targetRaw,
+                file: p.file,
+                languageId: p.languageId,
+                projectRoot: p.projectRoot,
+                target: p.target,
+              },
+        ),
         usages: opts.usages,
         ...(opts.context !== undefined ? { context: opts.context } : {}),
         reach: opts.reach,
@@ -607,27 +740,83 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
         noWait: opts.noWait,
       },
       opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
-    )) as { items: DaemonCallersBatchItem[] };
+    )) as { items: DaemonCallersBatchItem[]; warnings?: string[] };
 
     const rawReplies = Array.isArray(reply?.items) ? reply.items : [];
+    const ambiguousEntries: Array<{
+      index: number;
+      targetRaw: string;
+      itemReply: Extract<DaemonCallersBatchItem, { status: "ambiguous" }>;
+    }> = [];
+    let okCount = 0;
+    let overheadBytes = Math.max(0, slots.length - 1) * 5 + 1;
+    for (const preSlot of slots) {
+      if (preSlot !== undefined && !preSlot.ok) {
+        const err = preSlot.error ?? { code: "internal", message: "callers failed" };
+        overheadBytes += Buffer.byteLength(`${preSlot.target}: ${err.code}: ${err.message}`, "utf8");
+      }
+    }
     for (let j = 0; j < daemonPayloads.length; j++) {
       const payload = daemonPayloads[j];
       const itemReply = rawReplies[j];
       if (itemReply === undefined) {
-        slots[payload.index] = {
+        const mapped: BatchCallersItem = {
           target: payload.targetRaw,
           ok: false,
           error: { code: "daemon-error", message: "missing callers batch item response" },
         };
+        slots[payload.index] = mapped;
+        overheadBytes += Buffer.byteLength(`${mapped.target}: ${mapped.error!.code}: ${mapped.error!.message}`, "utf8");
+      } else if (itemReply.status === "ambiguous") {
+        const target = itemReply.target || payload.targetRaw;
+        overheadBytes += Buffer.byteLength(`${target}: ambiguous-symbol: ${itemReply.message} ()`, "utf8");
+        ambiguousEntries.push({ index: payload.index, targetRaw: payload.targetRaw, itemReply });
       } else {
-        slots[payload.index] = mapDaemonCallersItem(itemReply, payload.targetRaw);
+        const mapped = mapDaemonCallersItem(itemReply, payload.targetRaw);
+        slots[payload.index] = mapped;
+        if (mapped.ok) {
+          okCount += 1;
+        } else {
+          const err = mapped.error ?? { code: "internal", message: "callers failed" };
+          overheadBytes += Buffer.byteLength(`${mapped.target}: ${err.code}: ${err.message}`, "utf8");
+        }
+      }
+    }
+    if (ambiguousEntries.length > 0) {
+      const perItemSummaryMaxBytes = ambiguousSummaryMaxBytes(undefined, ambiguousEntries.length, {
+        okCount,
+        totalItems: slots.length,
+        overheadBytes,
+        maxTotalBytes: AMBIGUOUS_BATCH_SHELL_SAFE_BYTES,
+      });
+      for (const entry of ambiguousEntries) {
+        slots[entry.index] = mapDaemonCallersItem(entry.itemReply, entry.targetRaw, perItemSummaryMaxBytes);
       }
     }
 
     const warningSet = new Set<string>();
+    if (Array.isArray(reply?.warnings)) {
+      for (const w of reply.warnings) {
+        if (typeof w === "string" && w.length > 0) {
+          warningSet.add(w);
+        }
+      }
+    }
     for (const payload of daemonPayloads) {
-      for (const w of csharpWarningsFor(payload.languageId, payload.projectRoot, payload.file)) {
-        warningSet.add(w);
+      if ("file" in payload) {
+        for (const w of csharpWarningsFor(payload.languageId, payload.projectRoot, payload.file)) {
+          warningSet.add(w);
+        }
+      } else {
+        const slot = slots[payload.index];
+        if (slot?.ok && slot.result !== undefined) {
+          const pRoot = canonicalRoot(
+            projectRootForFile(slot.result.file, slot.result.languageId) ?? workspaceRoot,
+          );
+          for (const w of csharpWarningsFor(slot.result.languageId, pRoot, slot.result.file)) {
+            warningSet.add(w);
+          }
+        }
       }
     }
     for (const item of slots) {
