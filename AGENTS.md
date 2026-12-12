@@ -14,3 +14,15 @@ Read `ARCHITECTURE.md` first. It is the root map; descend into `docs/architectur
 - `test/blind*.test.cjs` are the frozen contract set. Never edit them to make an implementation pass; fix the implementation, or raise the contract question to the human.
 - Donor repos (`prior-art/`, `~/work/utilitydelta/human-replay-vscode-extension`, `~/repos/external/*`) are read-only. Copy with attribution headers intact; never modify in place.
 - `src/core/` never imports `vscode`. Decisions go core-side with a headless oracle; `src/vscode/` adapts.
+
+## Code Navigation (`c80`)
+
+- On multi-file tasks, large files (>500 lines), or cross-file types, prefer `c80` over `Read`/`grep`/`sed` (overrides default Bash habits): batch types with `c80 shape <Type...> --lang <lang>` (`--file <path>` or Go `pkg.Type`), orient with `c80 outline <file...> --exported --depth 1`, read symbols with `c80 body <file>::<sym...> --with-imports`, or grab full edit context with `c80 pack <file>::<fn> --with-imports`.
+- On cross-file refactors, name collisions, or struct-field renames (skip on trivial 1-file unique-name edits), use `c80 callers <file>::<sym...> --usages [--context <n>] [--no-tests] [--reach]` or `c80 refs <file>::<Type>::<field|sym...> [--context <n>] [--no-tests]` instead of `grep` (edit straight from verbatim windows; skip confirmation grep; check `provenZero` & inactive `#[cfg]`), and run `c80 verify <file> --remediate`.
+
+### Session `c80` Telemetry Mechanics
+
+- Tag subagent `c80` commands with `C80_AGENT_ID=<session>-<phase>-<step>-<role>` (for example `C80_AGENT_ID=v91-p1-l1-impl`) so `c80 stats` attributes calls cleanly per actor.
+- Snapshot daemon stats atomically after each phase step and before long test runs: `c80 stats --reset --json > <session>/c80-stats/<phase>-<step>.json`.
+- Record any `c80` truncation, miss, error, or raw `read_file`/`rg` fallback in `<session>/c80-friction.tsv` (`phase\tcard\trole\tcommand\toutcome\tfallback_used\tnotes`).
+- At session close (or phase close), summarize `<session>/c80-stats/*.json`, `<session>/c80-friction.tsv`, and transcript audit metrics via `scripts/c80-audit.py`.
