@@ -1,13 +1,13 @@
 # Release Post: `c80` `v0.5.0`
 
 **Title:**
-> `c80`: a local LSP CLI that replaces ripgrep for coding agents (-17% input tokens)
+> `c80`: a local LSP CLI for coding agents (no MCP, zero disk index)
 
 **Body:**
 
-`c80` is a CLI tool that replaces ripgrep for coding agents. It cuts input tokens by 17% (median across tasks) when agents work on complex codebases.
+`c80` is an offline CLI that replaces ripgrep for coding agents on complex multi-file codebases. On large feature builds and refactors it cuts fresh input tokens by 14% to 28% and completion time by 11% to 21%, and it beat `ast-grep`, `probe`, `codanna`, `gitnexus`, and plain ripgrep across 72 controlled short runs.
 
-That means cheaper runs, faster multi-file refactors, less context rot, more work done before compaction, and easier refactoring on large codebases.
+That means cheaper runs, faster multi-file builds and refactors, less context rot, more work done before compaction, and easier changes across large codebases.
 
 Every time an agent needs a type from another file, renames a struct field, or changes a function signature, ripgrep forces it through 3 to 10 file reads just to check fields, derives, imports, or callers. `c80` (`v0.5.0`, Apache-2.0) puts a ~530 KB offline Node CLI in front of a warm local language server daemon (`rust-analyzer`, `gopls`, TypeScript, `pyright`, and standalone C# Roslyn). No VS Code needed. No MCP schema tax on every turn. Zero index files written to disk.
 
@@ -51,7 +51,7 @@ On completion time, warm runs are a tie to slight win: `42.0s` median vs `45.0s`
 
 Where `c80` pulled furthest ahead was cross-package Go and cross-file Rust. Renaming `table.Options.BloomFalsePositive` in BadgerDB without touching `badger.Options.BloomFalsePositive` cut tokens `-34%` and finished in `35.3s` cold vs `42.5s` for ripgrep, with zero greps. `codanna` errored with `NOT_FOUND` on that field and `gitnexus` reported zero impact.
 
-### On longer refactors, the gap widens
+### On larger feature builds and refactors, the gap widens
 
 Those 72 runs were short 40-second tasks. What happens on real multi-minute backend work where fresh tokens and wall time actually hurt?
 
