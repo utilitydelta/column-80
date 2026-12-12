@@ -638,8 +638,13 @@ test("trimUsageWindowToTokens boundary cases: forward-first, partial backward fi
 // 5. `runner-v06.mjs` operator-aware transcript parsing & daemonStats reconciliation
 // ---------------------------------------------------------------------------
 
-test("runner-v06.mjs splitShellSegments, operator-aware auditTranscript (no daemonStats), and daemonStats reconciliation", async () => {
-  const runnerMod = await import(pathToFileURL(path.join(REPO_ROOT, "session-v91", "bench", "runner-v06.mjs")).href);
+test("runner-v06.mjs splitShellSegments, operator-aware auditTranscript (no daemonStats), and daemonStats reconciliation", async (t) => {
+  const runnerPath = path.join(REPO_ROOT, "session-v91", "bench", "runner-v06.mjs");
+  if (!fs.existsSync(runnerPath)) {
+    t.skip("gitignored session-v91/bench/runner-v06.mjs is not present in this checkout");
+    return;
+  }
+  const runnerMod = await import(pathToFileURL(runnerPath).href);
 
   // Operator-aware splitting preserves quotes and prevOp/nextOp
   const segs = runnerMod.splitShellSegments(
@@ -789,8 +794,13 @@ test("roslynDiscovery skips nested fixtures/__fixtures__/testdata dirs while pre
 // 7. `runner-v06.mjs` POSIX left-to-right `chainStatus` transitions
 // ---------------------------------------------------------------------------
 
-test("runner-v06.mjs chainStatus preserves state across skipped segments and resets on ;, |, and non-c80 segments", async () => {
-  const runnerMod = await import(pathToFileURL(path.join(REPO_ROOT, "session-v91", "bench", "runner-v06.mjs")).href);
+test("runner-v06.mjs chainStatus preserves state across skipped segments and resets on ;, |, and non-c80 segments", async (t) => {
+  const runnerPath = path.join(REPO_ROOT, "session-v91", "bench", "runner-v06.mjs");
+  if (!fs.existsSync(runnerPath)) {
+    t.skip("gitignored session-v91/bench/runner-v06.mjs is not present in this checkout");
+    return;
+  }
+  const runnerMod = await import(pathToFileURL(runnerPath).href);
   const mkToolEvent = (cmd, output) =>
     JSON.stringify({
       event: "step_update",

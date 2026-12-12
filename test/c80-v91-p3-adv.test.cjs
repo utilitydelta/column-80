@@ -639,9 +639,13 @@ test("P3-F4 [unit]: trimUsageWindowToTokens must preserve multi-line call contin
 //        and misses `||`-masked `c80` errors in `summary-v06-eval.json` / `report-v06.md`
 // ===========================================================================
 
-test("P3-F5 [benchmark audit]: summary-v06-eval.json and report-v06.md must match authoritative daemonStats on chained && / || c80 calls", () => {
+test("P3-F5 [benchmark audit]: summary-v06-eval.json and report-v06.md must match authoritative daemonStats on chained && / || c80 calls", (t) => {
   const summaryPath = path.join(REPO_ROOT, "session-v91", "bench", "summary-v06-eval.json");
   const reportPath = path.join(REPO_ROOT, "session-v91", "bench", "report-v06.md");
+  if (!fs.existsSync(summaryPath) || !fs.existsSync(reportPath)) {
+    t.skip("gitignored session-v91/bench artifacts are not present in this checkout");
+    return;
+  }
   const rows = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
   const report = fs.readFileSync(reportPath, "utf8");
 

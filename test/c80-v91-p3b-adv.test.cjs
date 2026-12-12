@@ -601,7 +601,12 @@ test("P3b-F3 [Live TS E2E]: batched c80 callers with 30 ambiguous bare symbols m
 // ===========================================================================
 
 test("P3b-F4 [benchmark audit]: runner-v06.mjs must not count short-circuited || fallbacks (including grepCalls even with daemonStats) and must reset && short-circuit on ||", async (t) => {
-  const runnerMod = await import(pathToFileURL(path.join(REPO_ROOT, "session-v91", "bench", "runner-v06.mjs")).href);
+  const runnerPath = path.join(REPO_ROOT, "session-v91", "bench", "runner-v06.mjs");
+  if (!fs.existsSync(runnerPath)) {
+    t.skip("gitignored session-v91/bench/runner-v06.mjs is not present in this checkout");
+    return;
+  }
+  const runnerMod = await import(pathToFileURL(runnerPath).href);
 
   const mkToolEvent = (cmd, output) =>
     JSON.stringify({
