@@ -18,7 +18,8 @@ Concept and evidence live in [agent-cli-mcp.md](agent-cli-mcp.md). Technical arc
 | **4D (`v0.5.0`)** | **Production Hardening:** inactive Rust `#[cfg(feature)]` honesty, `--root` / short `--lang` / batched `callers` & `refs` / `shape --budget 0`, barrel `outline` & macro/import `body`, `shape` batch dedupe + visibility + cross-module inherent `impl`s, multi-line verbatim windows, `body --budget` | `session-v88/goal.md` | **Done (`v0.5.0`)** |
 | **4E (`v0.6.0`)** | **Zero-Filepath Discovery, Filtered Outlines & Shell-Safe Budgeting:** batched `c80 find <query...>` + bare-symbol targets across all 5 LSPs, `outline --match`/`--kind`/`<dir>`, `refs` `definitionWindow`/`--no-def`, `pack --usages` budget reservation, batched `body --with-imports` dedupe, `2200`-token shell-safe defaults | `session-v91/goal.md` | **Done (`v0.6.0`)** |
 | **4F (`v0.7.0`)** | **Rust `impl` Addressing, Line-Centered Body Slicing, Wrapper-Macro Visibility & Barrel Parity:** Rust `impl Type`/`Trait for Type`/bare `impl` body addressing + generic tolerance, line-centered `body <file>:<line>` (`anchoredLine`), `cfg_*!` wrapper-macro `outline`/`body` + `macro_rules!` fallback, kind-tagged `ambiguous-symbol` (`[field]`/`[method]`), `refs`/`callers` `pub use` barrel parity, `c80d` version-mismatch auto-restart, `P3c-F1`/`P3c-F2` | `session-v92/goal.md` | **Done (`v0.7.0`)** |
-| **4G (Deferred)** | Thin `c80 mcp` stdio adapter (for OpenCode/local models), optional `--no-wait` harness hooks, optional `c80 tests` | `docs/c80-cli/04-roslyn-mcp-hooks/goal.md` | Deferred |
+| **4G (`v0.7.1`)** | **Epistemic Honesty, Multi-Workspace Hygiene & Trait-Dispatch Disambiguation:** Rust trait-impl `provenZero: false` + detached-file `provenZero: false`, zero-mutation/bounded multi-workspace Rust discovery (`SKIP_DIRS` `spikes`/`scratch`/`sessions`, never create `Cargo.lock`), `--root` workspace preference in `shape`, `Trait::method` vs `impl Trait for Type::method` disambiguation, `callers --budget`, `session-v92` `P3c-F1`–`P3c-F3` | `session-v93/goal.md` | **Done (`v0.7.1`)** |
+| **4H (Deferred)** | Thin `c80 mcp` stdio adapter (for OpenCode/local models), optional `--no-wait` harness hooks, optional `c80 tests` | `docs/c80-cli/04-roslyn-mcp-hooks/goal.md` | Deferred |
 | **5** | High-leverage crossovers (human picks 1-2 after dogfooding: VS Code bridge, `implement`, `dictate`, or `pr-pack`) | `docs/c80-cli/05-crossovers/goal.md` | Gated on S4 |
 
 ---
@@ -163,7 +164,39 @@ Goal file: `session-v92/goal.md`. Driven by three overnight dogfooding datasets 
 
 ---
 
-## Session 4G (Deferred): Thin `c80 mcp`, Harness Hooks & Optional `c80 tests`
+## Session 4G (`v0.7.1`): Epistemic Honesty, Multi-Workspace Hygiene & Trait-Dispatch Disambiguation - **DONE**
+
+Goal file: `session-v93/goal.md`. Driven by overnight/morning dogfooding across `celeriant-db-bots` (`session-v117`, 20 friction rows across ~15 runs) and `celeriant-net-bots` (`session-v4`, 263 calls / 27 subagents; `session-v5`, 6 friction rows), plus the 3 narrow `session-v92` Loop-3 carryovers (`P3c-F1`–`P3c-F3`).
+
+- **Zero-mutation, bounded multi-workspace Rust discovery (`src/cli/projectPool.ts`, `src/cli/roslynDiscovery.ts`, `src/cli/c80d.ts`):**
+  - Added `spikes`, `scratch`, and `sessions` (case-insensitive) to `SKIP_DIRS` / `CS_SKIP_DIRS` so downward auto-discovery stops crawling throwaway spikes.
+  - Switched `languagesAtRoot` downward discovery to deterministic BFS with tiered priority capped at `MAX_AUTO_RUST_ROOTS = 4`, skipping lockless nested crates without an existing `Cargo.lock`, and wired `rustAnalyzerInitOptionsFor` to pass `--locked` whenever `Cargo.lock` exists or the crate is a standalone lockless crate so `c80` never creates or mutates `Cargo.lock`.
+  - Added `preferWorkspaceScopeCandidates` (`src/cli/addressing.ts`) and wired `--root` workspace candidate preference into Rust and Go `c80 shape` ambiguity resolution ahead of external out-of-root path dependencies (bypassed when `--file` explicitly targets an external path).
+- **Closed two false `provenZero: true` epistemic-honesty leaks (`src/cli/callersCore.ts`, `src/cli/refsCore.ts`, `src/cli/rustFeatures.ts`):**
+  - **Rust trait-impl dispatch (`rust-trait-impl-dispatch`):** `c80 callers` and `c80 refs` now force `provenZero: false` when 0 direct callers/refs exist on a method inside `impl Trait for Type`, naming the trait and advising the trait-level query while preserving `provenZero: true` for inherent `impl Type` methods and `trait Trait` declarations.
+  - **Detached / non-Cargo-member / unlinked Rust files (`rust-detached-file`):** combines pure-Node Cargo workspace membership checking (`checkRustFileCargoMembership`) with live `rust-analyzer` semantic linkage verification (`verifyRustLinked`) so `.rs` files outside loaded workspace members or unlinked from the `mod` graph emit `provenZero: false` with `rust-detached-file:` (preserving `definitionWindow` in `refs`) instead of falsely proving zero callers/refs.
+- **Rust trait declaration vs `impl Trait for Type` method disambiguation (`src/cli/addressing.ts`, `src/cli/commands/{callers,refs}.ts`, `src/cli/c80d.ts`):**
+  - `<file>::TraitName::method` prioritizes `trait TraitName`'s own declaration ahead of same-file `impl TraitName for Type` blocks across `callers`, `refs`, `body`, and `pack`, while `parseRustTraitImplMemberSpec` enables `<file>::Trait for Type::method` and `<file>::impl Trait for Type::method` across all four verbs (plus bare `--lang rs` queries in `callers`, `refs`, and `body`).
+- **CLI parity, `session-v92` carryovers & packaging (`v0.7.1`):**
+  - Added `--budget <tokens>` (default `2000` / `<= 9,500 B` shell-safe ceiling; `0` = unlimited) to `c80 callers` across single-target and batch modes (`applyCallersBudget`, `applyBatchCallersBudget`).
+  - Closed `session-v92` Loop-3 carryovers `P3c-F1`–`P3c-F3` (`test/c80-v92-p3c-adv.test.cjs` promoted and passing).
+  - Updated `SKILL-template.md`, `SKILL_MARKDOWN`, `.claude`/`.agents` skills, and `docs/c80-cli/README.md` (including the `c80 body <file>:<line> --max-lines 40` match-arm/handler tip) and packaged `@utilitydelta/c80@0.7.1` (exact 7 tarball entries, zero `vscode` code refs).
+
+### Explicitly Not a Good Fit for `c80` (Do Not Build)
+
+Keep `c80` focused on compiler-backed semantic queries and refuse scope creep on patterns better served by native tools:
+
+- **Arbitrary match-arm selectors or generic line-range slicing:** `v0.7.0`'s `c80 body <file>:<line> --max-lines <n>` already centers cleanly inside long handlers/tests; when an agent already knows exact lines for a short fixture block, `sed -n` / `Read` is fine—do not turn `c80` into a `sed` clone or invent brittle AST-arm syntax.
+- **Non-symbol text searches:** comment words, `cfg!(feature)` string literals, doc prose, assignment patterns, and const literal pins belong to `rg`/`grep` (`v117` rows 4, 10, 15, 17).
+- **Runtime reachability / state-space search:** finding a test rig that reaches a runtime state (`v117` row 19) belongs to probes/tests, not static LSP.
+- **Untracked `git archive` scratch trees & runtime-generated `Cargo.toml` harnesses:** `c80` requires real project manifests; one-off scratch archives (`v117` row 20) are faster read directly than cold-indexed.
+- **Private `use` imports in `c80 outline`:** `outline` stays compact (`v5` row 6); use `c80 body --with-imports` when imports are needed.
+- **Persistent on-disk `c80 stats`:** `c80 stats` stays strictly in-memory (`ARCHITECTURE.md` zero-disk-writes invariant; harnesses snapshot `c80 stats --reset --json` per phase).
+- **Cross-struct fuzzy field guessing:** `c80 refs` already resolves Rust enum-variant struct fields via `<file>::Enum::Variant::field` (verified live on `PeerState::Follower::proven` in `10 ms`; `v117` row 16 queried the wrong container `ReplicationLane::proven`).
+
+---
+
+## Session 4H (Deferred): Thin `c80 mcp`, Harness Hooks & Optional `c80 tests`
 
 - **Thin `c80 mcp` adapter (`src/cli/mcp.ts`):** Stdio JSON-RPC 2.0 server forwarding over the shared `c80d` socket (never spawns its own LSPs), targeting OpenCode and smaller local models where the Early Gate benchmark showed MCP beats bash CLI (`-49%` double-reads, `-35%` tokens).
 - **Harness hooks:** Optional `--no-wait` `PostToolUse` hook alongside the shipped `c80 skill --install` + 2-line `AGENTS.md` pointer workflow.

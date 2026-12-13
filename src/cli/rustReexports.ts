@@ -1019,7 +1019,9 @@ export async function resolveRustPublicReexportHop<T>(params: {
                 (def.range.endLine > lastLine0 ||
                   (def.range.endLine === lastLine0 &&
                     def.range.endCharacter >= (defRawLines[lastLine0]?.length ?? 0))) &&
-                entry.pathSegments[entry.pathSegments.length - 2] !== entry.origName;
+                !resolveRustSiblingModuleFiles(barrelFile, entry.pathSegments, { treatLeafAsModule: false }).includes(
+                  defFile,
+                );
               if (!defIsFullFileModule) {
                 defIsReexportOfEntryAtLine = defReexports.some(
                   (r) =>

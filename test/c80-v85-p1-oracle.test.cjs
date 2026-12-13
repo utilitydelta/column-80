@@ -2024,6 +2024,7 @@ test("Section 3.3: high-fan-in 869-caller fixture (860 test + 9 prod) does not t
     prodLines.push(`pub fn prod_call_${i}() { snapshot(); }`);
   }
   const { dir, paths } = mkTmpWorkspace("fanin-869", {
+    "Cargo.toml": '[package]\nname = "fanin"\nversion = "0.1.0"\nedition = "2021"\n',
     "src/shard.rs": ["pub fn snapshot() -> usize { 42 }", ...prodLines, ""].join("\n"),
     "tests/shard_test.rs": testLines.join("\n") + "\n",
   });
@@ -2058,6 +2059,7 @@ test("Section 3.3: high-fan-in 869-caller fixture (860 test + 9 prod) does not t
       usages: false,
       reach: false,
       maxCallers: 200,
+      budget: 0,
     });
     assert.strictEqual(out.status, "ok");
     const r = out.result;
@@ -2674,7 +2676,7 @@ test("Section 3.6 [CLI Wire Proof via fake stdio gopls]: 869 direct callers pass
     };
 
     // 1. Default c80 callers on 869 callers -> prod first, blastCount 869, no N_MAX failure, 0 references()
-    const defRes = await runC80(["callers", "pkg/snap.go::Snapshot", "--wait-ready", "20000", "--json"], {
+    const defRes = await runC80(["callers", "pkg/snap.go::Snapshot", "--budget", "0", "--wait-ready", "20000", "--json"], {
       cwd: sb.ws,
       runtimeDir: sb.runtimeDir,
       envExtra,

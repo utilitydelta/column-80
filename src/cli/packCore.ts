@@ -1541,6 +1541,7 @@ export async function packWithExtractor(
         ...(params.usages && !params.noCallers ? { context: usageContext } : {}),
         reach: !params.noReach,
         maxCallers,
+        budget: 0,
         ...(params.noTests === true && !params.noCallers ? { noTests: true } : {}),
         skipCallers: params.noCallers,
         ...(params.restoreHealth !== undefined ? { restoreHealth: params.restoreHealth } : {}),

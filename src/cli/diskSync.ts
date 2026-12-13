@@ -59,6 +59,9 @@ const WATCH_SKIP_DIRS = new Set([
   ".pytest_cache",
   ".ruff_cache",
   ".tox",
+  "spikes",
+  "scratch",
+  "sessions",
 ]);
 
 const MAX_WATCHED_DIRS = 2000;
@@ -91,7 +94,7 @@ function scanWatchedFiles(projectRoot: string, family: string): Map<string, stri
     }
     for (const entry of entries) {
       if (entry.isDirectory()) {
-        if (WATCH_SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) {
+        if (WATCH_SKIP_DIRS.has(entry.name.toLowerCase()) || entry.name.startsWith(".")) {
           continue;
         }
         if (dirsVisited + queue.length < MAX_WATCHED_DIRS) {

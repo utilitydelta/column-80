@@ -14,6 +14,7 @@ import {
   formatCandidateSummary,
   parseCallableTargetSpec,
   parseRustImplSpec,
+  parseRustTraitImplMemberSpec,
   type AmbiguousCandidate,
   type CallableSpec,
 } from "../addressing";
@@ -329,7 +330,11 @@ export async function runRefs(opts: RefsOptions): Promise<RefsOutcome> {
   if (targets.length === 1) {
     const rawTarget = targets[0];
     const classified = classifyTargetInput(rawTarget, targetFileExists);
-    if (classified.kind === "bare-symbol" && parseRustImplSpec(classified.symbolSpec) !== undefined) {
+    if (
+      classified.kind === "bare-symbol" &&
+      parseRustImplSpec(classified.symbolSpec) !== undefined &&
+      parseRustTraitImplMemberSpec(classified.symbolSpec) === undefined
+    ) {
       return failure(
         fallbackWorkspaceRoot,
         started,
@@ -379,7 +384,12 @@ export async function runRefs(opts: RefsOptions): Promise<RefsOutcome> {
           `no refs extractor handles ${path.extname(targetFile) || "this file type"}`,
         );
       }
-      if (parsed.kind === "symbol" && languageId === "rust" && parseRustImplSpec(parsed.symbolSpec) !== undefined) {
+      if (
+        parsed.kind === "symbol" &&
+        languageId === "rust" &&
+        parseRustImplSpec(parsed.symbolSpec) !== undefined &&
+        parseRustTraitImplMemberSpec(parsed.symbolSpec) === undefined
+      ) {
         return failure(
           workspaceRoot,
           started,
@@ -593,7 +603,11 @@ export async function runRefs(opts: RefsOptions): Promise<RefsOutcome> {
   for (let i = 0; i < targets.length; i++) {
     const rawTarget = targets[i];
     const classified = classifyTargetInput(rawTarget, targetFileExists);
-    if (classified.kind === "bare-symbol" && parseRustImplSpec(classified.symbolSpec) !== undefined) {
+    if (
+      classified.kind === "bare-symbol" &&
+      parseRustImplSpec(classified.symbolSpec) !== undefined &&
+      parseRustTraitImplMemberSpec(classified.symbolSpec) === undefined
+    ) {
       slots[i] = {
         target: rawTarget,
         ok: false,
@@ -652,7 +666,12 @@ export async function runRefs(opts: RefsOptions): Promise<RefsOutcome> {
       };
       continue;
     }
-    if (parsed.kind === "symbol" && languageId === "rust" && parseRustImplSpec(parsed.symbolSpec) !== undefined) {
+    if (
+      parsed.kind === "symbol" &&
+      languageId === "rust" &&
+      parseRustImplSpec(parsed.symbolSpec) !== undefined &&
+      parseRustTraitImplMemberSpec(parsed.symbolSpec) === undefined
+    ) {
       slots[i] = {
         target: rawTarget,
         ok: false,

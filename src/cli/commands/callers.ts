@@ -12,11 +12,17 @@ import {
   formatCandidateSummary,
   parseCallableTargetSpec,
   parseRustImplSpec,
+  parseRustTraitImplMemberSpec,
   type AmbiguousCandidate,
   type CallableSpec,
 } from "../addressing";
 import {
+  applyBatchCallersBudget,
+  applyCallersBudget,
+  DEFAULT_CALLERS_BUDGET,
   DEFAULT_MAX_CALLERS,
+  formatBatchCallersOmittedFooter,
+  formatCallersText,
   isInsideWorkspace,
   type CallersOutcomeData,
   type CallersResult,
@@ -26,7 +32,7 @@ import { languageForFile, parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "..
 import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
-import { formatInactiveCfgCandidatesLines, inactiveFeatureWarningsFor } from "../rustFeatures";
+import { inactiveFeatureWarningsFor } from "../rustFeatures";
 import {
   EXIT_OK,
   EXIT_REFUSAL,
@@ -37,6 +43,8 @@ import {
 } from "../protocol";
 import { MAX_CONTEXT_LINES, MIN_CONTEXT_LINES } from "../verbatimWindows";
 
+export { formatCallersText };
+
 export interface CallersOptions {
   target?: string;
   targets?: string[];
@@ -44,6 +52,8 @@ export interface CallersOptions {
   context?: number;
   reach: boolean;
   maxCallers: number;
+  budget?: number;
+  budgetSpecified?: boolean;
   noTests?: boolean;
   lang?: string;
   root?: string;
@@ -76,92 +86,6 @@ const CALLERS_LANGUAGES = new Set([
   "python",
   "csharp",
 ]);
-
-function displayPath(absPath: string, workspaceRoot: string): string {
-  const realFile = canonicalRoot(absPath);
-  const realRoot = canonicalRoot(workspaceRoot);
-  if (isInsideWorkspace(realFile, realRoot)) {
-    const rel = path.relative(realRoot, realFile);
-    if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      return rel.split(path.sep).join("/");
-    }
-  }
-  return realFile;
-}
-
-/** Format a resolved `CallersResult` into compact scannable text. */
-export function formatCallersText(result: CallersResult, workspaceRoot: string): string {
-  const lines: string[] = [];
-  const targetLoc = `${displayPath(result.file, workspaceRoot)}:${result.line}`;
-  const reexportSuffix =
-    result.reexportedFrom !== undefined
-      ? ` (re-exported from ${displayPath(result.reexportedFrom.file, workspaceRoot)}:${result.reexportedFrom.line})`
-      : "";
-  lines.push(`${result.symbol} (${result.languageId}) in ${targetLoc}${reexportSuffix}`);
-
-  if (result.callers.length === 0 && result.provenZero) {
-    lines.push("0 callers (provenZero)");
-  } else if (result.callers.length === 0) {
-    const baseReason = result.unverifiedReason ?? "unknown";
-    const extraTestNote =
-      result.filteredTestCount !== undefined &&
-      result.filteredTestCount > 0 &&
-      !baseReason.includes("--no-tests")
-        ? `; ${result.filteredTestCount} ${result.filteredTestCount === 1 ? "test caller" : "test callers"} excluded by --no-tests`
-        : "";
-    lines.push(`0 callers (unverified: ${baseReason}${extraTestNote})`);
-  } else {
-    const unit = result.blastCount === 1 ? "caller" : "callers";
-    const suffixParts: string[] = [];
-    if (result.filteredTestCount !== undefined && result.filteredTestCount > 0) {
-      const testUnit = result.filteredTestCount === 1 ? "test caller" : "test callers";
-      suffixParts.push(`${result.filteredTestCount} ${testUnit} excluded by --no-tests`);
-    }
-    if (result.truncated) {
-      suffixParts.push("truncated");
-    }
-    if (result.unverifiedReason !== undefined && result.unverifiedReason.length > 0) {
-      suffixParts.push(`unverified: ${result.unverifiedReason}`);
-    }
-    const suffix = suffixParts.length > 0 ? ` (${suffixParts.join("; ")})` : "";
-    lines.push(`${result.blastCount} ${unit}${suffix}`);
-    for (const c of result.callers) {
-      const loc = `${displayPath(c.file, workspaceRoot)}:${c.line}`;
-      const row = c.snippet !== undefined ? `  ${loc}  ${c.name}  | ${c.snippet}` : `  ${loc}  ${c.name}`;
-      lines.push(row);
-    }
-  }
-
-  const inactiveLines = formatInactiveCfgCandidatesLines(result.inactiveCfgCandidates, workspaceRoot);
-  if (inactiveLines.length > 0) {
-    lines.push(...inactiveLines);
-  }
-
-  if (result.usages !== undefined) {
-    lines.push("--- usages ---");
-    if (result.usages.length === 0) {
-      lines.push("  (none)");
-    } else {
-      for (const u of result.usages) {
-        lines.push(`${displayPath(u.file, workspaceRoot)}:${u.startLine}-${u.endLine}`);
-        lines.push(u.text);
-      }
-    }
-  }
-
-  if (result.reach !== undefined) {
-    lines.push("--- reach ---");
-    if (result.reach.length === 0) {
-      lines.push("  (none)");
-    } else {
-      for (const r of result.reach) {
-        lines.push(`  ${displayPath(r.file, workspaceRoot)}:${r.line}  ${r.name}  | ${r.signature}`);
-      }
-    }
-  }
-
-  return lines.join("\n");
-}
 
 function mergeWarnings(...lists: ReadonlyArray<readonly string[] | undefined>): string[] {
   const seen = new Set<string>();
@@ -212,8 +136,10 @@ export function buildBatchCallersOutcome(params: {
   started: number;
   processStartMs?: number;
   warnings?: string[];
+  truncated?: boolean;
+  omittedCount?: number;
 }): CallersOutcome {
-  const { items, workspaceRoot, started, processStartMs, warnings } = params;
+  const { items, workspaceRoot, started, processStartMs, warnings, truncated, omittedCount } = params;
   const textSections = items.map((item) => {
     if (item.ok && item.result !== undefined) {
       return formatCallersText(item.result, workspaceRoot);
@@ -223,7 +149,14 @@ export function buildBatchCallersOutcome(params: {
   });
 
   const anyOk = items.some((item) => item.ok);
-  const batchResult: BatchCallersResult = { batch: true, results: [...items] };
+  const hasOmitted = omittedCount !== undefined && omittedCount > 0;
+  const batchResult: BatchCallersResult = {
+    batch: true,
+    results: [...items],
+    ...(truncated === true || hasOmitted ? { truncated: true } : {}),
+    ...(hasOmitted ? { omittedCount } : {}),
+  };
+  const joinedText = `${textSections.join("\n---\n")}${hasOmitted ? formatBatchCallersOmittedFooter(omittedCount) : ""}`;
   const meta = {
     workspaceRoot,
     ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
@@ -234,7 +167,7 @@ export function buildBatchCallersOutcome(params: {
   if (anyOk) {
     return {
       exitCode: EXIT_OK,
-      text: textSections.join("\n---\n"),
+      text: joinedText,
       envelope: {
         ok: true,
         command: "callers",
@@ -247,7 +180,7 @@ export function buildBatchCallersOutcome(params: {
   const firstCode: CliErrorCode = items[0]?.error?.code ?? "not-found";
   return {
     exitCode: EXIT_REFUSAL,
-    text: textSections.join("\n---\n"),
+    text: joinedText,
     envelope: {
       ok: false,
       command: "callers",
@@ -260,6 +193,46 @@ export function buildBatchCallersOutcome(params: {
       meta,
     },
   };
+}
+
+/** Apply batch `--budget` first, then compute inactive-feature warnings from the
+ *  surviving post-budget items so `meta.warnings` shown counts always match
+ *  `result.results[*].result` and `unverifiedReason`. */
+export function finalizeBatchCallersOutcome(params: {
+  items: readonly BatchCallersItem[];
+  workspaceRoot: string;
+  started: number;
+  processStartMs?: number;
+  effectiveBudget: number;
+  budgetSpecified: boolean;
+  baseWarnings?: readonly string[];
+}): CallersOutcome {
+  const { items, workspaceRoot, started, processStartMs, effectiveBudget, budgetSpecified, baseWarnings } = params;
+  const budgeted = applyBatchCallersBudget({
+    items,
+    budget: effectiveBudget,
+    workspaceRoot,
+    budgetSpecified,
+  });
+
+  const warningSet = new Set<string>(baseWarnings ?? []);
+  for (const item of budgeted.items) {
+    if (item.ok && item.result !== undefined) {
+      for (const w of inactiveFeatureWarningsFor(item.result.inactiveCfgCandidates, item.result.unverifiedReason)) {
+        warningSet.add(w);
+      }
+    }
+  }
+
+  return buildBatchCallersOutcome({
+    items: budgeted.items,
+    workspaceRoot,
+    started,
+    processStartMs,
+    warnings: [...warningSet],
+    truncated: budgeted.truncated,
+    omittedCount: budgeted.omittedCount,
+  });
 }
 
 function mapDaemonCallersItem(
@@ -346,6 +319,20 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
       "--max-callers must be a positive integer",
     );
   }
+  if (opts.budget !== undefined && (!Number.isInteger(opts.budget) || opts.budget < 0)) {
+    return failure(
+      fallbackWorkspaceRoot,
+      started,
+      opts.processStartMs,
+      "usage",
+      "--budget must be a non-negative integer",
+    );
+  }
+  const effectiveBudget =
+    opts.budget !== undefined && Number.isInteger(opts.budget) && opts.budget >= 0
+      ? opts.budget
+      : DEFAULT_CALLERS_BUDGET;
+  const budgetSpecified = opts.budgetSpecified ?? opts.budget !== undefined;
   if (opts.context !== undefined) {
     if (!opts.usages) {
       return failure(
@@ -393,7 +380,11 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
   if (targets.length === 1) {
     const rawTarget = targets[0];
     const classified = classifyTargetInput(rawTarget, targetFileExists);
-    if (classified.kind === "bare-symbol" && parseRustImplSpec(classified.symbolSpec) !== undefined) {
+    if (
+      classified.kind === "bare-symbol" &&
+      parseRustImplSpec(classified.symbolSpec) !== undefined &&
+      parseRustTraitImplMemberSpec(classified.symbolSpec) === undefined
+    ) {
       return failure(
         fallbackWorkspaceRoot,
         started,
@@ -443,7 +434,12 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
           `no callers extractor handles ${path.extname(targetFile) || "this file type"}`,
         );
       }
-      if (parsed.kind === "symbol" && languageId === "rust" && parseRustImplSpec(parsed.symbolSpec) !== undefined) {
+      if (
+        parsed.kind === "symbol" &&
+        languageId === "rust" &&
+        parseRustImplSpec(parsed.symbolSpec) !== undefined &&
+        parseRustTraitImplMemberSpec(parsed.symbolSpec) === undefined
+      ) {
         return failure(
           workspaceRoot,
           started,
@@ -473,6 +469,7 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
         ...(opts.context !== undefined ? { context: opts.context } : {}),
         reach: opts.reach,
         maxCallers: opts.maxCallers ?? DEFAULT_MAX_CALLERS,
+        budget: effectiveBudget,
         noTests: opts.noTests === true,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
@@ -486,6 +483,7 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
         ...(opts.context !== undefined ? { context: opts.context } : {}),
         reach: opts.reach,
         maxCallers: opts.maxCallers ?? DEFAULT_MAX_CALLERS,
+        budget: effectiveBudget,
         noTests: opts.noTests === true,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
@@ -550,7 +548,7 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
       }
       if (outcome.status === "ambiguous") {
         const candidates: AmbiguousCandidate[] = Array.isArray(outcome.candidates) ? outcome.candidates : [];
-        const summary = formatCandidateSummary(candidates, ambiguousSummaryMaxBytes(undefined));
+        const summary = formatCandidateSummary(candidates, ambiguousSummaryMaxBytes(effectiveBudget));
         const msg = summary ? `${outcome.message} (${summary})` : outcome.message;
         return failure(
           workspaceRoot,
@@ -573,7 +571,10 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
         );
       }
 
-      const result = outcome.result;
+      const result =
+        effectiveBudget > 0
+          ? applyCallersBudget(outcome.result, workspaceRoot, effectiveBudget, { budgetSpecified })
+          : outcome.result;
       const resolvedFile = targetFile ?? result.file;
       const resolvedLang = languageId ?? result.languageId;
       const resolvedProjectRoot =
@@ -657,7 +658,11 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
   for (let i = 0; i < targets.length; i++) {
     const rawTarget = targets[i];
     const classified = classifyTargetInput(rawTarget, targetFileExists);
-    if (classified.kind === "bare-symbol" && parseRustImplSpec(classified.symbolSpec) !== undefined) {
+    if (
+      classified.kind === "bare-symbol" &&
+      parseRustImplSpec(classified.symbolSpec) !== undefined &&
+      parseRustTraitImplMemberSpec(classified.symbolSpec) === undefined
+    ) {
       slots[i] = {
         target: rawTarget,
         ok: false,
@@ -716,7 +721,12 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
       };
       continue;
     }
-    if (parsed.kind === "symbol" && languageId === "rust" && parseRustImplSpec(parsed.symbolSpec) !== undefined) {
+    if (
+      parsed.kind === "symbol" &&
+      languageId === "rust" &&
+      parseRustImplSpec(parsed.symbolSpec) !== undefined &&
+      parseRustTraitImplMemberSpec(parsed.symbolSpec) === undefined
+    ) {
       slots[i] = {
         target: rawTarget,
         ok: false,
@@ -746,11 +756,19 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
   }
 
   if (daemonPayloads.length === 0) {
-    return buildBatchCallersOutcome({
+    const budgeted = applyBatchCallersBudget({
       items: slots,
+      budget: effectiveBudget,
+      workspaceRoot,
+      budgetSpecified,
+    });
+    return buildBatchCallersOutcome({
+      items: budgeted.items,
       workspaceRoot,
       started,
       processStartMs: opts.processStartMs,
+      truncated: budgeted.truncated,
+      omittedCount: budgeted.omittedCount,
     });
   }
 
@@ -780,6 +798,7 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
         ...(opts.context !== undefined ? { context: opts.context } : {}),
         reach: opts.reach,
         maxCallers: opts.maxCallers ?? DEFAULT_MAX_CALLERS,
+        budget: effectiveBudget,
         noTests: opts.noTests === true,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
@@ -828,11 +847,17 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
       }
     }
     if (ambiguousEntries.length > 0) {
-      const perItemSummaryMaxBytes = ambiguousSummaryMaxBytes(undefined, ambiguousEntries.length, {
+      const maxTotalBytes =
+        effectiveBudget > 0
+          ? !budgetSpecified || effectiveBudget <= DEFAULT_CALLERS_BUDGET
+            ? Math.min(effectiveBudget * 4, AMBIGUOUS_BATCH_SHELL_SAFE_BYTES)
+            : effectiveBudget * 4
+          : undefined;
+      const perItemSummaryMaxBytes = ambiguousSummaryMaxBytes(effectiveBudget, ambiguousEntries.length, {
         okCount,
         totalItems: slots.length,
         overheadBytes,
-        maxTotalBytes: AMBIGUOUS_BATCH_SHELL_SAFE_BYTES,
+        ...(maxTotalBytes !== undefined ? { maxTotalBytes } : {}),
       });
       for (const entry of ambiguousEntries) {
         slots[entry.index] = mapDaemonCallersItem(entry.itemReply, entry.targetRaw, perItemSummaryMaxBytes);
@@ -864,20 +889,14 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
         }
       }
     }
-    for (const item of slots) {
-      if (item.ok && item.result !== undefined) {
-        for (const w of inactiveFeatureWarningsFor(item.result.inactiveCfgCandidates, item.result.unverifiedReason)) {
-          warningSet.add(w);
-        }
-      }
-    }
-
-    return buildBatchCallersOutcome({
+    return finalizeBatchCallersOutcome({
       items: slots,
       workspaceRoot,
       started,
       processStartMs: opts.processStartMs,
-      warnings: [...warningSet],
+      effectiveBudget,
+      budgetSpecified,
+      baseWarnings: [...warningSet],
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

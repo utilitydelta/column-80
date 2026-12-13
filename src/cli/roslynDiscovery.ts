@@ -69,12 +69,15 @@ const CS_SKIP_DIRS = new Set([
   "obj",
   ".git",
   "node_modules",
-  // Avoid auto-crawling embedded test-fixture projects when scanning downward
-  // from a workspace root (explicit `--root` inside a fixture still detects
-  // its own depth-0 manifest directly).
+  // Avoid auto-crawling embedded test-fixture or scratch/spike projects when
+  // scanning downward from a workspace root (explicit `--root` inside them
+  // still detects its own depth-0 manifest directly).
   "fixtures",
   "__fixtures__",
   "testdata",
+  "spikes",
+  "scratch",
+  "sessions",
 ]);
 const CSHARP_EXT_PREFIX = "ms-dotnettools.csharp-";
 // VS Code target-platform suffixes appended to stable release folders must be

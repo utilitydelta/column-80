@@ -43,7 +43,7 @@ import {
 import { canonicalRoot, runtimeDir } from "./paths";
 import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
 import { shapeWithExtractor } from "./shapeCore";
-import { callersWithExtractor, type CallersOutcomeData, type CallersParams } from "./callersCore";
+import { callersWithExtractor, type CallersExtractor, type CallersOutcomeData, type CallersParams } from "./callersCore";
 import { refsWithExtractor, type RefsExtractor, type RefsOutcomeData, type RefsParams } from "./refsCore";
 import {
   canonicalCursorKey,
@@ -321,10 +321,17 @@ class StdioHandle implements WarmExtractor {
     const effectiveProjectRoot = params.projectRoot ?? this.projectRoot;
     let customResolve: ((name: string) => Promise<ReturnType<typeof disambiguateCandidatesByFile>>) | undefined;
     if (this.languageId === "rust" && typeof this.ex.workspaceSymbols === "function") {
-      customResolve = (name: string) => resolveRustTypeByName(this.ex as WorkspaceSymbolCapable, name, params.targetFile);
+      customResolve = (name: string) =>
+        resolveRustTypeByName(this.ex as WorkspaceSymbolCapable, name, params.targetFile, params.workspaceRoot);
     } else if (this.languageId === "go" && typeof this.ex.workspaceSymbols === "function") {
       customResolve = (name: string) =>
-        resolveGoTypeByName(this.ex as WorkspaceSymbolCapable, name, params.targetFile, effectiveProjectRoot);
+        resolveGoTypeByName(
+          this.ex as WorkspaceSymbolCapable,
+          name,
+          params.targetFile,
+          effectiveProjectRoot,
+          params.workspaceRoot,
+        );
     } else if (this.languageId === "csharp" && typeof this.ex.workspaceSymbols === "function") {
       customResolve = (name: string) =>
         resolveCSharpTypeByName(this.ex as WorkspaceSymbolCapable, name, params.targetFile, effectiveProjectRoot);
@@ -530,7 +537,67 @@ class StdioHandle implements WarmExtractor {
   async qualifyImport(cursor: SourceCursor): Promise<QualifyEdit | undefined> {
     return this.ex.qualifyImport !== undefined ? await this.ex.qualifyImport(cursor) : undefined;
   }
+  private async verifyRustLinked(cursor: SourceCursor): Promise<boolean> {
+    try {
+      if ((await this.ex.definition(cursor)) !== undefined) {
+        return true;
+      }
+    } catch {
+      // fall through to hover check
+    }
+    const raw = this.ex as unknown as {
+      request?: (method: string, reqParams: unknown) => Promise<unknown>;
+    };
+    if (typeof raw.request === "function") {
+      try {
+        const hoverReply = await raw.request.call(this.ex, "textDocument/hover", {
+          textDocument: { uri: cursor.uri },
+          position: { line: cursor.line, character: cursor.character },
+        });
+        // Real rust-analyzer returns `Hover` (object with `contents`) on linked
+        // files and `null` on unlinked files; an array reply indicates a stub
+        // server that does not implement `textDocument/hover`.
+        if (Array.isArray(hoverReply)) {
+          return true;
+        }
+        if (
+          hoverReply !== null &&
+          typeof hoverReply === "object" &&
+          (hoverReply as { contents?: unknown }).contents !== undefined &&
+          (hoverReply as { contents?: unknown }).contents !== null
+        ) {
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    }
+    try {
+      if ((await this.ex.hoverSurface(cursor)) !== undefined) {
+        return true;
+      }
+    } catch {
+      // unlinked or server error
+    }
+    return false;
+  }
   async callers(params: CallersParams): Promise<CallersOutcomeData> {
+    if (this.languageId === "rust") {
+      const callersExtractor: CallersExtractor = {
+        documentSymbols: (uri) => this.ex.documentSymbols(uri),
+        ensureOpen: (uri, text) => this.ex.ensureOpen(uri, text),
+        supportsCallHierarchy: () => this.ex.supportsCallHierarchy(),
+        prepareCallHierarchy: (cursor) => this.ex.prepareCallHierarchy(cursor),
+        incomingCalls: (item) => this.ex.incomingCalls(item),
+        ...(this.ex.references !== undefined
+          ? { references: (cursor, query) => this.ex.references!(cursor, query) }
+          : {}),
+        definition: (cursor) => this.ex.definition(cursor),
+        verifyRustLinked: (cursor) => this.verifyRustLinked(cursor),
+      };
+      return await callersWithExtractor(callersExtractor, params);
+    }
     return await callersWithExtractor(this.ex, params);
   }
   async refs(params: RefsParams): Promise<RefsOutcomeData> {
@@ -543,6 +610,8 @@ class StdioHandle implements WarmExtractor {
       request?: (method: string, reqParams: unknown) => Promise<unknown>;
       ready?: (uri: string) => Promise<void>;
     };
+    const rustVerify =
+      this.languageId === "rust" ? { verifyRustLinked: (cursor: SourceCursor) => this.verifyRustLinked(cursor) } : {};
     const refsExtractor: RefsExtractor =
       typeof raw.request === "function"
         ? {
@@ -550,6 +619,7 @@ class StdioHandle implements WarmExtractor {
             ensureOpen: (uri, text) => this.ex.ensureOpen(uri, text),
             definition: (cursor) => this.ex.definition(cursor),
             isAlive: () => this.ex.isAlive(),
+            ...rustVerify,
             references: async (cursor, query) => {
               if (this.languageId === "python" && typeof raw.ready === "function") {
                 await raw.ready.call(this.ex, cursor.uri);
@@ -567,7 +637,18 @@ class StdioHandle implements WarmExtractor {
               return toReferenceLocations(reply, query?.maxResults);
             },
           }
-        : this.ex;
+        : this.languageId === "rust"
+          ? {
+              documentSymbols: (uri) => this.ex.documentSymbols(uri),
+              ensureOpen: (uri, text) => this.ex.ensureOpen(uri, text),
+              definition: (cursor) => this.ex.definition(cursor),
+              isAlive: () => this.ex.isAlive(),
+              ...(this.ex.references !== undefined
+                ? { references: (cursor, query) => this.ex.references!(cursor, query) }
+                : {}),
+              ...rustVerify,
+            }
+          : this.ex;
     return await refsWithExtractor(refsExtractor, params);
   }
   async dispose(): Promise<void> {
@@ -683,7 +764,7 @@ export function rustProjectRoot(startDir: string): string | undefined {
     const text = readIfExists(manifest);
     if (text !== undefined) {
       nearest = nearest ?? dir;
-      if (/^\s*\[workspace\]/m.test(text)) {
+      if (cargoTomlTextHasWorkspaceSection(text)) {
         workspace = dir;
       }
     }
@@ -795,19 +876,536 @@ export const SKIP_DIRS = new Set([
   "build",
   "coverage",
   ".next",
-  // Avoid auto-crawling embedded test-fixture projects when scanning downward
-  // from a workspace root (explicit `--root` inside a fixture still detects
-  // its own root manifest directly).
+  // Avoid auto-crawling embedded test-fixture or scratch/spike projects when
+  // scanning downward from a workspace root (explicit `--root` inside them
+  // still detects its own root manifest directly).
   "fixtures",
   "__fixtures__",
   "testdata",
+  "spikes",
+  "scratch",
+  "sessions",
 ]);
 
+/** Maximum number of downward auto-discovered Rust roots admitted per repo root. */
+export const MAX_AUTO_RUST_ROOTS = 4;
+
+/** Strip TOML `#` comments outside quotes while skipping multi-line `"""` and
+ *  `'''` string interiors so comments and package descriptions never masquerade
+ *  as `[workspace]` headers or dependency `path =` entries. */
+function stripCargoTomlLogicalLines(text: string): string[] {
+  const rawLines = text.split(/\r?\n/);
+  const out: string[] = [];
+  let multiDelim: '"""' | "'''" | null = null;
+
+  for (const raw of rawLines) {
+    let buf = "";
+    let i = 0;
+    let quote: '"' | "'" | null = null;
+    while (i < raw.length) {
+      if (multiDelim !== null) {
+        if (multiDelim === '"""' && raw[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (raw.slice(i, i + 3) === multiDelim) {
+          // Per TOML 1.0, up to 2 extra delimiter quotes immediately before the
+          // closing triple-quote belong to the string body (`"""1""""`, `"""1"""""`).
+          const delimCh = multiDelim[0];
+          let qCount = 3;
+          while (qCount < 5 && raw[i + qCount] === delimCh) {
+            qCount += 1;
+          }
+          multiDelim = null;
+          buf += '""';
+          i += qCount;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      const ch = raw[i];
+      if (quote !== null) {
+        buf += ch;
+        if (quote === '"' && ch === "\\" && i + 1 < raw.length) {
+          buf += raw[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === quote) {
+          quote = null;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === "#") {
+        break;
+      }
+      const tri = raw.slice(i, i + 3);
+      if (tri === '"""' || tri === "'''") {
+        multiDelim = tri;
+        i += 3;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        buf += ch;
+        i += 1;
+        continue;
+      }
+      buf += ch;
+      i += 1;
+    }
+    out.push(buf.trim());
+  }
+  return out;
+}
+
+function parseTomlTableHeader(trimmed: string): string[] | undefined {
+  if (trimmed.startsWith("[[") && trimmed.endsWith("]]")) {
+    return [];
+  }
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) {
+    return undefined;
+  }
+  const inner = trimmed.slice(1, -1);
+  const segs: string[] = [];
+  let cur = "";
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      let seg = "";
+      while (i < inner.length && inner[i] !== q) {
+        if (q === '"' && inner[i] === "\\" && i + 1 < inner.length) {
+          seg += inner[i + 1];
+          i += 2;
+          continue;
+        }
+        seg += inner[i];
+        i += 1;
+      }
+      i += 1;
+      cur += seg;
+      continue;
+    }
+    if (ch === ".") {
+      segs.push(cur.trim());
+      cur = "";
+      i += 1;
+      continue;
+    }
+    cur += ch;
+    i += 1;
+  }
+  const last = cur.trim();
+  if (last.length > 0 || segs.length > 0) {
+    segs.push(last);
+  }
+  return segs;
+}
+
+function parseTomlKeySegments(lhs: string): string[] {
+  const segs: string[] = [];
+  let cur = "";
+  let i = 0;
+  while (i < lhs.length) {
+    const ch = lhs[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      let seg = "";
+      while (i < lhs.length && lhs[i] !== q) {
+        if (q === '"' && lhs[i] === "\\" && i + 1 < lhs.length) {
+          seg += lhs[i + 1];
+          i += 2;
+          continue;
+        }
+        seg += lhs[i];
+        i += 1;
+      }
+      i += 1;
+      cur += seg;
+      continue;
+    }
+    if (ch === ".") {
+      segs.push(cur.trim());
+      cur = "";
+      i += 1;
+      continue;
+    }
+    cur += ch;
+    i += 1;
+  }
+  const last = cur.trim();
+  if (last.length > 0) {
+    segs.push(last);
+  }
+  return segs;
+}
+
+function findTopLevelEquals(line: string): number {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote !== null) {
+      if (quote === '"' && ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "=") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function advanceTomlNestingDepth(
+  chunk: string,
+  depth: { braceDepth: number; bracketDepth: number },
+): void {
+  let i = 0;
+  while (i < chunk.length) {
+    const ch = chunk[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < chunk.length && chunk[i] !== q) {
+        if (q === '"' && chunk[i] === "\\" && i + 1 < chunk.length) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+      }
+      if (i < chunk.length) {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "{") {
+      depth.braceDepth += 1;
+    } else if (ch === "}") {
+      depth.braceDepth = Math.max(0, depth.braceDepth - 1);
+    } else if (ch === "[") {
+      depth.bracketDepth += 1;
+    } else if (ch === "]") {
+      depth.bracketDepth = Math.max(0, depth.bracketDepth - 1);
+    }
+    i += 1;
+  }
+}
+
+type TomlValueFrame =
+  | { kind: "array" }
+  | { kind: "table"; baseSegs: readonly string[] | null; currentKeySegs: string[] | null; expectKey: boolean };
+
+function isCargoDepSectionName(name: string): boolean {
+  return name === "dependencies" || name === "dev-dependencies" || name === "build-dependencies";
+}
+
+function isCargoDepEntrySegs(segs: readonly string[]): boolean {
+  return (
+    (segs.length === 2 && isCargoDepSectionName(segs[0])) ||
+    (segs.length === 4 && segs[0] === "target" && isCargoDepSectionName(segs[2])) ||
+    (segs.length === 3 && segs[0] === "patch") ||
+    (segs.length === 2 && segs[0] === "replace")
+  );
+}
+
+function isCargoPathDepKeySegs(segs: readonly string[]): boolean {
+  return segs.length >= 3 && segs[segs.length - 1] === "path" && isCargoDepEntrySegs(segs.slice(0, -1));
+}
+
+/** Advance TOML value nesting (`{...}` inline tables and `[...]` arrays) across
+ *  logical lines, resolving inline-table key paths against `baseSegs` so valid
+ *  Cargo dependency maps (`dependencies = { dep = { path = ... } }`, `[patch]`,
+ *  `[target.<cfg>]`, `replace = { ... }`) are detected while `[package.metadata.*]`
+ *  and array-of-table elements are ignored. */
+function scanTomlValueChunk(
+  chunk: string,
+  frames: TomlValueFrame[],
+  topValueBaseSegs: readonly string[] | null,
+): boolean {
+  let pendingTopBase = topValueBaseSegs;
+  let i = 0;
+  while (i < chunk.length) {
+    const ch = chunk[i];
+    if (ch === " " || ch === "\t") {
+      i += 1;
+      continue;
+    }
+    const top = frames.length > 0 ? frames[frames.length - 1] : undefined;
+    if (top !== undefined && top.kind === "table" && top.expectKey) {
+      if (ch === "}") {
+        frames.pop();
+        i += 1;
+        continue;
+      }
+      const keySegs: string[] = [];
+      let seg = "";
+      let hasSeg = false;
+      while (i < chunk.length) {
+        const c = chunk[i];
+        if (c === "=" || c === "}" || c === "," || c === "{" || c === "[") {
+          break;
+        }
+        if (c === '"' || c === "'") {
+          const q = c;
+          i += 1;
+          let quoted = "";
+          while (i < chunk.length && chunk[i] !== q) {
+            if (q === '"' && chunk[i] === "\\" && i + 1 < chunk.length) {
+              quoted += chunk[i + 1];
+              i += 2;
+              continue;
+            }
+            quoted += chunk[i];
+            i += 1;
+          }
+          if (i < chunk.length) {
+            i += 1;
+          }
+          seg += quoted;
+          hasSeg = true;
+          continue;
+        }
+        if (c === ".") {
+          keySegs.push(seg.trim());
+          seg = "";
+          hasSeg = false;
+          i += 1;
+          continue;
+        }
+        if (c !== " " && c !== "\t") {
+          hasSeg = true;
+        }
+        seg += c;
+        i += 1;
+      }
+      if (hasSeg || keySegs.length > 0) {
+        keySegs.push(seg.trim());
+      }
+      if (chunk[i] === "=") {
+        i += 1;
+        top.expectKey = false;
+        if (top.baseSegs !== null && keySegs.length > 0) {
+          const full = [...top.baseSegs, ...keySegs];
+          if (isCargoPathDepKeySegs(full)) {
+            return true;
+          }
+          top.currentKeySegs = full;
+        } else {
+          top.currentKeySegs = null;
+        }
+      } else {
+        top.expectKey = false;
+        top.currentKeySegs = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < chunk.length && chunk[i] !== q) {
+        if (q === '"' && chunk[i] === "\\" && i + 1 < chunk.length) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+      }
+      if (i < chunk.length) {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "{") {
+      let childBase: readonly string[] | null = null;
+      if (top === undefined) {
+        childBase = pendingTopBase;
+        pendingTopBase = null;
+      } else if (top.kind === "table") {
+        childBase = top.currentKeySegs;
+        top.currentKeySegs = null;
+      }
+      frames.push({ kind: "table", baseSegs: childBase, currentKeySegs: null, expectKey: true });
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      if (top !== undefined && top.kind === "table") {
+        frames.pop();
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      if (top !== undefined && top.kind === "table") {
+        top.currentKeySegs = null;
+      }
+      frames.push({ kind: "array" });
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      if (top !== undefined && top.kind === "array") {
+        frames.pop();
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === ",") {
+      if (top !== undefined && top.kind === "table") {
+        top.expectKey = true;
+        top.currentKeySegs = null;
+      }
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+function cargoTomlTextHasWorkspaceSection(text: string): boolean {
+  let atRoot = true;
+  const depth = { braceDepth: 0, bracketDepth: 0 };
+  for (const line of stripCargoTomlLogicalLines(text)) {
+    if (line.length === 0) {
+      continue;
+    }
+    if (depth.braceDepth > 0 || depth.bracketDepth > 0) {
+      advanceTomlNestingDepth(line, depth);
+      continue;
+    }
+    const segs = parseTomlTableHeader(line);
+    if (segs !== undefined) {
+      atRoot = false;
+      if (segs.length >= 1 && segs[0] === "workspace") {
+        return true;
+      }
+      continue;
+    }
+    const eq = findTopLevelEquals(line);
+    if (eq > 0) {
+      if (atRoot && parseTomlKeySegments(line.slice(0, eq))[0] === "workspace") {
+        return true;
+      }
+      advanceTomlNestingDepth(line.slice(eq + 1), depth);
+    } else {
+      advanceTomlNestingDepth(line, depth);
+    }
+  }
+  return false;
+}
+
+function cargoTomlHasWorkspaceSection(manifestDir: string): boolean {
+  const text = readIfExists(path.join(manifestDir, "Cargo.toml"));
+  return text !== undefined && cargoTomlTextHasWorkspaceSection(text);
+}
+
+/** Return true ONLY when `projectRoot/Cargo.toml` declares `[workspace]` or
+ *  a `path =` dependency entry (inline table, nested inline-table map, dotted
+ *  key, or subtable across `dependencies`, `dev-dependencies`, `build-dependencies`,
+ *  `target.<cfg>.*`, `patch.<source>`, and `replace`), never mistaking `[[bin]]`,
+ *  `[lib]`, `[package.metadata.*]` nested arrays, comments, or multiline strings
+ *  for deps or `[workspace]`. */
+export function cargoManifestNeedsUnlockedMetadata(projectRoot: string): boolean {
+  const text = readIfExists(path.join(projectRoot, "Cargo.toml"));
+  if (text === undefined) {
+    return false;
+  }
+  let currentTableSegs: string[] = [];
+  const frames: TomlValueFrame[] = [];
+
+  for (const line of stripCargoTomlLogicalLines(text)) {
+    if (line.length === 0) {
+      continue;
+    }
+    if (frames.length > 0) {
+      if (scanTomlValueChunk(line, frames, null)) {
+        return true;
+      }
+      continue;
+    }
+    const headerSegs = parseTomlTableHeader(line);
+    if (headerSegs !== undefined) {
+      if (headerSegs[0] === "workspace") {
+        return true;
+      }
+      currentTableSegs = headerSegs.length > 0 ? headerSegs : ["__array__"];
+      continue;
+    }
+
+    const eq = findTopLevelEquals(line);
+    if (eq <= 0) {
+      if (scanTomlValueChunk(line, frames, null)) {
+        return true;
+      }
+      continue;
+    }
+    const keySegs = parseTomlKeySegments(line.slice(0, eq));
+    const fullSegs = [...currentTableSegs, ...keySegs];
+    if (fullSegs.length > 0 && fullSegs[0] === "workspace") {
+      return true;
+    }
+    if (isCargoPathDepKeySegs(fullSegs)) {
+      return true;
+    }
+    if (scanTomlValueChunk(line.slice(eq + 1), frames, fullSegs)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Build `rust-analyzer` `initializationOptions` for `projectRoot`: pass
+ *  `--locked` whenever `Cargo.lock` exists or the manifest is a standalone
+ *  lockless crate (no `[workspace]` and no `path =` dependencies) so `c80`
+ *  never mutates an existing `Cargo.lock` or creates one in untouched crates. */
+export function rustAnalyzerInitOptionsFor(projectRoot: string): Record<string, unknown> {
+  const hasLockfile = fs.existsSync(path.join(projectRoot, "Cargo.lock"));
+  const needsUnlockedMetadata = !hasLockfile && cargoManifestNeedsUnlockedMetadata(projectRoot);
+  if (hasLockfile || !needsUnlockedMetadata) {
+    return {
+      cargo: {
+        buildScripts: { enable: true },
+        targetDir: true,
+        extraArgs: ["--locked"],
+        metadataExtraArgs: ["--locked"],
+      },
+      check: { extraArgs: ["--locked"] },
+      checkOnSave: false,
+      procMacro: { enable: true },
+    };
+  }
+  return {
+    cargo: {
+      buildScripts: { enable: true },
+      targetDir: true,
+    },
+    checkOnSave: false,
+    procMacro: { enable: true },
+  };
+}
+
 /** A cheap manifest scan for `c80 warm` with no `--lang`: the nearest project
- *  at/above the root plus a bounded (depth 2) scan BELOW it, so a monorepo whose
- *  tsconfigs live in packages does not warm nothing. Deliberately shallow and
- *  capped: warm is best effort, and `status`/queries key exact roots. */
+ *  at/above the root plus a bounded deterministic BFS (depth 1 before depth 2)
+ *  below it. Downward Rust auto-discovery skips lockless crates, prioritizes
+ *  workspace/depth tiers, skips unrelated depth-2 standalone crates when a root
+ *  or depth-1 Rust root exists, and caps at `MAX_AUTO_RUST_ROOTS`. */
 export function languagesAtRoot(repoRoot: string): Array<{ projectRoot: string; languageId: LanguageId }> {
+  const canonRepoRoot = canonicalRoot(repoRoot);
   const out: Array<{ projectRoot: string; languageId: LanguageId }> = [];
   const seen = new Set<string>();
   const add = (root: string, languageId: LanguageId) => {
@@ -822,9 +1420,10 @@ export function languagesAtRoot(repoRoot: string): Array<{ projectRoot: string; 
     }
   };
 
-  const rust = rustProjectRoot(repoRoot);
-  if (rust !== undefined) {
-    add(rust, "rust");
+  const rustRaw = rustProjectRoot(repoRoot);
+  const rootRust = rustRaw !== undefined ? canonicalRoot(rustRaw) : undefined;
+  if (rootRust !== undefined) {
+    add(rootRust, "rust");
   }
   const ts = nearestNamed(repoRoot, ["tsconfig.json", "jsconfig.json"]);
   if (ts !== undefined) {
@@ -843,43 +1442,125 @@ export function languagesAtRoot(repoRoot: string): Array<{ projectRoot: string; 
     add(cs.projectRoot, "csharp");
   }
 
-  const walkDown = (dir: string, depth: number): void => {
-    if (depth > 2 || out.length >= 12) {
+  interface DownwardRustCandidate {
+    root: string;
+    depth: number;
+    isWorkspace: boolean;
+  }
+  const rustCandidates = new Map<string, DownwardRustCandidate>();
+  const downwardNonRust: Array<{ projectRoot: string; languageId: LanguageId }> = [];
+  const seenNonRust = new Set<string>(seen);
+  const addDownwardNonRust = (root: string, languageId: LanguageId): void => {
+    if (downwardNonRust.length >= 12) {
       return;
     }
+    const canonical = canonicalRoot(root);
+    const key = `${languageId}\u0000${canonical}`;
+    if (!seenNonRust.has(key)) {
+      seenNonRust.add(key);
+      downwardNonRust.push({ projectRoot: canonical, languageId });
+    }
+  };
+
+  // Deterministic BFS across depth 1 then depth 2 below `repoRoot`.
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: canonRepoRoot, depth: 0 }];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const childDepth = current.depth + 1;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
     } catch {
-      return;
+      continue;
     }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
     for (const entry of entries) {
-      if (out.length >= 12) {
-        return;
-      }
       if (!entry.isDirectory() || SKIP_DIRS.has(entry.name.toLowerCase()) || entry.name.startsWith(".")) {
         continue;
       }
-      const child = path.join(dir, entry.name);
+      const child = path.join(current.dir, entry.name);
       if (fs.existsSync(path.join(child, "tsconfig.json")) || fs.existsSync(path.join(child, "jsconfig.json"))) {
-        add(child, "typescript");
+        addDownwardNonRust(child, "typescript");
       }
       if (fs.existsSync(path.join(child, "Cargo.toml"))) {
-        add(rustProjectRoot(child) ?? child, "rust");
+        const resolved = canonicalRoot(rustProjectRoot(child) ?? child);
+        if (
+          resolved !== canonRepoRoot &&
+          resolved !== rootRust &&
+          fs.existsSync(path.join(resolved, "Cargo.lock"))
+        ) {
+          let effectiveDepth = childDepth;
+          if (isSameOrInsidePath(resolved, canonRepoRoot)) {
+            const rel = path.relative(canonRepoRoot, resolved);
+            const segCount = rel.split(path.sep).filter(Boolean).length;
+            if (segCount >= 1) {
+              effectiveDepth = Math.min(2, segCount);
+            }
+          }
+          const existing = rustCandidates.get(resolved);
+          if (existing === undefined) {
+            rustCandidates.set(resolved, {
+              root: resolved,
+              depth: effectiveDepth,
+              isWorkspace: cargoTomlHasWorkspaceSection(resolved),
+            });
+          } else if (effectiveDepth < existing.depth) {
+            existing.depth = effectiveDepth;
+          }
+        }
       }
       if (fs.existsSync(path.join(child, "go.mod"))) {
-        add(child, "go");
+        addDownwardNonRust(child, "go");
       }
-      if (["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"].some((n) => fs.existsSync(path.join(child, n)))) {
-        add(child, "python");
+      if (
+        ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"].some((n) =>
+          fs.existsSync(path.join(child, n)),
+        )
+      ) {
+        addDownwardNonRust(child, "python");
       }
       if (hasCSharpManifestInDir(child)) {
-        add(discoverCSharpWorkspace(child, repoRoot)?.projectRoot ?? child, "csharp");
+        addDownwardNonRust(discoverCSharpWorkspace(child, repoRoot)?.projectRoot ?? child, "csharp");
       }
-      walkDown(child, depth + 1);
+      if (childDepth < 2) {
+        queue.push({ dir: child, depth: childDepth });
+      }
     }
-  };
-  walkDown(repoRoot, 0);
+  }
+
+  const cmpRoot = (a: DownwardRustCandidate, b: DownwardRustCandidate): number =>
+    a.root < b.root ? -1 : a.root > b.root ? 1 : 0;
+  const tier1: DownwardRustCandidate[] = [];
+  const tier2: DownwardRustCandidate[] = [];
+  const tier3: DownwardRustCandidate[] = [];
+  const tier4: DownwardRustCandidate[] = [];
+  for (const cand of rustCandidates.values()) {
+    if (cand.depth === 1 && cand.isWorkspace) {
+      tier1.push(cand);
+    } else if (cand.depth === 1) {
+      tier2.push(cand);
+    } else if (cand.isWorkspace) {
+      tier3.push(cand);
+    } else {
+      tier4.push(cand);
+    }
+  }
+  tier1.sort(cmpRoot);
+  tier2.sort(cmpRoot);
+  tier3.sort(cmpRoot);
+  tier4.sort(cmpRoot);
+
+  const skipDepth2Standalone = rootRust !== undefined || tier1.length > 0 || tier2.length > 0;
+  const orderedRust = skipDepth2Standalone
+    ? [...tier1, ...tier2, ...tier3]
+    : [...tier1, ...tier2, ...tier3, ...tier4];
+  for (const cand of orderedRust.slice(0, MAX_AUTO_RUST_ROOTS)) {
+    add(cand.root, "rust");
+  }
+  for (const entry of downwardNonRust) {
+    add(entry.projectRoot, entry.languageId);
+  }
   return out;
 }
 
@@ -968,6 +1649,7 @@ export function discoverWorkspaceLanguages(
     } catch {
       return;
     }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
       if (byKey.size >= 16) {
         return;
@@ -1126,7 +1808,10 @@ export class ProjectPool {
         // `workspace_and_dependencies` in initializationOptions drops workspace
         // crates on modern rust-analyzer. `addressing.ts` queries `name` first
         // (workspace) and falls back to `${name}*` (dependencies) on a miss.
-        const ex = await RaLspExtractor.start({ workspaceRoot: projectRoot });
+        const ex = await RaLspExtractor.start({
+          workspaceRoot: projectRoot,
+          initializationOptions: rustAnalyzerInitOptionsFor(projectRoot),
+        });
         return new StdioHandle("rust", projectRoot, ex);
       }
       case "go": {

@@ -82,10 +82,11 @@ c80 body ShardCore::admit_writes --lang rs --with-imports
 c80 body src/core/dataShape.ts::walkDataShape --with-imports --context 2 --raw
 c80 body src/attributes.rs::Attributes::insert
 c80 body "src/tape.rs::impl Tape" "src/tcp.rs::AsyncWrite for TcpStream<B>"
+c80 body "src/s3.rs::S3Downloader for Sidecar::list_objects"
 c80 body "impl Tape" --lang rs
 c80 body table/table.go::Table.Size
 c80 body Ledger.cs::Ledger.Fee
-c80 body src/lib.rs:42
+c80 body src/lib.rs:42 --max-lines 40
 c80 body src/lookup.rs::scan_entry_cells src/lookup.rs::Planner::cell_landed src/lookup.rs::Planner::steps --with-imports
 ```
 
@@ -94,8 +95,9 @@ Flags and guarantees:
 - **Bare-symbol targets & `--lang <id>`:** omit the file path (`c80 body collectUsageWindows`, `c80 body ShardCore::admit_writes --lang rs`, `c80 body "impl Tape" --lang rs`) to resolve uniquely across the workspace via `c80 find`. Whenever `>= 2` workspace matches exist, `c80 body` refuses strictly with exit `2` (`ambiguous-symbol`) listing copy-pasteable `<file>::<sym>` candidates (never guessing silently).
 - **Callables, non-callables, and Rust `impl` blocks:** resolves functions, methods, constructors, properties, structs, enums, traits, interfaces, classes, records, type aliases, modules, top-level constants/variables, and Rust `impl` blocks.
 - **Rust `impl`-block addressing & generic tolerance:** address inherent and trait `impl` blocks directly via `"<file>::impl Type"`, `"<file>::impl<'a> Type<'a>"`, `"<file>::impl Trait for Type"`, `"<file>::Trait for Type"`, bare workspace `"impl Type"` / `"Trait for Type"` with `--lang rs`, or `<file>:<impl-line>` from `c80 outline`. Non-`impl` Rust targets tolerate generic/lifetime arguments (e.g. `<file>::ResponseHead<'a>` resolves `struct ResponseHead<'a>`). Bare `<file>::Type` continues returning the `struct`/`enum` (with same-file `relatedImpls` hints), while duplicate `impl` blocks refuse honestly with `ambiguous-symbol`.
+- **Rust trait vs trait-impl method disambiguation:** `<file>::TraitName::method` prioritizes `trait TraitName`'s own declaration ahead of same-file `impl TraitName for Type` blocks across `body`, `callers`, `refs`, and `pack`. Address a specific trait-impl method directly via `"<file>::Trait for Type::method"` or `"<file>::impl Trait for Type::method"` (including generic/lifetime impls or bare queries with `--lang rs`); bare `<file>::impl Type` and `<file>::Trait for Type` still return the full `impl` block in `c80 body`.
 - **Shell-safe `2200`-token default + `--budget 0` unlimited:** `--budget <tokens>` defaults to `2200` tokens (`~8.8 KB`, `< 9.5 KB` / `< 10 KB` shell-safe ceiling; `--budget 0` = unlimited) and `--max-lines <n>` defaults to `0` (unlimited). Normal 100-180 line functions print unclipped while giant traits or multi-symbol batches truncate cleanly with `truncated: true`, `truncatedBy: "budget"`, and a clear `--budget 0` / `c80 outline --match` footer.
-- **Line-centered slicing for `<file>:<line>`:** when `<file>:<line>` lands deep inside an oversized function or `impl` block that truncates under `--budget` or `--max-lines`, `c80 body` centers a contiguous slice around the requested line (`startLine <= anchoredLine <= endLine`), keeps exact disk line numbers (and verbatim `--raw` code with zero injected comments), and prints a 1-line `... (lines omitted above; centered on L<n>, defined at L<m>)` preamble.
+- **Line-centered slicing for `<file>:<line>`:** when `<file>:<line>` lands deep inside an oversized function or `impl` block that truncates under `--budget` or `--max-lines`, `c80 body` centers a contiguous slice around the requested line (`startLine <= anchoredLine <= endLine`), keeps exact disk line numbers (and verbatim `--raw` code with zero injected comments), and prints a 1-line `... (lines omitted above; centered on L<n>, defined at L<m>)` preamble. Use `c80 body <file>:<line> --max-lines 40` to read a single match arm or narrow window inside a long handler without loading the whole function.
 - `--context <n>`: integer `0..20` (default `0`). When `> 0`, pads verbatim disk lines above and below the symbol span (and each Rust `#[cfg(...)]` `variants[]` arm independently, clamped to file bounds) and emits `symbolStartLine`/`symbolEndLine` so callers keep the exact declaration bounds inside the padded slice.
 - `--raw`: omits the `${ln} | ` line-number prefix in text mode so emitted code prints exact-whitespace disk lines ready to paste straight into `edit_file`.
 - **`--with-imports` + per-file batch deduplication:** attaches the file's top-of-file import/`use` slice (`imports`) in the same daemon round trip across all 5 languages (Rust `use`/`extern crate`, TS/JS `import`, Go `package` + `import`, Python `import`/`from`, C# `using`/`namespace`; capped at 120 lines; omitted when the file has no top-of-file imports). In batches with `>= 2` targets from the same canonical file, imports print once on the first resolved target and subsequent targets from that file emit `// imports for <relPath> shown above` with `importsDeduped: true` in JSON (avoiding repeated import bloat).
@@ -153,7 +155,7 @@ c80 shape table.Options --lang go
 
 What `c80 shape` returns without confirmation reads:
 
-- **`--root <dir>` and short `--lang` aliases:** `--root <dir>` resolves workspace queries from any working directory (matching `find`, `verify`, `outline`, `body`, `pack`, `callers`, `refs`, `stats`, `warm`, `status`, and `stop`). `--lang` accepts canonical IDs and case-insensitive short aliases: `rs` (`rust`), `ts` (`typescript`), `js` (`javascript`), `go`, `py` (`python`), and `cs` (`csharp`).
+- **`--root <dir>` workspace preference and short `--lang` aliases:** `--root <dir>` resolves workspace queries from any working directory (matching `find`, `verify`, `outline`, `body`, `pack`, `callers`, `refs`, `stats`, `warm`, `status`, and `stop`). On Rust and Go ambiguity, `c80 shape` prefers candidates inside `--root` ahead of external out-of-root path dependencies (bypassed when `--file` explicitly targets an external path; duplicate in-`--root` declarations still refuse `ambiguous-symbol`). `--lang` accepts canonical IDs and case-insensitive short aliases: `rs` (`rust`), `ts` (`typescript`), `js` (`javascript`), `go`, `py` (`python`), and `cs` (`csharp`).
 - **Exact location & import:** workspace-relative `definedIn:definedLine` in text headers (canonical absolute `definedIn` in `--json`), 1-based declaration line, and ready-to-paste `importLine` when resolvable (including C# `using <Namespace>;`).
 - **Shell-safe `2200`-token default, root-field priority, `--budget 0`, and cross-batch deduplication:** default `--budget` is `2200` tokens (`~8.8 KB`, strictly `< 9.5 KB` / `< 10 KB` shell-safe ceiling) for both single-type queries and multi-type batches (explicit positive `--budget <n>` overrides; `--budget 0` = unlimited). Under tight budgets, `shape` guarantees the queried root type's declaration and fields survive ahead of transitive nested types and overflow inherent methods, appending a concise `--budget 0` / `c80 outline <file> --match <re>` footer when truncated. Multi-type batches share one transitive deduplication set across the batch, rendering shared nested types once and emitting `// <TypeName> (shown above)` on subsequent hits.
 - **Rust visibility, `#[cfg]`, derives, and cross-module inherent `impl`s:** preserves `#[derive(...)]` across doc comments/`#[cfg(...)]`/`#[allow(...)]`, keeps exact method visibility (`pub`, `pub(crate)`, `pub(super)`, `pub(in ...)`, or private) and leading `#[cfg(...)]` attributes (such as `#[cfg(test)]`), deduplicates identical `#[cfg(...)]` method signatures, and merges same-crate cross-module inherent `impl` methods annotated with `// in <relPath>` (skipping trait impls).
@@ -169,11 +171,12 @@ Do not re-read a file whose type shape `c80 shape` already returned; pull specif
 Use `c80 callers` before changing a signature, deleting a helper, or tracing cross-module call sites. Accepts `<file>::<sym>`, `<file>:<line>`, or bare symbol names without a file path. When `c80 callers` succeeds cleanly, skip duplicate confirmation `rg`/`grep` calls.
 
 ```bash
-c80 callers <target...> [--lang <id>] [--no-tests] [--usages] [--context <n>] [--reach] [--max-callers <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+c80 callers <target...> [--lang <id>] [--no-tests] [--usages] [--context <n>] [--reach] [--max-callers <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
 c80 callers collectUsageWindows --usages
 c80 callers <file>:<line>
 c80 callers src/core/dataShape.ts::walkDataShape --json
 c80 callers src/lib.rs::Type::method --no-tests --usages --context 2
+c80 callers "src/s3.rs::S3Downloader for Sidecar::list_objects"
 c80 callers src/ops.ts::alphaOp src/ops.ts::betaOp --usages
 c80 callers table/table.go::OpenTable --usages --reach
 c80 callers model.py::Class.method --no-tests
@@ -183,6 +186,7 @@ c80 callers Ledger.cs::Ledger.Fee --no-tests --json
 Flags:
 
 - **Bare-symbol targets & `--lang <id>`:** pass a bare symbol name without a file path (e.g. `c80 callers collectUsageWindows --usages`, `c80 callers ShardCore::admit_writes --lang rs`) to resolve uniquely across the workspace. If `>= 2` matches exist, refuses exit `2` (`ambiguous-symbol`) with copy-pasteable `<file>::<sym>` candidates.
+- **Rust trait vs trait-impl method disambiguation:** `<file>::TraitName::method` prioritizes `trait TraitName`'s own declaration ahead of same-file `impl TraitName for Type` blocks; address a specific trait-impl method directly via `"<file>::Trait for Type::method"` or `"<file>::impl Trait for Type::method"` (including bare `--lang rs` queries).
 - **Multi-target batching:** passing two or more targets runs over one warm daemon sync, separates text sections with `---`, returns `{ batch: true, results }` in `--json`, exits `0` when at least one target resolves, and exits `2` only when every target fails or the daemon refuses.
 - **Bare top-level parity:** bare `<file>::<sym>` resolves a top-level free function ahead of nested methods with the same name (matching `c80 body` and `c80 refs`), while member-vs-member collisions still refuse `ambiguous-symbol`.
 - **Rust `pub use` barrel re-exports:** resolves targets addressed through Rust `pub use` / `pub(crate) use` / `pub(super) use` barrels (direct, grouped, aliased, re-exported modules, associated members, and chained multi-hop re-exports) to the canonical declaration, records `reexportedFrom` (`(re-exported from <relPath>:<line>)` in text), and preserves full `provenZero` and inactive `#[cfg(feature)]` honesty.
@@ -192,13 +196,16 @@ Flags:
 - `--context <n>`: lines of surrounding context before and after each `--usages` site (integer `0..20`, default `2`; refused with exit `2` `usage` without `--usages`).
 - `--reach`: opt-in direct workspace callee contracts (`reach[]` with `name`, `file`, `line`, `signature`). Off by default; zero callee definition hops run unless `--reach` is passed.
 - `--max-callers <n>`: caps incoming-call traversal (`truncated: true` if hit).
+- `--budget <tokens>`: shell-safe default is `2000` tokens (`~8 KB`, `<= 9,500 B` / `< 10 KB` ceiling; `--budget 0` = unlimited) across single-target and multi-target batch calls. Overflow drops trailing items whole in reverse priority (`reach` -> `usages` -> `inactiveCfgCandidates` -> `callers`) while keeping true workspace `blastCount`, setting `truncated: true`, and never emitting `provenZero: true`.
 - `--root <dir>`: explicit workspace root override.
 - `--wait-ready <ms>` / `--no-wait`: control cold-index wait behavior (default `45000` ms).
 - `--json`: returns the structured `CallersResult` (or `{ batch: true, results }`) envelope.
 
 Epistemic honesty:
 
-- `provenZero: true` is emitted **only** when `callHierarchyProvider` succeeded cleanly with 0 callers, 0 failed LSP requests, no truncation, no excluded test callers, and 0 inactive `#[cfg(feature)]` candidates.
+- `provenZero: true` is emitted **only** when `callHierarchyProvider` succeeded cleanly with 0 callers, 0 failed LSP requests, no truncation, no excluded test callers, 0 inactive `#[cfg(feature)]` candidates, and a linked workspace symbol (never on a Rust trait-impl method, detached/unlinked Rust file, or C# Roslyn).
+- **Rust trait-impl dispatch honesty (`rust-trait-impl-dispatch`):** when 0 direct callers exist on a method inside `impl Trait for Type`, `c80 callers` forces `provenZero: false` with `unverifiedReason` prefixed `rust-trait-impl-dispatch:` naming the trait and advising the trait-level query (`c80 callers <relPath>::<Trait>::<method>` or `c80 callers <Trait>::<method> --lang rs`), because generic `<T: Trait>` and `dyn Trait` calls dispatch through the trait. Inherent `impl Type` methods and `trait Trait` declarations keep `provenZero: true` when genuinely unused.
+- **Detached / unlinked Rust file honesty (`rust-detached-file`):** on a `.rs` file outside any loaded `Cargo.toml` workspace member or unlinked from the crate's `mod` graph, `c80 callers` exits `0` with `provenZero: false` and `unverifiedReason` prefixed `rust-detached-file:`.
 - **Inactive Rust `#[cfg(feature)]` detection:** in Cargo workspaces declaring optional non-default features, `c80 callers` scans `#[cfg(feature = "...")]` / `#[cfg_attr(...)]` blocks for call candidates invisible to default-feature `rust-analyzer`, surfaces them in `inactiveCfgCandidates[]` (with verbatim windows under `--usages`) plus a `--- inactive #[cfg(feature)] candidates ---` text section and a `meta.warnings[]` entry, and sets `provenZero: false` (naming the inactive feature(s) in `unverifiedReason`) whenever inactive candidates exist or the target definition itself is gated by an inactive `#[cfg(feature)]`.
 - When `--no-tests` excludes `>= 1` test callers and 0 production callers remain, `provenZero` is `false` with `unverifiedReason` naming the excluded test callers.
 - In C# (Roslyn), `callers` never emits `provenZero: true` (`provenZero: false` conservatively with `unverifiedReason` such as `roslyn-unverified-warm` or `roslyn-unrestored-project`) because Roslyn splits interface vs concrete call-hierarchy dispatch.
@@ -222,6 +229,7 @@ c80 refs Ledger.cs::Ledger.Fee --no-def
 Targets, flags, and guarantees:
 
 - **Bare-symbol targets & `--lang <id>`:** omit the file path (`c80 refs Options::BloomFalsePositive --lang go`) to resolve uniquely across the workspace; `>= 2` matches refuse strictly with exit `2` (`ambiguous-symbol`) and copy-pasteable `<file>::<sym>` candidates.
+- **Rust trait vs trait-impl method disambiguation:** `<file>::TraitName::method` prioritizes `trait TraitName`'s own declaration ahead of same-file `impl TraitName for Type` blocks; address a specific trait-impl method directly via `"<file>::Trait for Type::method"` or `"<file>::impl Trait for Type::method"`.
 - **Declaration window (`definitionWindow`) & `--no-def`:** by default, `c80 refs` emits a verbatim disk-indented `definitionWindow` around the target's own declaration line (rendered first under `--- definition (<relPath>:<s-e>) ---`, using `--context <n>` and prioritized inside `--budget`). Pass `--no-def` to omit it. The declaration itself is NEVER counted in `refs[]`, `totalWorkspaceRefs`, `shownRefs`, or `provenZero`.
 - **Full symbol coverage across all 5 LSP languages:** resolves struct fields, enum variants, constants/statics, type aliases, types (structs, enums, classes, interfaces), and callables via `<file>::<Type>::<field>`, `<file>::<Type>.<field>`, `<file>::<sym>`, `<file>:<line>`, or bare symbols across Rust, Go, TypeScript/JavaScript, Python, and C# (Roslyn). Anchors the LSP cursor on the declaration identifier token and refuses ambiguous bare names with exit `2` (`ambiguous-symbol`).
 - **Rust `pub use` barrel re-exports:** resolves targets addressed through Rust `pub use` / `pub(crate) use` / `pub(super) use` barrels (direct, grouped, aliased, re-exported modules, associated members, and chained multi-hop re-exports) to the canonical declaration, records `reexportedFrom` (`(re-exported from <relPath>:<line>)` in text), and preserves `definitionWindow`, `provenZero`, and inactive `#[cfg(feature)]` honesty.
@@ -232,7 +240,9 @@ Targets, flags, and guarantees:
 
 Epistemic honesty:
 
-- `provenZero: true` is emitted **only** when `references()` succeeded cleanly with 0 workspace refs, 0 failed LSP requests, `truncated: false`, zero `--no-tests` exclusions, 0 inactive `#[cfg(feature)]` candidates, and non-C# Roslyn.
+- `provenZero: true` is emitted **only** when `references()` succeeded cleanly with 0 workspace refs, 0 failed LSP requests, `truncated: false`, zero `--no-tests` exclusions, 0 inactive `#[cfg(feature)]` candidates, a linked workspace symbol (not a Rust trait-impl method or detached/unlinked Rust file), and non-C# Roslyn.
+- **Rust trait-impl dispatch honesty (`rust-trait-impl-dispatch`):** when 0 direct workspace refs exist on a method inside `impl Trait for Type`, `c80 refs` forces `provenZero: false` with `unverifiedReason` prefixed `rust-trait-impl-dispatch:` advising the trait-level `c80 refs` query.
+- **Detached / unlinked Rust file honesty (`rust-detached-file`):** on a `.rs` file outside any loaded `Cargo.toml` workspace member or unlinked from the module graph, `c80 refs` preserves `definitionWindow`, exits `0`, and emits `provenZero: false` with `unverifiedReason` prefixed `rust-detached-file:`.
 - **Inactive Rust `#[cfg(feature)]` detection:** in Cargo workspaces with optional non-default features, `c80 refs` surfaces inactive feature-gated reference candidates in `inactiveCfgCandidates[]` (with verbatim windows), prints a `--- inactive #[cfg(feature)] candidates ---` text section, appends a warning to `meta.warnings[]`, and sets `provenZero: false` with `unverifiedReason` naming the inactive feature(s).
 - When `--no-tests` excludes `>= 1` test ref and 0 production refs remain, `provenZero` is `false` with `unverifiedReason` reporting the excluded test refs.
 - In C# (Roslyn), `refs` conservatively emits `provenZero: false` with `unverifiedReason` (matching `c80 callers`).
@@ -245,6 +255,7 @@ Epistemic honesty:
 - `c80 status [--root <dir>] [--json]`: inspects daemon PID, version (`result.version`), socket path, loaded extractors, and active idle timeout (`idleMs`) without spawning or restarting a daemon.
 - `c80 stop [--root <dir>] [--json]`: stops `c80d`, wipes in-memory stats, and reaps all child language servers cleanly.
 - **Automatic version-mismatch restart & 30-min idle timeout:** when a newer `c80` CLI connects to an older or version-mismatched `c80d`, `c80` automatically stops and restarts `c80d` at the current version (while `status`, `stats`, and `stop` remain strictly non-spawning). `c80d` defaults to `1800000` ms (30 min) idle timeout (observable via `c80 status --json` `idleMs`), overridable via `C80_IDLE_MS`.
+- **Zero-mutation bounded multi-workspace Rust discovery:** downward workspace auto-discovery skips `spikes/`, `scratch/`, and `sessions/` (case-insensitively) alongside build/vendor directories, skips lockless nested crates without an existing `Cargo.lock`, caps downward auto-discovered Rust roots at `4` (prioritizing depth-1 workspaces ahead of standalone locked crates), and passes `--locked` to `rust-analyzer` so `c80` never mutates or creates `Cargo.lock` files in untouched or standalone lockless crates. Explicit file paths and `--root <subcrate>` still target any crate directly.
 
 ## C# (Roslyn) Offline Setup
 

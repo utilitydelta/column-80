@@ -18,7 +18,7 @@ import { BLAST_BOUNDS, BLAST_HANG_GUARD_MS, countIsSupported, unsupportedNote } 
 import { criticizeLangFor } from "../core/criticizeLang";
 import { reachQueries } from "../core/criticizeReach";
 import { sliceFunction } from "../core/criticizeSlice";
-import type { SurfaceExtractor } from "../core/extraction";
+import type { SourceCursor, SurfaceExtractor } from "../core/extraction";
 import { type ReachEntry, resolveWorkspaceReach } from "../core/reachResolver";
 import { classifyTestNode, type ClassifyLang } from "../core/testClassify";
 import {
@@ -33,6 +33,7 @@ import {
   type AmbiguousCandidate,
   type CallableSpec,
   type DocumentSymbolCapable,
+  type EnclosingRustTraitImpl,
   isCSharpUsingDirectiveLine,
   resolveCallableTarget,
   skipCSharpStringOrChar,
@@ -41,7 +42,9 @@ import { findCSharpTopLevelArrow } from "./outlineCore";
 import { canonicalRoot } from "./paths";
 import { csharpRestoreHealthFor, type CSharpRestoreHealth } from "./roslynDiscovery";
 import {
+  checkRustFileCargoMembership,
   extractCandidateFeatureNames,
+  formatInactiveCfgCandidatesLines,
   scanInactiveRustFeatureCandidates,
   type InactiveCfgCandidate,
 } from "./rustFeatures";
@@ -113,6 +116,8 @@ export interface CallersParams {
   maxCallers: number;
   /** When true, exclude test callers before slicing to `maxCallers`. */
   noTests?: boolean;
+  /** Token budget (`>= 0`, `0` = unlimited, default `2000`). */
+  budget?: number;
   /** When true, skip `supportsCallHierarchy`, `prepareCallHierarchy`, and
    *  `incomingCalls` completely (zero call-hierarchy LSP traffic), while still
    *  resolving the target callable and optional `reach`. */
@@ -131,15 +136,42 @@ export type CallersOutcomeData =
 
 export type CallersExtractor = DocumentSymbolCapable &
   CallHierarchyCapable &
-  Partial<Pick<SurfaceExtractor, "references" | "definition">>;
+  Partial<Pick<SurfaceExtractor, "references" | "definition">> & {
+    verifyRustLinked?: (cursor: SourceCursor) => Promise<boolean>;
+  };
+
+const NO_CALL_HIERARCHY_ITEM_REASON = "language server could not place a call-hierarchy item at target cursor";
+
+/** Format an actionable `unverifiedReason` when a Rust trait-impl method has
+ *  zero direct callers/refs (since generic or `dyn Trait` dispatch bypasses
+ *  concrete impl call hierarchy / references). */
+export function formatRustTraitImplUnverifiedReason(
+  verb: "callers" | "refs",
+  symbol: string,
+  enclosing: EnclosingRustTraitImpl,
+  file: string,
+  workspaceRoot: string,
+): string {
+  const leafName = symbol.split("::").pop() ?? symbol;
+  const rel = path.relative(workspaceRoot, file);
+  const relPath =
+    rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)
+      ? rel.split(path.sep).join("/")
+      : file;
+  const sameFileTraitSpec = enclosing.traitQueryPath ?? enclosing.traitTail;
+  const advised = enclosing.traitInSameFile
+    ? `c80 ${verb} ${relPath}::${sameFileTraitSpec}::${leafName}`
+    : `c80 ${verb} ${enclosing.traitTail}::${leafName} --lang rs`;
+  const kindWord = verb === "callers" ? "calls" : "references";
+  return `rust-trait-impl-dispatch: '${symbol}' implements trait '${enclosing.traitPath}'; ${kindWord} via generic or dyn trait dispatch do not appear on concrete impl methods; query the trait method instead: ${advised}`;
+}
 
 export const DEFAULT_MAX_CALLERS = 200;
 export const CLI_DIRECT_CALLER_BOUND = 5000;
+export const DEFAULT_CALLERS_BUDGET = 2_000;
+export const CALLERS_SHELL_SAFE_BYTES = 9_500;
 
-const USAGE_WINDOW_MAX_WINDOWS = 8;
 const USAGE_WINDOW_MAX_CHARS = 4000;
-
-const MAX_USAGE_REFERENCES = 100;
 
 /** Directory segments inside a workspace that belong to installed dependencies,
  *  virtual environments, or VCS metadata rather than project-owned source code.
@@ -1935,9 +1967,10 @@ async function collectWorkspaceUsages(
   lineCache: Map<string, readonly string[] | undefined>,
   noTests: boolean,
   contextLines: number,
-): Promise<UsageWindowEntry[]> {
+  budget: number,
+): Promise<{ windows: UsageWindowEntry[]; truncated: boolean }> {
   if (typeof extractor.references !== "function") {
-    return [];
+    return { windows: [], truncated: false };
   }
   let refs: Awaited<ReturnType<NonNullable<CallersExtractor["references"]>>>;
   try {
@@ -1947,7 +1980,7 @@ async function collectWorkspaceUsages(
       includeDeclaration: false,
     });
   } catch {
-    return [];
+    return { windows: [], truncated: false };
   }
 
   const rustCfgTestCache = new Map<string, LineSpan0[]>();
@@ -1993,8 +2026,8 @@ async function collectWorkspaceUsages(
   const fallbackImportSites = importSites.filter((s) => !callSiteFiles.has(s.file));
   const orderedSites =
     languageId === "csharp"
-      ? callSites.slice(0, MAX_USAGE_REFERENCES)
-      : [...callSites, ...fallbackImportSites].slice(0, MAX_USAGE_REFERENCES);
+      ? callSites
+      : [...callSites, ...fallbackImportSites];
 
   // Defense-in-depth: enforce workspace ownership inside readLines as well.
   const readWorkspaceLines = (filePath: string): readonly string[] | undefined => {
@@ -2005,11 +2038,14 @@ async function collectWorkspaceUsages(
     return readDiskLines(canon, lineCache);
   };
 
-  const { windows } = collectVerbatimWindows(orderedSites, {
+  const maxBytes = maxBytesForCallersBudget(budget);
+  const { windows, truncated } = collectVerbatimWindows(orderedSites, {
     linesBefore: contextLines,
     linesAfter: contextLines,
-    maxWindows: USAGE_WINDOW_MAX_WINDOWS,
-    maxChars: USAGE_WINDOW_MAX_CHARS,
+    maxWindows: 0,
+    maxChars: maxBytes > 0 ? maxBytes : 0,
+    measureBytes: maxBytes > 0,
+    stopOnBudgetOverflow: maxBytes > 0,
     exclude: { file: targetFile, line: cursor.line },
     readLines: readWorkspaceLines,
   });
@@ -2026,7 +2062,7 @@ async function collectWorkspaceUsages(
       text: w.text,
     });
   }
-  return out;
+  return { windows: out, truncated };
 }
 
 /** Collect direct workspace callees via `src/core/reachResolver.ts`. Only ever
@@ -2148,7 +2184,7 @@ async function collectDirectCallers(
       callers: [],
       blastCount: 0,
       provenZero: false,
-      unverifiedReason: "language server could not place a call-hierarchy item at target cursor",
+      unverifiedReason: NO_CALL_HIERARCHY_ITEM_REASON,
       truncated: false,
       filteredTestCount: 0,
       activeSiteKeys: new Set<string>(),
@@ -2281,6 +2317,7 @@ interface InactiveCallerOverlay {
   unverifiedReason?: string;
   inactiveCfgCandidates?: InactiveCfgCandidate[];
   inactiveTruncated: boolean;
+  targetHasInactiveGuard?: boolean;
 }
 
 function applyRustInactiveFeatureHonesty(
@@ -2291,6 +2328,7 @@ function applyRustInactiveFeatureHonesty(
   targetDefLine: number,
   targetSymbol: string,
   usageContext: number,
+  budget: number,
   lineCache: Map<string, readonly string[] | undefined>,
 ): InactiveCallerOverlay {
   let provenZero = direct.provenZero;
@@ -2303,6 +2341,10 @@ function applyRustInactiveFeatureHonesty(
     };
   }
 
+  const budgetBytes = maxBytesForCallersBudget(budget);
+  const inactiveMaxWindowBytes =
+    budget === 0 ? 0 : Math.max(USAGE_WINDOW_MAX_CHARS, budgetBytes);
+
   const inactiveScan = scanInactiveRustFeatureCandidates({
     workspaceRoot,
     projectRoot: params.projectRoot,
@@ -2314,7 +2356,7 @@ function applyRustInactiveFeatureHonesty(
     noTests: params.noTests === true,
     includeWindows: params.usages,
     contextLines: usageContext,
-    maxWindowBytes: USAGE_WINDOW_MAX_CHARS,
+    maxWindowBytes: inactiveMaxWindowBytes,
     lineCache,
   });
   const inactiveCfgCandidates = inactiveScan.candidates.length > 0 ? inactiveScan.candidates : undefined;
@@ -2336,9 +2378,10 @@ function applyRustInactiveFeatureHonesty(
   if (inactiveScan.targetInactiveGuard !== undefined) {
     provenZero = false;
     const guardExpr = inactiveScan.targetInactiveGuard.featureExpr;
+    const featSuffix = allInactiveFeatures.length > 0 ? `: ${allInactiveFeatures.join(", ")}` : "";
     unverifiedReason =
       inactiveScan.candidates.length > 0
-        ? `target is gated by inactive #[cfg(${guardExpr})]; found ${shownLabel}`
+        ? `target is gated by inactive #[cfg(${guardExpr})]; found ${shownLabel}${featSuffix}`
         : inactiveScan.filteredTestCount > 0
           ? `target is gated by inactive #[cfg(${guardExpr})] (${inactiveScan.filteredTestCount} inactive test candidate(s) excluded by --no-tests)`
           : `target is gated by inactive #[cfg(${guardExpr})] (rust-analyzer indexes default Cargo features only)`;
@@ -2370,6 +2413,7 @@ function applyRustInactiveFeatureHonesty(
     ...(unverifiedReason !== undefined ? { unverifiedReason } : {}),
     ...(inactiveCfgCandidates !== undefined ? { inactiveCfgCandidates } : {}),
     inactiveTruncated,
+    ...(inactiveScan.targetInactiveGuard !== undefined ? { targetHasInactiveGuard: true } : {}),
   };
 }
 
@@ -2431,6 +2475,176 @@ async function resolveCallersViaRustReexport(
   return undefined;
 }
 
+async function applyRustCallersHonesty(
+  extractor: CallersExtractor,
+  direct: DirectCallersSummary,
+  params: CallersParams,
+  workspaceRoot: string,
+  file: string,
+  target: {
+    defLine: number;
+    symbol: string;
+    cursor: SourceCursor;
+    enclosingRustTraitImpl?: EnclosingRustTraitImpl;
+  },
+  usageContext: number,
+  budget: number,
+  lineCache: Map<string, readonly string[] | undefined>,
+): Promise<InactiveCallerOverlay> {
+  if (params.languageId !== "rust" || params.skipCallers === true) {
+    return {
+      provenZero: direct.provenZero,
+      ...(direct.unverifiedReason !== undefined ? { unverifiedReason: direct.unverifiedReason } : {}),
+      inactiveTruncated: false,
+    };
+  }
+
+  const effectiveProjectRoot = canonicalRoot(params.projectRoot || workspaceRoot);
+  const directZeroUnmasked =
+    direct.callers.length === 0 &&
+    direct.filteredTestCount === 0 &&
+    (direct.unverifiedReason === undefined || direct.unverifiedReason === NO_CALL_HIERARCHY_ITEM_REASON);
+  const rustDetachedFromCargo = directZeroUnmasked
+    ? checkRustFileCargoMembership(file, effectiveProjectRoot)
+    : { attached: true };
+
+  if (!rustDetachedFromCargo.attached) {
+    return {
+      provenZero: false,
+      unverifiedReason: `rust-detached-file: ${rustDetachedFromCargo.reason ?? "file is not part of a loaded Cargo crate"}; zero callers cannot be proved`,
+      inactiveTruncated: false,
+    };
+  }
+
+  const honesty = applyRustInactiveFeatureHonesty(
+    direct,
+    params,
+    workspaceRoot,
+    file,
+    target.defLine,
+    target.symbol,
+    usageContext,
+    budget,
+    lineCache,
+  );
+
+  // Verify semantic module linkage BEFORE trait-impl advice and even when
+  // lexical inactive-#[cfg(feature)] candidates exist elsewhere in the crate;
+  // skip only when the target itself is gated by an inactive #[cfg(...)].
+  if (
+    directZeroUnmasked &&
+    honesty.targetHasInactiveGuard !== true &&
+    typeof extractor.verifyRustLinked === "function"
+  ) {
+    let linked = true;
+    try {
+      linked = await extractor.verifyRustLinked(target.cursor);
+    } catch {
+      linked = false;
+    }
+    if (!linked) {
+      return {
+        provenZero: false,
+        unverifiedReason:
+          "rust-detached-file: file is not linked into the loaded Cargo crate module graph (rust-analyzer resolved neither definition nor hover); zero callers cannot be proved",
+        inactiveTruncated: false,
+      };
+    }
+  }
+
+  let provenZero = honesty.provenZero;
+  let unverifiedReason = honesty.unverifiedReason;
+  if (direct.callers.length === 0 && target.enclosingRustTraitImpl !== undefined) {
+    provenZero = false;
+    const traitReason = formatRustTraitImplUnverifiedReason(
+      "callers",
+      target.symbol,
+      target.enclosingRustTraitImpl,
+      file,
+      workspaceRoot,
+    );
+    unverifiedReason =
+      unverifiedReason !== undefined ? `${traitReason}; ${unverifiedReason}` : traitReason;
+  }
+
+  return {
+    provenZero,
+    ...(unverifiedReason !== undefined ? { unverifiedReason } : {}),
+    ...(honesty.inactiveCfgCandidates !== undefined ? { inactiveCfgCandidates: honesty.inactiveCfgCandidates } : {}),
+    inactiveTruncated: honesty.inactiveTruncated,
+  };
+}
+
+function normalizeCallersBounds(params: CallersParams): {
+  maxCallers: number;
+  usageContext: number;
+  budget: number;
+} {
+  const maxCallers =
+    Number.isInteger(params.maxCallers) && (params.maxCallers as number) >= 1
+      ? (params.maxCallers as number)
+      : DEFAULT_MAX_CALLERS;
+  const usageContext =
+    params.context !== undefined &&
+    Number.isInteger(params.context) &&
+    params.context >= MIN_CONTEXT_LINES &&
+    params.context <= MAX_CONTEXT_LINES
+      ? params.context
+      : DEFAULT_USAGE_CONTEXT;
+  const budget =
+    params.budget !== undefined && Number.isInteger(params.budget) && params.budget >= 0
+      ? params.budget
+      : DEFAULT_CALLERS_BUDGET;
+  return { maxCallers, usageContext, budget };
+}
+
+function emptyDirectCallersSummary(): DirectCallersSummary {
+  return {
+    callers: [],
+    blastCount: 0,
+    provenZero: false,
+    truncated: false,
+    filteredTestCount: 0,
+    activeSiteKeys: new Set<string>(),
+  };
+}
+
+function finalizeCallersResult(args: {
+  target: { symbol: string; defLine: number };
+  file: string;
+  workspaceRoot: string;
+  params: CallersParams;
+  direct: DirectCallersSummary;
+  honesty: InactiveCallerOverlay;
+  usagesCollected: { windows: UsageWindowEntry[]; truncated: boolean } | undefined;
+  reach: ReachEntry[] | undefined;
+  budget: number;
+  entryOrigin?: RustReexportOrigin;
+}): CallersResult {
+  const { target, file, workspaceRoot, params, direct, honesty, usagesCollected, reach, budget, entryOrigin } = args;
+  const rawResult: CallersResult = {
+    symbol: target.symbol,
+    file,
+    line: target.defLine,
+    languageId: params.languageId,
+    callers: direct.callers,
+    blastCount: direct.blastCount,
+    provenZero: honesty.provenZero,
+    ...(honesty.unverifiedReason !== undefined ? { unverifiedReason: honesty.unverifiedReason } : {}),
+    truncated: direct.truncated || honesty.inactiveTruncated,
+    ...(params.noTests === true && direct.filteredTestCount > 0 ? { filteredTestCount: direct.filteredTestCount } : {}),
+    ...(honesty.inactiveCfgCandidates !== undefined ? { inactiveCfgCandidates: honesty.inactiveCfgCandidates } : {}),
+    ...(usagesCollected !== undefined ? { usages: usagesCollected.windows } : {}),
+    ...(reach !== undefined ? { reach } : {}),
+    ...(entryOrigin !== undefined ? { reexportedFrom: entryOrigin } : {}),
+  };
+  return budget > 0
+    ? applyCallersBudget(rawResult, workspaceRoot, budget, {
+        usagesPreTruncated: usagesCollected?.truncated === true,
+      })
+    : rawResult;
+}
+
 /** Execute the full `c80 callers` pipeline against a ready extractor. Callers
  *  in `c80d` must hold the per-extractor shared RW-lock across this entire call
  *  so `diskSync` cannot invalidate `CallHierarchyItem` handles mid-walk. */
@@ -2441,7 +2655,7 @@ export async function callersWithExtractor(
 ): Promise<CallersOutcomeData> {
   const file = canonicalRoot(params.file);
   const workspaceRoot = canonicalRoot(params.workspaceRoot);
-  const maxCallers = Number.isInteger(params.maxCallers) && params.maxCallers >= 1 ? params.maxCallers : DEFAULT_MAX_CALLERS;
+  const { maxCallers, usageContext, budget } = normalizeCallersBounds(params);
 
   const resolved = await resolveCallableTarget(extractor, file, params.target, "lsp", params.languageId);
   if (resolved.status !== "ok") {
@@ -2464,40 +2678,25 @@ export async function callersWithExtractor(
 
   const target = resolved.target;
   const lineCache = new Map<string, readonly string[] | undefined>();
-
   // Skip call-hierarchy requests completely when callers are disabled (e.g. `c80 pack --no-callers`).
   const direct =
     params.skipCallers === true
-      ? {
-          callers: [],
-          blastCount: 0,
-          provenZero: false,
-          truncated: false,
-          filteredTestCount: 0,
-          activeSiteKeys: new Set<string>(),
-        }
+      ? emptyDirectCallersSummary()
       : await collectDirectCallers(extractor, target.cursor, file, workspaceRoot, params, maxCallers, lineCache);
 
-  const usageContext =
-    params.context !== undefined &&
-    Number.isInteger(params.context) &&
-    params.context >= MIN_CONTEXT_LINES &&
-    params.context <= MAX_CONTEXT_LINES
-      ? params.context
-      : DEFAULT_USAGE_CONTEXT;
-
-  const honesty = applyRustInactiveFeatureHonesty(
+  const honesty = await applyRustCallersHonesty(
+    extractor,
     direct,
     params,
     workspaceRoot,
     file,
-    target.defLine,
-    target.symbol,
+    target,
     usageContext,
+    budget,
     lineCache,
   );
 
-  const usages = params.usages
+  const usagesCollected = params.usages
     ? await collectWorkspaceUsages(
         extractor,
         target.cursor,
@@ -2507,6 +2706,7 @@ export async function callersWithExtractor(
         lineCache,
         params.noTests === true,
         usageContext,
+        budget,
       )
     : undefined;
 
@@ -2524,22 +2724,581 @@ export async function callersWithExtractor(
       )
     : undefined;
 
-  const result: CallersResult = {
-    symbol: target.symbol,
+  const result = finalizeCallersResult({
+    target,
     file,
-    line: target.defLine,
-    languageId: params.languageId,
-    callers: direct.callers,
-    blastCount: direct.blastCount,
-    provenZero: honesty.provenZero,
-    ...(honesty.unverifiedReason !== undefined ? { unverifiedReason: honesty.unverifiedReason } : {}),
-    truncated: direct.truncated || honesty.inactiveTruncated,
-    ...(params.noTests === true && direct.filteredTestCount > 0 ? { filteredTestCount: direct.filteredTestCount } : {}),
-    ...(honesty.inactiveCfgCandidates !== undefined ? { inactiveCfgCandidates: honesty.inactiveCfgCandidates } : {}),
-    ...(usages !== undefined ? { usages } : {}),
-    ...(reach !== undefined ? { reach } : {}),
-    ...(reexportState?.entryOrigin !== undefined ? { reexportedFrom: reexportState.entryOrigin } : {}),
-  };
+    workspaceRoot,
+    params,
+    direct,
+    honesty,
+    usagesCollected,
+    reach,
+    budget,
+    entryOrigin: reexportState?.entryOrigin,
+  });
 
   return { status: "ok", result };
+}
+
+function displayCallersPath(absPath: string, workspaceRoot: string): string {
+  const realFile = canonicalRoot(absPath);
+  const realRoot = canonicalRoot(workspaceRoot);
+  if (isInsideWorkspace(realFile, realRoot)) {
+    const rel = path.relative(realRoot, realFile);
+    if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join("/");
+    }
+  }
+  return realFile;
+}
+
+/** Format a resolved `CallersResult` into compact scannable text. Shared with
+ *  `applyCallersBudget` and `applyBatchCallersBudget` so budgeting measures
+ *  exact emitted UTF-8 bytes. */
+export function formatCallersText(result: CallersResult, workspaceRoot: string): string {
+  const lines: string[] = [];
+  const targetLoc = `${displayCallersPath(result.file, workspaceRoot)}:${result.line}`;
+  const reexportSuffix =
+    result.reexportedFrom !== undefined
+      ? ` (re-exported from ${displayCallersPath(result.reexportedFrom.file, workspaceRoot)}:${result.reexportedFrom.line})`
+      : "";
+  lines.push(`${result.symbol} (${result.languageId}) in ${targetLoc}${reexportSuffix}`);
+
+  if (result.callers.length === 0 && result.blastCount === 0 && result.provenZero) {
+    lines.push("0 callers (provenZero)");
+  } else if (result.callers.length === 0 && result.blastCount === 0) {
+    const baseReason = result.unverifiedReason ?? "unknown";
+    const extraTestNote =
+      result.filteredTestCount !== undefined &&
+      result.filteredTestCount > 0 &&
+      !baseReason.includes("--no-tests")
+        ? `; ${result.filteredTestCount} ${result.filteredTestCount === 1 ? "test caller" : "test callers"} excluded by --no-tests`
+        : "";
+    const truncNote =
+      result.truncated && !baseReason.toLowerCase().includes("truncated")
+        ? "; truncated"
+        : "";
+    lines.push(`0 callers (unverified: ${baseReason}${extraTestNote}${truncNote})`);
+  } else {
+    const unit = result.blastCount === 1 ? "caller" : "callers";
+    const suffixParts: string[] = [];
+    if (result.filteredTestCount !== undefined && result.filteredTestCount > 0) {
+      const testUnit = result.filteredTestCount === 1 ? "test caller" : "test callers";
+      suffixParts.push(`${result.filteredTestCount} ${testUnit} excluded by --no-tests`);
+    }
+    if (result.truncated) {
+      suffixParts.push("truncated");
+    }
+    if (result.unverifiedReason !== undefined && result.unverifiedReason.length > 0) {
+      suffixParts.push(`unverified: ${result.unverifiedReason}`);
+    }
+    const suffix = suffixParts.length > 0 ? ` (${suffixParts.join("; ")})` : "";
+    lines.push(`${result.blastCount} ${unit}${suffix}`);
+    for (const c of result.callers) {
+      const loc = `${displayCallersPath(c.file, workspaceRoot)}:${c.line}`;
+      const row = c.snippet !== undefined ? `  ${loc}  ${c.name}  | ${c.snippet}` : `  ${loc}  ${c.name}`;
+      lines.push(row);
+    }
+  }
+
+  const inactiveLines = formatInactiveCfgCandidatesLines(result.inactiveCfgCandidates, workspaceRoot);
+  if (inactiveLines.length > 0) {
+    lines.push(...inactiveLines);
+  }
+
+  if (result.usages !== undefined) {
+    lines.push("--- usages ---");
+    if (result.usages.length === 0) {
+      lines.push("  (none)");
+    } else {
+      for (const u of result.usages) {
+        lines.push(`${displayCallersPath(u.file, workspaceRoot)}:${u.startLine}-${u.endLine}`);
+        lines.push(u.text);
+      }
+    }
+  }
+
+  if (result.reach !== undefined) {
+    lines.push("--- reach ---");
+    if (result.reach.length === 0) {
+      lines.push("  (none)");
+    } else {
+      for (const r of result.reach) {
+        lines.push(`  ${displayCallersPath(r.file, workspaceRoot)}:${r.line}  ${r.name}  | ${r.signature}`);
+      }
+    }
+  }
+
+  return lines.join("\n");
+}
+
+export function formatBatchCallersOmittedFooter(omittedCount: number): string {
+  return omittedCount > 0
+    ? `\n... (${omittedCount} target(s) omitted due to --budget; re-run with --budget 0 or fewer targets)`
+    : "";
+}
+
+export function maxBytesForCallersBudget(budget: number, budgetSpecified = true): number {
+  if (!Number.isInteger(budget) || budget <= 0) {
+    return 0;
+  }
+  const rawBytes = budget * 4;
+  if (!budgetSpecified || budget <= DEFAULT_CALLERS_BUDGET) {
+    return Math.min(rawBytes, CALLERS_SHELL_SAFE_BYTES);
+  }
+  return rawBytes;
+}
+
+function appendBudgetUnverifiedNote(existing: string | undefined, note: string): string {
+  if (existing === undefined || existing.length === 0) {
+    return note;
+  }
+  if (existing.includes(note)) {
+    return existing;
+  }
+  return `${existing}; ${note}`;
+}
+
+function syncCallersInactiveUnverifiedReason(
+  reason: string | undefined,
+  shownInactive: number,
+  fallbackTotal: number,
+  fallbackFeatures: readonly string[],
+): string {
+  const pattern = /(\d+)(?:\s+of\s+(\d+))?\s+inactive #\[cfg\(feature\)\] candidate\(s\)(?:\s+\(truncated\))?/;
+  const match = reason !== undefined ? pattern.exec(reason) : null;
+  if (match !== null) {
+    const parsedTotal = Number.parseInt(match[2] ?? match[1], 10);
+    const total = Math.max(
+      shownInactive,
+      Number.isFinite(parsedTotal) && parsedTotal > 0 ? parsedTotal : fallbackTotal,
+      fallbackTotal,
+    );
+    const replacement = `${shownInactive} of ${total} inactive #[cfg(feature)] candidate(s) (truncated)`;
+    return reason!.replace(pattern, replacement);
+  }
+  const total = Math.max(shownInactive, fallbackTotal);
+  const featSuffix = fallbackFeatures.length > 0 ? `: ${fallbackFeatures.join(", ")}` : "";
+  const note = `${shownInactive} of ${total} inactive #[cfg(feature)] candidate(s) (truncated)${featSuffix}`;
+  return reason !== undefined && reason.trim().length > 0 ? `${reason}; ${note}` : note;
+}
+
+function markCallersResultBudgetTruncated(r: CallersResult, callersTrimmed = false): void {
+  r.truncated = true;
+  if (r.callers.length === 0 && (r.blastCount > 0 || callersTrimmed)) {
+    r.provenZero = false;
+    r.unverifiedReason = appendBudgetUnverifiedNote(r.unverifiedReason, "callers were truncated by --budget bound");
+    return;
+  }
+  if (r.provenZero || (r.callers.length === 0 && r.blastCount === 0 && r.unverifiedReason === undefined)) {
+    r.provenZero = false;
+    r.unverifiedReason = appendBudgetUnverifiedNote(r.unverifiedReason, "output truncated by --budget bound");
+  }
+}
+
+function cloneCallersResultForBudget(result: CallersResult): CallersResult {
+  return {
+    ...result,
+    callers: [...result.callers],
+    ...(result.usages !== undefined ? { usages: [...result.usages] } : {}),
+    ...(result.reach !== undefined ? { reach: [...result.reach] } : {}),
+    ...(result.inactiveCfgCandidates !== undefined
+      ? { inactiveCfgCandidates: result.inactiveCfgCandidates.map((c) => ({ ...c })) }
+      : {}),
+  };
+}
+
+/** Trim a single `CallersResult` to fit within the UTF-8 byte ceiling implied
+ *  by `budget` (including the CLI's trailing newline). Drops trailing whole
+ *  items in strict reverse priority order: `reach` -> `usages` ->
+ *  `inactiveCfgCandidates` (windows first, then entries) -> `callers`
+ *  (preserving `blastCount` and epistemic honesty). `budget === 0` is unlimited. */
+export function applyCallersBudget(
+  result: CallersResult,
+  workspaceRoot: string,
+  budget: number,
+  opts?: { budgetSpecified?: boolean; usagesPreTruncated?: boolean },
+): CallersResult {
+  const maxBytes = maxBytesForCallersBudget(budget, opts?.budgetSpecified ?? true);
+  if (maxBytes <= 0) {
+    return result;
+  }
+
+  const canonWs = canonicalRoot(workspaceRoot);
+  const measure = (r: CallersResult): number => Buffer.byteLength(formatCallersText(r, canonWs), "utf8") + 1;
+  const usagesPreTruncated = opts?.usagesPreTruncated === true;
+
+  if (!usagesPreTruncated && measure(result) <= maxBytes) {
+    return result;
+  }
+
+  const working = cloneCallersResultForBudget(result);
+  let droppedAny = false;
+
+  if (usagesPreTruncated) {
+    droppedAny = true;
+    // Reverse priority: when `usages` already overflowed collection, drop
+    // lower-priority `reach` entries completely before keeping any `reach`.
+    if (working.reach !== undefined && working.reach.length > 0) {
+      working.reach = [];
+    }
+    markCallersResultBudgetTruncated(working);
+  }
+
+  // Priority 4 (drop first): trailing `reach[]` entries whole.
+  while (measure(working) > maxBytes && working.reach !== undefined && working.reach.length > 0) {
+    working.reach = working.reach.slice(0, -1);
+    droppedAny = true;
+    markCallersResultBudgetTruncated(working);
+  }
+
+  // Priority 3: trailing `usages[]` windows whole.
+  while (measure(working) > maxBytes && working.usages !== undefined && working.usages.length > 0) {
+    working.usages = working.usages.slice(0, -1);
+    droppedAny = true;
+    markCallersResultBudgetTruncated(working);
+  }
+
+  // Priority 2: `inactiveCfgCandidates[]` (strip windows first, then drop entries).
+  if (working.inactiveCfgCandidates !== undefined && working.inactiveCfgCandidates.length > 0) {
+    const initialInactiveCount = working.inactiveCfgCandidates.length;
+    const initialInactiveFeatures = extractCandidateFeatureNames(working.inactiveCfgCandidates);
+    for (let i = working.inactiveCfgCandidates.length - 1; i >= 0 && measure(working) > maxBytes; i--) {
+      if (working.inactiveCfgCandidates[i].window !== undefined) {
+        const nextCand = { ...working.inactiveCfgCandidates[i] };
+        delete nextCand.window;
+        working.inactiveCfgCandidates[i] = nextCand;
+        droppedAny = true;
+        markCallersResultBudgetTruncated(working);
+      }
+    }
+    while (measure(working) > maxBytes && working.inactiveCfgCandidates.length > 0) {
+      working.inactiveCfgCandidates = working.inactiveCfgCandidates.slice(0, -1);
+      droppedAny = true;
+      working.unverifiedReason = syncCallersInactiveUnverifiedReason(
+        working.unverifiedReason,
+        working.inactiveCfgCandidates.length,
+        initialInactiveCount,
+        initialInactiveFeatures,
+      );
+      markCallersResultBudgetTruncated(working);
+    }
+    if (working.inactiveCfgCandidates.length === 0) {
+      delete working.inactiveCfgCandidates;
+    }
+  }
+
+  // Priority 1 (drop last): trailing `callers[]` entries whole, preserving `blastCount`.
+  while (measure(working) > maxBytes && working.callers.length > 0) {
+    working.callers = working.callers.slice(0, -1);
+    droppedAny = true;
+    markCallersResultBudgetTruncated(working, true);
+  }
+
+  // Extreme tiny budget fallback: remove empty section headers (`--- reach ---`, `--- usages ---`).
+  if (measure(working) > maxBytes && working.reach !== undefined && working.reach.length === 0) {
+    delete working.reach;
+    droppedAny = true;
+    markCallersResultBudgetTruncated(working);
+  }
+  if (measure(working) > maxBytes && working.usages !== undefined && working.usages.length === 0) {
+    delete working.usages;
+    droppedAny = true;
+    markCallersResultBudgetTruncated(working);
+  }
+
+  return droppedAny ? working : result;
+}
+
+export interface BatchCallersBudgetItem {
+  target: string;
+  ok: boolean;
+  result?: CallersResult;
+  error?: { code: string; message: string };
+}
+
+export interface BatchCallersBudgetOutcome<T extends BatchCallersBudgetItem> {
+  items: T[];
+  truncated: boolean;
+  omittedCount: number;
+}
+
+function formatBatchCallersItemText(item: BatchCallersBudgetItem, canonWs: string): string {
+  if (item.ok && item.result !== undefined) {
+    return formatCallersText(item.result, canonWs);
+  }
+  const err = item.error ?? { code: "internal", message: "callers failed" };
+  return `${item.target}: ${err.code}: ${err.message}`;
+}
+
+function trimBatchCallersItemsInPlace<T extends BatchCallersBudgetItem>(
+  working: T[],
+  maxBytes: number,
+  canonWs: string,
+  sepBytes: number,
+  overheadBytes: number,
+): { sectionBytes: number[]; totalBytes: number; trimmedAny: boolean } {
+  const sectionBytes = working.map((it) => Buffer.byteLength(formatBatchCallersItemText(it, canonWs), "utf8"));
+  let totalBytes =
+    sectionBytes.reduce((sum, b) => sum + b, 0) +
+    Math.max(0, working.length - 1) * sepBytes +
+    overheadBytes;
+  if (totalBytes <= maxBytes) {
+    return { sectionBytes, totalBytes, trimmedAny: false };
+  }
+
+  const initialInactiveCounts = working.map((it) =>
+    it.ok && it.result?.inactiveCfgCandidates !== undefined ? it.result.inactiveCfgCandidates.length : 0,
+  );
+  const initialInactiveFeatures = working.map((it) =>
+    it.ok && it.result?.inactiveCfgCandidates !== undefined
+      ? extractCandidateFeatureNames(it.result.inactiveCfgCandidates)
+      : [],
+  );
+
+  let trimmedAny = false;
+  const updateItemBytes = (idx: number): void => {
+    const nextBytes = Buffer.byteLength(formatBatchCallersItemText(working[idx], canonWs), "utf8");
+    totalBytes += nextBytes - sectionBytes[idx];
+    sectionBytes[idx] = nextBytes;
+  };
+
+  const pickLongest = (predicate: (r: CallersResult) => boolean): number => {
+    let bestIdx = -1;
+    let bestBytes = -1;
+    for (let i = 0; i < working.length; i++) {
+      const it = working[i];
+      if (!it.ok || it.result === undefined || !predicate(it.result)) {
+        continue;
+      }
+      if (sectionBytes[i] > bestBytes) {
+        bestBytes = sectionBytes[i];
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  };
+
+  // Pass 1: Water-fill trim trailing `reach[]` entries.
+  while (totalBytes > maxBytes) {
+    const idx = pickLongest((r) => (r.reach?.length ?? 0) > 0);
+    if (idx < 0) break;
+    const res = working[idx].result!;
+    res.reach = res.reach!.slice(0, -1);
+    trimmedAny = true;
+    markCallersResultBudgetTruncated(res);
+    updateItemBytes(idx);
+  }
+
+  // Pass 2: Water-fill trim trailing `usages[]` windows.
+  while (totalBytes > maxBytes) {
+    const idx = pickLongest((r) => (r.usages?.length ?? 0) > 0);
+    if (idx < 0) break;
+    const res = working[idx].result!;
+    res.usages = res.usages!.slice(0, -1);
+    trimmedAny = true;
+    markCallersResultBudgetTruncated(res);
+    updateItemBytes(idx);
+  }
+
+  // Pass 3a: Strip `.window` from trailing `inactiveCfgCandidates` on longest items.
+  while (totalBytes > maxBytes) {
+    const idx = pickLongest((r) => (r.inactiveCfgCandidates ?? []).some((c) => c.window !== undefined));
+    if (idx < 0) break;
+    const res = working[idx].result!;
+    const cands = res.inactiveCfgCandidates!;
+    for (let k = cands.length - 1; k >= 0; k--) {
+      if (cands[k].window !== undefined) {
+        const nextCand = { ...cands[k] };
+        delete nextCand.window;
+        cands[k] = nextCand;
+        break;
+      }
+    }
+    trimmedAny = true;
+    markCallersResultBudgetTruncated(res);
+    updateItemBytes(idx);
+  }
+
+  // Pass 3b: Drop trailing `inactiveCfgCandidates` entries whole and sync count/reason.
+  while (totalBytes > maxBytes) {
+    const idx = pickLongest((r) => (r.inactiveCfgCandidates?.length ?? 0) > 0);
+    if (idx < 0) break;
+    const res = working[idx].result!;
+    const nextInactive = res.inactiveCfgCandidates!.slice(0, -1);
+    if (nextInactive.length > 0) {
+      res.inactiveCfgCandidates = nextInactive;
+    } else {
+      delete res.inactiveCfgCandidates;
+    }
+    trimmedAny = true;
+    res.unverifiedReason = syncCallersInactiveUnverifiedReason(
+      res.unverifiedReason,
+      nextInactive.length,
+      initialInactiveCounts[idx],
+      initialInactiveFeatures[idx],
+    );
+    markCallersResultBudgetTruncated(res);
+    updateItemBytes(idx);
+  }
+
+  // Pass 4: Water-fill trim trailing `callers[]` entries whole (preserving `blastCount`).
+  while (totalBytes > maxBytes) {
+    const idx = pickLongest((r) => r.callers.length > 0);
+    if (idx < 0) break;
+    const res = working[idx].result!;
+    res.callers = res.callers.slice(0, -1);
+    trimmedAny = true;
+    markCallersResultBudgetTruncated(res, true);
+    updateItemBytes(idx);
+  }
+
+  // Pass 4b: Drop empty `--- reach ---` and `--- usages ---` sections before omitting whole targets.
+  while (totalBytes > maxBytes) {
+    const idx = pickLongest((r) => r.reach !== undefined && r.reach.length === 0);
+    if (idx < 0) break;
+    const res = working[idx].result!;
+    delete res.reach;
+    trimmedAny = true;
+    markCallersResultBudgetTruncated(res);
+    updateItemBytes(idx);
+  }
+  while (totalBytes > maxBytes) {
+    const idx = pickLongest((r) => r.usages !== undefined && r.usages.length === 0);
+    if (idx < 0) break;
+    const res = working[idx].result!;
+    delete res.usages;
+    trimmedAny = true;
+    markCallersResultBudgetTruncated(res);
+    updateItemBytes(idx);
+  }
+
+  return { sectionBytes, totalBytes, trimmedAny };
+}
+
+/** Share a single UTF-8 byte budget across a multi-target `c80 callers` batch:
+ *  water-fill trims trailing `reach`, `usages`, `inactiveCfgCandidates`, and
+ *  `callers` from the longest resolved items first, then omits trailing items
+ *  while prioritizing `ok: true` targets ahead of failed items so partial-success
+ *  exit `0` is preserved. When Pass 5 omits items, surviving items are
+ *  re-budgeted from their original untrimmed clones so an omitted oversized item
+ *  never guts surviving `ok` targets. `budget === 0` stays unlimited. */
+export function applyBatchCallersBudget<T extends BatchCallersBudgetItem>(params: {
+  items: readonly T[];
+  budget: number;
+  workspaceRoot: string;
+  budgetSpecified?: boolean;
+}): BatchCallersBudgetOutcome<T> {
+  const { items, budget, workspaceRoot, budgetSpecified } = params;
+  const anyPreTruncated = items.some((it) => it.ok && it.result?.truncated === true);
+  const maxBytes = maxBytesForCallersBudget(budget, budgetSpecified ?? true);
+  if (maxBytes <= 0 || items.length === 0) {
+    return { items: [...items], truncated: anyPreTruncated, omittedCount: 0 };
+  }
+
+  const canonWs = canonicalRoot(workspaceRoot);
+  const sepBytes = Buffer.byteLength("\n---\n", "utf8");
+  const trailingNewlineBytes = 1;
+
+  const working: T[] = items.map((it) =>
+    it.ok && it.result !== undefined
+      ? { ...it, result: cloneCallersResultForBudget(it.result) }
+      : it,
+  );
+
+  const firstPass = trimBatchCallersItemsInPlace(working, maxBytes, canonWs, sepBytes, trailingNewlineBytes);
+  if (firstPass.totalBytes <= maxBytes) {
+    return {
+      items: firstPass.trimmedAny ? working : [...items],
+      truncated: firstPass.trimmedAny || anyPreTruncated,
+      omittedCount: 0,
+    };
+  }
+
+  const { sectionBytes } = firstPass;
+
+  // Pass 5: Omit trailing items whole, prioritizing `ok: true` ahead of failed
+  // items while preserving relative order among admitted items.
+  const totalItems = working.length;
+  const anyOk = working.some((it) => it.ok);
+  const okIndices: number[] = [];
+  const failedIndices: number[] = [];
+  for (let i = 0; i < totalItems; i++) {
+    if (working[i].ok) {
+      okIndices.push(i);
+    } else {
+      failedIndices.push(i);
+    }
+  }
+
+  const picked: number[] = [];
+  let pickedOkCount = 0;
+  let omittedAnyOk = false;
+  let runningBytes = 0;
+
+  for (const idx of okIndices) {
+    const newLen = picked.length + 1;
+    const omitted = totalItems - newLen;
+    const footerBytes = Buffer.byteLength(formatBatchCallersOmittedFooter(omitted), "utf8");
+    const candidateBytes =
+      runningBytes + sectionBytes[idx] + (newLen - 1) * sepBytes + footerBytes + trailingNewlineBytes;
+    if (candidateBytes <= maxBytes) {
+      picked.push(idx);
+      runningBytes += sectionBytes[idx];
+      pickedOkCount += 1;
+    } else {
+      omittedAnyOk = true;
+      if (pickedOkCount > 0) {
+        break;
+      }
+    }
+  }
+
+  if (!omittedAnyOk && (!anyOk || pickedOkCount > 0)) {
+    for (const idx of failedIndices) {
+      const newLen = picked.length + 1;
+      const omitted = totalItems - newLen;
+      const footerBytes = Buffer.byteLength(formatBatchCallersOmittedFooter(omitted), "utf8");
+      const candidateBytes =
+        runningBytes + sectionBytes[idx] + (newLen - 1) * sepBytes + footerBytes + trailingNewlineBytes;
+      if (candidateBytes <= maxBytes) {
+        picked.push(idx);
+        runningBytes += sectionBytes[idx];
+      } else if (picked.length > 0) {
+        break;
+      }
+    }
+  }
+
+  if (picked.length === 0) {
+    const firstOkIdx = working.findIndex((it) => it.ok);
+    picked.push(firstOkIdx >= 0 ? firstOkIdx : 0);
+  }
+  picked.sort((a, b) => a - b);
+  const omittedCount = totalItems - picked.length;
+
+  // Re-budget ONLY the surviving `picked` subset from original untrimmed clones
+  // against the remaining budget after the omission footer, so omitting an
+  // oversized item never leaves surviving `ok` targets gutted at 0 callers.
+  if (omittedCount > 0) {
+    const freshPicked: T[] = picked.map((idx) => {
+      const orig = items[idx];
+      return orig.ok && orig.result !== undefined
+        ? { ...orig, result: cloneCallersResultForBudget(orig.result) }
+        : orig;
+    });
+    const footerBytes = Buffer.byteLength(formatBatchCallersOmittedFooter(omittedCount), "utf8");
+    trimBatchCallersItemsInPlace(freshPicked, maxBytes, canonWs, sepBytes, trailingNewlineBytes + footerBytes);
+    return {
+      items: freshPicked,
+      truncated: true,
+      omittedCount,
+    };
+  }
+
+  return {
+    items: picked.map((idx) => working[idx]),
+    truncated: true,
+    omittedCount: 0,
+  };
 }

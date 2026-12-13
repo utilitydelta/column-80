@@ -121,6 +121,9 @@ const CARGO_SKIP_DIRS = new Set([
   "dist",
   "build",
   "obj",
+  "spikes",
+  "scratch",
+  "sessions",
 ]);
 
 function compareCodeUnit(a: string, b: string): number {
@@ -842,28 +845,100 @@ function globSegmentMatches(pattern: string, name: string): boolean {
   return new RegExp(`^${escaped}$`).test(name);
 }
 
+const MAX_WORKSPACE_GLOB_DEPTH = 16;
+const MAX_WORKSPACE_GLOB_DIRS = 2_000;
+
+function isDirSafe(candidatePath: string): boolean {
+  try {
+    return fs.statSync(candidatePath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** VCS and build-artifact directories excluded during `[workspace] members` /
+ *  `exclude` glob expansion so valid member crates named `build`, `dist`,
+ *  `vendor`, or `obj` remain reachable. */
+const WORKSPACE_GLOB_SKIP_DIRS = new Set([".git", "target", ".cargo", "node_modules"]);
+
 function expandWorkspaceMemberPattern(baseDir: string, rawPattern: string): string[] {
   const normalized = rawPattern.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   if (normalized.length === 0 || normalized === ".") {
     return [baseDir];
   }
-  const segs = normalized.split("/").filter((s) => s.length > 0 && s !== ".");
-  if (segs.some((s) => s === "..")) {
-    return [];
+  const rawSegs = normalized.split("/").filter((s) => s.length > 0 && s !== ".");
+  if (rawSegs.length === 0) {
+    return [baseDir];
   }
+  const segs: string[] = [];
+  for (const s of rawSegs) {
+    if (s === "**" && segs[segs.length - 1] === "**") {
+      continue;
+    }
+    segs.push(s);
+  }
+
   let frontier = [baseDir];
   for (const seg of segs) {
     const nextFrontier: string[] = [];
+    const seenCanon = new Set<string>();
+    const addDir = (dirPath: string): boolean => {
+      const canon = canonicalRoot(dirPath);
+      if (seenCanon.has(canon)) {
+        return false;
+      }
+      seenCanon.add(canon);
+      nextFrontier.push(dirPath);
+      return true;
+    };
+
+    if (seg === "**") {
+      const queue: Array<{ dir: string; depth: number }> = [];
+      for (const dir of frontier) {
+        if (isDirSafe(dir) && addDir(dir)) {
+          queue.push({ dir, depth: 0 });
+        }
+      }
+      while (queue.length > 0 && nextFrontier.length < MAX_WORKSPACE_GLOB_DIRS) {
+        const current = queue.shift()!;
+        if (current.depth >= MAX_WORKSPACE_GLOB_DEPTH) {
+          continue;
+        }
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(current.dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const ent of entries) {
+          if (nextFrontier.length >= MAX_WORKSPACE_GLOB_DIRS) {
+            break;
+          }
+          if (ent.name.startsWith(".") || WORKSPACE_GLOB_SKIP_DIRS.has(ent.name)) {
+            continue;
+          }
+          const child = path.join(current.dir, ent.name);
+          if (!(ent.isDirectory() || (ent.isSymbolicLink() && isDirSafe(child)))) {
+            continue;
+          }
+          if (addDir(child)) {
+            queue.push({ dir: child, depth: current.depth + 1 });
+          }
+        }
+      }
+      frontier = nextFrontier;
+      if (frontier.length === 0) {
+        break;
+      }
+      continue;
+    }
+
     const hasWildcard = seg.includes("*") || seg.includes("?");
     for (const dir of frontier) {
       if (!hasWildcard) {
-        const child = path.join(dir, seg);
-        try {
-          if (fs.statSync(child).isDirectory()) {
-            nextFrontier.push(child);
-          }
-        } catch {
-          // missing member dir
+        const child = path.resolve(dir, seg);
+        if (isDirSafe(child)) {
+          addDir(child);
         }
         continue;
       }
@@ -874,11 +949,15 @@ function expandWorkspaceMemberPattern(baseDir: string, rawPattern: string): stri
         continue;
       }
       for (const ent of entries) {
-        if (!ent.isDirectory() || ent.name.startsWith(".") || CARGO_SKIP_DIRS.has(ent.name)) {
+        if (ent.name.startsWith(".") || WORKSPACE_GLOB_SKIP_DIRS.has(ent.name)) {
+          continue;
+        }
+        const child = path.join(dir, ent.name);
+        if (!(ent.isDirectory() || (ent.isSymbolicLink() && isDirSafe(child)))) {
           continue;
         }
         if (globSegmentMatches(seg, ent.name)) {
-          nextFrontier.push(path.join(dir, ent.name));
+          addDir(child);
         }
       }
     }
@@ -888,6 +967,347 @@ function expandWorkspaceMemberPattern(baseDir: string, rawPattern: string): stri
     }
   }
   return frontier;
+}
+
+const MAX_CARGO_PATH_DEP_CRATES = 256;
+
+function isSameOrInsideDir(candidatePath: string, dirPath: string): boolean {
+  const rel = path.relative(dirPath, candidatePath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function isCargoAnyDepTableSegment(seg: string): boolean {
+  return seg === "dependencies" || seg === "dev-dependencies" || seg === "build-dependencies";
+}
+
+function parseTomlInlineTablePathValue(
+  text: string,
+  openBraceIdx: number,
+): { pathValue?: string; next: number } {
+  let i = openBraceIdx + 1;
+  let pathValue: string | undefined;
+  while (i < text.length) {
+    while (i < text.length && (/\s/.test(text[i]) || text[i] === ",")) {
+      i += 1;
+    }
+    if (i >= text.length) {
+      break;
+    }
+    if (text[i] === "}") {
+      return { ...(pathValue !== undefined ? { pathValue } : {}), next: i + 1 };
+    }
+    const key = readTomlKey(text, i);
+    if (key === undefined) {
+      i += 1;
+      continue;
+    }
+    i = key.next;
+    while (i < text.length && /\s/.test(text[i])) {
+      i += 1;
+    }
+    if (text[i] !== "=") {
+      continue;
+    }
+    i += 1;
+    while (i < text.length && /\s/.test(text[i])) {
+      i += 1;
+    }
+    if (key.segments.length === 1 && key.segments[0] === "path") {
+      const str = parseTomlStringToken(text, i);
+      if (str !== undefined) {
+        pathValue = str.value;
+        i = str.next;
+        continue;
+      }
+    }
+    const valEnd = skipTomlValue(text, i);
+    i = valEnd > i ? valEnd : i + 1;
+  }
+  return { ...(pathValue !== undefined ? { pathValue } : {}), next: text.length };
+}
+
+function collectPathDepsFromTableBody(body: string, out: string[]): void {
+  let i = 0;
+  while (i < body.length) {
+    while (i < body.length && /\s/.test(body[i])) {
+      i += 1;
+    }
+    if (i >= body.length) {
+      break;
+    }
+    const key = readTomlKey(body, i);
+    if (key === undefined) {
+      const nl = body.indexOf("\n", i);
+      i = nl < 0 ? body.length : nl + 1;
+      continue;
+    }
+    i = key.next;
+    while (i < body.length && (body[i] === " " || body[i] === "\t")) {
+      i += 1;
+    }
+    if (body[i] !== "=") {
+      const nl = body.indexOf("\n", i);
+      i = nl < 0 ? body.length : nl + 1;
+      continue;
+    }
+    i += 1;
+    while (i < body.length && /\s/.test(body[i])) {
+      i += 1;
+    }
+    if (key.segments.length === 1 && body[i] === "{") {
+      const tbl = parseTomlInlineTablePathValue(body, i);
+      if (tbl.pathValue !== undefined && tbl.pathValue.length > 0) {
+        out.push(tbl.pathValue);
+      }
+      i = tbl.next;
+      continue;
+    }
+    if (key.segments.length === 2 && key.segments[1] === "path") {
+      const str = parseTomlStringToken(body, i);
+      if (str !== undefined) {
+        if (str.value.length > 0) {
+          out.push(str.value);
+        }
+        i = str.next;
+        continue;
+      }
+    }
+    const valEnd = skipTomlValue(body, i);
+    i = valEnd > i ? valEnd : i + 1;
+  }
+}
+
+function collectPathFromSubtableBody(body: string, out: string[]): void {
+  let i = 0;
+  while (i < body.length) {
+    while (i < body.length && /\s/.test(body[i])) {
+      i += 1;
+    }
+    if (i >= body.length) {
+      break;
+    }
+    const key = readTomlKey(body, i);
+    if (key === undefined) {
+      const nl = body.indexOf("\n", i);
+      i = nl < 0 ? body.length : nl + 1;
+      continue;
+    }
+    i = key.next;
+    while (i < body.length && (body[i] === " " || body[i] === "\t")) {
+      i += 1;
+    }
+    if (body[i] !== "=") {
+      const nl = body.indexOf("\n", i);
+      i = nl < 0 ? body.length : nl + 1;
+      continue;
+    }
+    i += 1;
+    while (i < body.length && /\s/.test(body[i])) {
+      i += 1;
+    }
+    if (key.segments.length === 1 && key.segments[0] === "path") {
+      const str = parseTomlStringToken(body, i);
+      if (str !== undefined) {
+        if (str.value.length > 0) {
+          out.push(str.value);
+        }
+        i = str.next;
+        continue;
+      }
+    }
+    const valEnd = skipTomlValue(body, i);
+    i = valEnd > i ? valEnd : i + 1;
+  }
+}
+
+function extractCargoPathDepDirs(rawToml: string, manifestDir: string): string[] {
+  const sections = extractTomlSections(rawToml);
+  const rawPaths: string[] = [];
+  for (const sec of sections) {
+    const segs = parseTomlHeaderSegments(sec.header);
+    if (segs === undefined || segs.length === 0) {
+      continue;
+    }
+    const last = segs[segs.length - 1];
+    const isDirectDepTable =
+      (segs.length === 1 && isCargoAnyDepTableSegment(last)) ||
+      (segs.length === 2 && segs[0] === "workspace" && last === "dependencies") ||
+      (segs.length === 3 && segs[0] === "target" && isCargoAnyDepTableSegment(last)) ||
+      (segs.length === 2 && segs[0] === "patch");
+    if (isDirectDepTable) {
+      collectPathDepsFromTableBody(sec.body, rawPaths);
+      continue;
+    }
+    const prev = segs.length >= 2 ? segs[segs.length - 2] : "";
+    const isDepSubtable =
+      (segs.length === 2 && isCargoAnyDepTableSegment(prev)) ||
+      (segs.length === 3 && segs[0] === "workspace" && prev === "dependencies") ||
+      (segs.length === 4 && segs[0] === "target" && isCargoAnyDepTableSegment(prev)) ||
+      (segs.length === 3 && segs[0] === "patch");
+    if (isDepSubtable) {
+      collectPathFromSubtableBody(sec.body, rawPaths);
+    }
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const rel of rawPaths) {
+    const resolved = path.resolve(manifestDir, rel);
+    try {
+      if (fs.statSync(path.join(resolved, "Cargo.toml")).isFile()) {
+        const canon = canonicalRoot(resolved);
+        if (!seen.has(canon)) {
+          seen.add(canon);
+          out.push(canon);
+        }
+      }
+    } catch {
+      // missing or unreadable path dep
+    }
+  }
+  return out;
+}
+
+function findNearestCargoManifestDir(filePath: string): string | undefined {
+  let dir = path.dirname(filePath);
+  for (;;) {
+    try {
+      if (fs.statSync(path.join(dir, "Cargo.toml")).isFile()) {
+        return canonicalRoot(dir);
+      }
+    } catch {
+      // absent
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return undefined;
+    }
+    dir = parent;
+  }
+}
+
+export interface RustCargoMembershipResult {
+  attached: boolean;
+  reason?: string;
+}
+
+/** Pure-Node check verifying whether `filePath` belongs to a Cargo package
+ *  loaded by `projectRoot/Cargo.toml` (handling virtual `[workspace]`,
+ *  hybrid `[workspace]` + `[package]`, single `[package]`, `[workspace] exclude`,
+ *  and bounded local `path =` dependencies). */
+export function checkRustFileCargoMembership(filePath: string, projectRoot: string): RustCargoMembershipResult {
+  const canonFile = canonicalRoot(filePath);
+  const canonRoot = canonicalRoot(projectRoot);
+  const rootManifestPath = path.join(canonRoot, "Cargo.toml");
+  let rootToml: string;
+  try {
+    if (!fs.statSync(rootManifestPath).isFile()) {
+      return { attached: false, reason: "no Cargo.toml at loaded project root" };
+    }
+    rootToml = fs.readFileSync(rootManifestPath, "utf8");
+  } catch {
+    return { attached: false, reason: "no Cargo.toml at loaded project root" };
+  }
+
+  const sections = extractTomlSections(rootToml);
+  const hasRootPackage = sections.some((s) => s.header === "package");
+  const wsCfg = parseCargoWorkspaceConfig(rootToml);
+
+  const expandPathDeps = (
+    seeds: ReadonlyArray<{ dir: string; raw: string }>,
+    loadedPackageDirs: Set<string>,
+  ): void => {
+    const queue: Array<{ dir: string; raw: string }> = [...seeds];
+    const scannedDirs = new Set<string>(seeds.map((s) => s.dir));
+    while (queue.length > 0 && loadedPackageDirs.size < MAX_CARGO_PATH_DEP_CRATES) {
+      const current = queue.shift()!;
+      for (const depDir of extractCargoPathDepDirs(current.raw, current.dir)) {
+        if (loadedPackageDirs.size >= MAX_CARGO_PATH_DEP_CRATES) {
+          break;
+        }
+        loadedPackageDirs.add(depDir);
+        if (!scannedDirs.has(depDir)) {
+          scannedDirs.add(depDir);
+          try {
+            const depRaw = fs.readFileSync(path.join(depDir, "Cargo.toml"), "utf8");
+            queue.push({ dir: depDir, raw: depRaw });
+          } catch {
+            // unreadable dep manifest
+          }
+        }
+      }
+    }
+  };
+
+  if (wsCfg.isWorkspace) {
+    const excludedDirs = new Set<string>();
+    for (const exPat of wsCfg.exclude) {
+      for (const dir of expandWorkspaceMemberPattern(canonRoot, exPat)) {
+        excludedDirs.add(canonicalRoot(dir));
+      }
+    }
+    for (const exDir of excludedDirs) {
+      if (isSameOrInsideDir(canonFile, exDir)) {
+        return { attached: false, reason: "file lies under a [workspace] exclude directory" };
+      }
+    }
+
+    const loadedPackageDirs = new Set<string>();
+    const seedManifests: Array<{ dir: string; raw: string }> = [{ dir: canonRoot, raw: rootToml }];
+    if (hasRootPackage) {
+      loadedPackageDirs.add(canonRoot);
+    }
+    for (const memPat of wsCfg.members) {
+      for (const dir of expandWorkspaceMemberPattern(canonRoot, memPat)) {
+        const canonDir = canonicalRoot(dir);
+        let excluded = false;
+        for (const exDir of excludedDirs) {
+          if (isSameOrInsideDir(canonDir, exDir)) {
+            excluded = true;
+            break;
+          }
+        }
+        if (excluded || (canonDir === canonRoot && !hasRootPackage)) {
+          continue;
+        }
+        try {
+          const manifestPath = path.join(canonDir, "Cargo.toml");
+          if (fs.statSync(manifestPath).isFile()) {
+            loadedPackageDirs.add(canonDir);
+            if (canonDir !== canonRoot) {
+              seedManifests.push({ dir: canonDir, raw: fs.readFileSync(manifestPath, "utf8") });
+            }
+          }
+        } catch {
+          // missing member Cargo.toml
+        }
+      }
+    }
+    expandPathDeps(seedManifests, loadedPackageDirs);
+
+    const nearestManifestDir = findNearestCargoManifestDir(canonFile);
+    if (nearestManifestDir !== undefined && loadedPackageDirs.has(nearestManifestDir)) {
+      return { attached: true };
+    }
+    return { attached: false, reason: "file does not belong to any loaded Cargo workspace member" };
+  }
+
+  if (!hasRootPackage) {
+    return { attached: false, reason: "Cargo.toml at loaded project root declares neither [package] nor [workspace]" };
+  }
+
+  const loadedPackageDirs = new Set<string>([canonRoot]);
+  expandPathDeps([{ dir: canonRoot, raw: rootToml }], loadedPackageDirs);
+  const nearestManifestDir = findNearestCargoManifestDir(canonFile);
+  if (nearestManifestDir !== undefined && loadedPackageDirs.has(nearestManifestDir)) {
+    return { attached: true };
+  }
+  if (isSameOrInsideDir(canonFile, canonRoot)) {
+    return {
+      attached: false,
+      reason: "file belongs to a nested unreferenced Cargo.toml outside the loaded Cargo package",
+    };
+  }
+  return { attached: false, reason: "file is outside the loaded Cargo package" };
 }
 
 /** Discover optional non-default Cargo features across a Rust workspace and its
@@ -963,7 +1383,7 @@ export function discoverCargoOptionalFeatures(workspaceRoot: string, projectRoot
     }
     entries.sort((a, b) => compareCodeUnit(a.name, b.name));
     for (const ent of entries) {
-      if (!ent.isDirectory() || ent.name.startsWith(".") || CARGO_SKIP_DIRS.has(ent.name)) {
+      if (!ent.isDirectory() || ent.name.startsWith(".") || CARGO_SKIP_DIRS.has(ent.name.toLowerCase())) {
         continue;
       }
       walkManifests(path.join(canonDir, ent.name), depth + 1);
@@ -3561,7 +3981,7 @@ function collectWorkspaceRsFiles(roots: readonly string[]): { files: string[]; s
       }
       const full = path.join(canonDir, ent.name);
       if (ent.isDirectory()) {
-        if (CARGO_SKIP_DIRS.has(ent.name)) {
+        if (CARGO_SKIP_DIRS.has(ent.name.toLowerCase())) {
           continue;
         }
         walk(full);
@@ -4147,16 +4567,43 @@ export function extractCandidateFeatureNames(candidates: readonly InactiveCfgCan
 
 /** Build a concise `meta.warnings[]` entry whenever inactive `#[cfg(feature)]`
  *  candidates are surfaced (or were omitted by a tight budget while preserving
- *  an inactive-feature `unverifiedReason`). */
+ *  an inactive-feature `unverifiedReason`). Preserves the full untruncated
+ *  candidate count and feature set carried in `fallbackUnverifiedReason` when
+ *  `candidates` was trimmed by `--budget` or `maxWindowBytes`. */
 export function inactiveFeatureWarningsFor(
   candidates: readonly InactiveCfgCandidate[] | undefined,
   fallbackUnverifiedReason?: string,
 ): string[] {
   if (candidates !== undefined && candidates.length > 0) {
-    const features = extractCandidateFeatureNames(candidates);
+    const featureSet = new Set<string>(extractCandidateFeatureNames(candidates));
+    let totalCount = candidates.length;
+    if (fallbackUnverifiedReason !== undefined) {
+      const countMatch = /(\d+)(?:\s+of\s+(\d+))?\s+inactive #\[cfg\(feature\)\] candidate\(s\)/.exec(
+        fallbackUnverifiedReason,
+      );
+      if (countMatch !== null) {
+        const parsedTotal = Number.parseInt(countMatch[2] ?? countMatch[1], 10);
+        if (Number.isFinite(parsedTotal) && parsedTotal > totalCount) {
+          totalCount = parsedTotal;
+        }
+      }
+      const featMatch = /inactive #\[cfg\(feature\)\] candidate\(s\)(?:\s+\(truncated\))?:\s*([^;]+)/.exec(
+        fallbackUnverifiedReason,
+      );
+      if (featMatch !== null) {
+        for (const raw of featMatch[1].split(",")) {
+          const name = raw.trim();
+          if (name.length > 0) {
+            featureSet.add(name);
+          }
+        }
+      }
+    }
+    const features = [...featureSet].sort(compareCodeUnit);
     const featSuffix = features.length > 0 ? `: ${features.join(", ")}` : "";
+    const shownSuffix = totalCount > candidates.length ? ` (${candidates.length} shown)` : "";
     return [
-      `inactive #[cfg(feature)] warning: ${candidates.length} candidate(s) found under inactive Cargo feature(s)${featSuffix}`,
+      `inactive #[cfg(feature)] warning: ${totalCount} candidate(s) found under inactive Cargo feature(s)${shownSuffix}${featSuffix}`,
     ];
   }
   if (fallbackUnverifiedReason !== undefined && fallbackUnverifiedReason.includes("inactive #[cfg(feature)]")) {

@@ -170,48 +170,79 @@ function skipLeadingDocComments(
   languageId: string,
 ): number {
   const isPython = languageId === "python";
+  const isRust = languageId === "rust";
   let line = triviaStart0;
-  let inBlock = false;
+  let blockDepth = 0;
+
   while (line < head0) {
-    const trimmed = (lines[line] ?? "").trim();
-    if (inBlock) {
-      if (trimmed.includes("*/")) {
-        inBlock = false;
+    const raw = lines[line] ?? "";
+    if (isPython) {
+      const trimmed = raw.trim();
+      if (trimmed === "" || trimmed.startsWith("#")) {
+        line++;
+        continue;
       }
-      line++;
-      continue;
+      break;
     }
-    if (trimmed === "") {
-      line++;
-      continue;
-    }
-    if (!isPython && trimmed.startsWith("//")) {
-      line++;
-      continue;
-    }
-    if (!isPython && trimmed.startsWith("/*")) {
-      if (!trimmed.includes("*/")) {
-        inBlock = true;
+
+    let i = 0;
+    let stoppedOnNonComment = false;
+    while (i < raw.length) {
+      if (blockDepth > 0) {
+        if (isRust && raw[i] === "/" && raw[i + 1] === "*") {
+          blockDepth += 1;
+          i += 2;
+          continue;
+        }
+        if (raw[i] === "*" && raw[i + 1] === "/") {
+          blockDepth -= 1;
+          i += 2;
+          continue;
+        }
+        i += 1;
+        continue;
       }
-      line++;
-      continue;
+
+      const ch = raw[i];
+      if (ch === " " || ch === "\t" || ch === "\r") {
+        i += 1;
+        continue;
+      }
+      if (ch === "/" && raw[i + 1] === "/") {
+        break;
+      }
+      if (ch === "/" && raw[i + 1] === "*") {
+        blockDepth = 1;
+        i += 2;
+        continue;
+      }
+      stoppedOnNonComment = true;
+      break;
     }
-    if (isPython && trimmed.startsWith("#")) {
-      line++;
-      continue;
+
+    if (stoppedOnNonComment) {
+      break;
     }
-    break;
+    line++;
   }
   return Math.min(line, head0);
 }
 
-function hasBlankLineBetween(lines: readonly string[], from0: number, to0: number): boolean {
-  for (let i = from0; i < to0; i++) {
-    if ((lines[i] ?? "").trim() === "") {
-      return true;
+const MAX_LEADING_TRIVIA_FALLBACK_SCAN_LINES = 200;
+
+function leadingIndentWidth(line: string): number {
+  let width = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === " ") {
+      width += 1;
+    } else if (ch === "\t") {
+      width += 4;
+    } else {
+      break;
     }
   }
-  return false;
+  return width;
 }
 
 function isTsLikeBodyLanguage(languageId: string): boolean {
@@ -223,38 +254,158 @@ function isTsLikeBodyLanguage(languageId: string): boolean {
   );
 }
 
+export type LeadingTriviaComment =
+  | { kind: "line"; text: string }
+  | { kind: "block"; isJsDoc: boolean; lines: string[]; closedOnHeadLine: boolean };
+
+const TS_REGEX_PREFIX_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "in",
+  "of",
+  "instanceof",
+  "typeof",
+  "void",
+  "delete",
+  "yield",
+  "await",
+  "else",
+  "do",
+  "new",
+]);
+
+/** If `line[start]` opens a single-line JS/TS regex literal (`/pattern/flags`),
+ *  return the index immediately after its closing `/` and flags; otherwise `-1`.
+ *  Callers must check `//` and `/*` comments before invoking this helper. */
+function trySkipTsRegexLiteral(line: string, start: number): number {
+  if (line[start] !== "/" || line[start + 1] === "/" || line[start + 1] === "*") {
+    return -1;
+  }
+  let inClass = false;
+  let i = start + 1;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === "\\") {
+      if (i + 1 >= line.length) {
+        return -1;
+      }
+      i += 2;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") {
+        inClass = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/") {
+      i += 1;
+      while (i < line.length && /[A-Za-z]/.test(line[i])) {
+        i += 1;
+      }
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/** Advance one non-delimiter token inside a JS/TS decorator expression and
+ *  update `canStartRegex` so regex literals are distinguished from `/`. */
+function advanceTsRegexContextToken(
+  line: string,
+  i: number,
+  state: { canStartRegex: boolean; afterDot: boolean },
+): number {
+  const ch = line[i];
+  if (ch === " " || ch === "\t" || ch === "\r") {
+    return i + 1;
+  }
+  if (ch === ".") {
+    state.canStartRegex = false;
+    state.afterDot = true;
+    return i + 1;
+  }
+  if (/[A-Za-z_$]/.test(ch)) {
+    let end = i + 1;
+    while (end < line.length && /[A-Za-z0-9_$]/.test(line[end])) {
+      end += 1;
+    }
+    const word = line.slice(i, end);
+    state.canStartRegex = !state.afterDot && TS_REGEX_PREFIX_KEYWORDS.has(word);
+    state.afterDot = false;
+    return end;
+  }
+  if (/[0-9]/.test(ch)) {
+    state.canStartRegex = false;
+    state.afterDot = false;
+    return i + 1;
+  }
+  if ((ch === "+" && line[i + 1] === "+") || (ch === "-" && line[i + 1] === "-")) {
+    state.afterDot = false;
+    return i + 2;
+  }
+  if (ch === "!") {
+    // Preserve unary `!` (canStartRegex=true -> !/re/) vs postfix TS non-null `x!` (false -> x! / y).
+    state.afterDot = false;
+    return i + 1;
+  }
+  state.canStartRegex = true;
+  state.afterDot = false;
+  return i + 1;
+}
+
 /** Audit whether `[start0, head0 - 1]` consists strictly of contiguous leading
  *  trivia (comments, doc comments, attributes/decorators, or multi-line
  *  attribute/block-comment continuations) with ZERO sibling declaration/code
  *  tokens on any line. Returns `head0` if valid, or the 0-based index of the
- *  offending non-trivia line. */
-function auditPureLeadingTrivia(
+ *  offending non-trivia line. When `comments` is supplied, records every
+ *  top-level line/block comment encountered outside attributes and strings. */
+function scanLeadingTrivia(
   lines: readonly string[],
   start0: number,
   head0: number,
   languageId: string,
   allowAttributeCloseOnHead = false,
+  comments?: LeadingTriviaComment[],
 ): number {
   const isRust = languageId === "rust";
   const isCSharp = languageId === "csharp";
   const isPython = languageId === "python";
-  const isDecoratorLang = isPython || isTsLikeBodyLanguage(languageId);
+  const isTsLike = isTsLikeBodyLanguage(languageId);
+  const isDecoratorLang = isPython || isTsLike;
 
   let blockCommentDepth = 0;
   let attrKind: "bracket" | "decorator" | null = null;
   let attrDepth = 0;
   let literal: string | undefined;
+  const templateExprBraceDepths: number[] = [];
+  const tsRegexState = { canStartRegex: true, afterDot: false };
   let rawHashes = -1;
   let csVerbatimString = false;
   let csRawQuotes = 0;
+  let topBlockLines: string[] | undefined;
+  let topBlockIsJsDoc = false;
+  let topBlockLineStart = 0;
 
   for (let idx = start0; idx < head0; idx++) {
     const line = lines[idx] ?? "";
     if (blockCommentDepth === 0 && attrKind === null && line.trim() === "") {
       return idx;
     }
+    if (topBlockLines !== undefined) {
+      topBlockLineStart = 0;
+    }
 
     let afterDecoratorChain = false;
+    let literalContinued = false;
     let i = 0;
     while (i < line.length) {
       const ch = line[i];
@@ -267,6 +418,16 @@ function auditPureLeadingTrivia(
         }
         if (ch === "*" && line[i + 1] === "/") {
           blockCommentDepth -= 1;
+          if (blockCommentDepth === 0 && topBlockLines !== undefined) {
+            topBlockLines.push(line.slice(topBlockLineStart, i));
+            comments?.push({
+              kind: "block",
+              isJsDoc: topBlockIsJsDoc,
+              lines: topBlockLines,
+              closedOnHeadLine: false,
+            });
+            topBlockLines = undefined;
+          }
           i += 2;
           continue;
         }
@@ -336,11 +497,24 @@ function auditPureLeadingTrivia(
             continue;
           }
           if (ch === "\\") {
+            if (!isCSharp && (i === line.length - 1 || (i === line.length - 2 && line[i + 1] === "\r"))) {
+              literalContinued = true;
+            }
+            i += 2;
+            continue;
+          }
+          if (literal === "`" && isTsLike && ch === "$" && line[i + 1] === "{") {
+            literal = undefined;
+            templateExprBraceDepths.push(0);
+            tsRegexState.canStartRegex = true;
+            tsRegexState.afterDot = false;
             i += 2;
             continue;
           }
           if (ch === literal) {
             literal = undefined;
+            tsRegexState.canStartRegex = false;
+            tsRegexState.afterDot = false;
           }
           i += 1;
           continue;
@@ -355,6 +529,15 @@ function auditPureLeadingTrivia(
           blockCommentDepth = 1;
           i += 2;
           continue;
+        }
+        if (isTsLike && attrKind === "decorator" && ch === "/" && tsRegexState.canStartRegex) {
+          const regexEnd = trySkipTsRegexLiteral(line, i);
+          if (regexEnd > i) {
+            tsRegexState.canStartRegex = false;
+            tsRegexState.afterDot = false;
+            i = regexEnd;
+            continue;
+          }
         }
         if (isRust && (ch === "r" || ch === "b" || ch === "c")) {
           const prev = i > 0 ? line[i - 1] : "";
@@ -410,7 +593,7 @@ function auditPureLeadingTrivia(
           i += 1;
           continue;
         }
-        if (ch === "`" && isTsLikeBodyLanguage(languageId)) {
+        if (ch === "`" && isTsLike) {
           literal = "`";
           i += 1;
           continue;
@@ -428,6 +611,28 @@ function auditPureLeadingTrivia(
             continue;
           }
         }
+        if (isTsLike && templateExprBraceDepths.length > 0) {
+          if (ch === "{") {
+            templateExprBraceDepths[templateExprBraceDepths.length - 1] += 1;
+            tsRegexState.canStartRegex = true;
+            tsRegexState.afterDot = false;
+            i += 1;
+            continue;
+          }
+          if (ch === "}") {
+            const topIdx = templateExprBraceDepths.length - 1;
+            if (templateExprBraceDepths[topIdx] > 0) {
+              templateExprBraceDepths[topIdx] -= 1;
+              tsRegexState.canStartRegex = true;
+              tsRegexState.afterDot = false;
+            } else {
+              templateExprBraceDepths.pop();
+              literal = "`";
+            }
+            i += 1;
+            continue;
+          }
+        }
         if (attrKind === "bracket") {
           if (ch === "[") {
             attrDepth += 1;
@@ -441,13 +646,20 @@ function auditPureLeadingTrivia(
         } else {
           if (ch === "(" || ch === "[" || ch === "{") {
             attrDepth += 1;
+            tsRegexState.canStartRegex = true;
+            tsRegexState.afterDot = false;
           } else if (ch === ")" || ch === "]" || ch === "}") {
             attrDepth -= 1;
-            if (attrDepth <= 0) {
+            tsRegexState.canStartRegex = ch === "}";
+            tsRegexState.afterDot = false;
+            if (attrDepth <= 0 && templateExprBraceDepths.length === 0) {
               attrKind = null;
               attrDepth = 0;
               afterDecoratorChain = true;
             }
+          } else if (isTsLike) {
+            i = advanceTsRegexContextToken(line, i, tsRegexState);
+            continue;
           }
         }
         i += 1;
@@ -459,13 +671,20 @@ function auditPureLeadingTrivia(
         continue;
       }
       if (!isPython && ch === "/" && line[i + 1] === "/") {
+        comments?.push({ kind: "line", text: line.slice(i) });
         break;
       }
       if (isPython && ch === "#") {
+        comments?.push({ kind: "line", text: line.slice(i) });
         break;
       }
       if (!isPython && ch === "/" && line[i + 1] === "*") {
         blockCommentDepth = 1;
+        if (comments !== undefined) {
+          topBlockIsJsDoc = line[i + 2] === "*" && line[i + 3] !== "*" && line[i + 3] !== "/";
+          topBlockLines = [];
+          topBlockLineStart = Math.min(line.length, i + (topBlockIsJsDoc ? 3 : 2));
+        }
         i += 2;
         continue;
       }
@@ -513,18 +732,27 @@ function auditPureLeadingTrivia(
         if (ch === "(" || ch === "[") {
           attrKind = "decorator";
           attrDepth = 1;
+          tsRegexState.canStartRegex = true;
+          tsRegexState.afterDot = false;
           afterDecoratorChain = false;
           i += 1;
           continue;
         }
-        if (isTsLikeBodyLanguage(languageId) && ch === "<") {
+        if (isTsLike && ch === "<") {
           let angle = 1;
           let k = i + 1;
           let innerQuote: string | undefined;
+          const innerTplBraces: number[] = [];
           while (k < line.length && angle > 0) {
             const c = line[k];
             if (innerQuote !== undefined) {
               if (c === "\\") {
+                k += 2;
+                continue;
+              }
+              if (innerQuote === "`" && c === "$" && line[k + 1] === "{") {
+                innerQuote = undefined;
+                innerTplBraces.push(0);
                 k += 2;
                 continue;
               }
@@ -533,6 +761,24 @@ function auditPureLeadingTrivia(
               }
               k += 1;
               continue;
+            }
+            if (innerTplBraces.length > 0) {
+              if (c === "{") {
+                innerTplBraces[innerTplBraces.length - 1] += 1;
+                k += 1;
+                continue;
+              }
+              if (c === "}") {
+                const top = innerTplBraces.length - 1;
+                if (innerTplBraces[top] > 0) {
+                  innerTplBraces[top] -= 1;
+                } else {
+                  innerTplBraces.pop();
+                  innerQuote = "`";
+                }
+                k += 1;
+                continue;
+              }
             }
             if (c === '"' || c === "'" || c === "`") {
               innerQuote = c;
@@ -547,7 +793,7 @@ function auditPureLeadingTrivia(
             else if (c === ">") angle -= 1;
             k += 1;
           }
-          if (angle === 0) {
+          if (angle === 0 && innerQuote === undefined && innerTplBraces.length === 0) {
             i = k;
             continue;
           }
@@ -577,10 +823,16 @@ function auditPureLeadingTrivia(
       return idx;
     }
 
-    // Regular Rust strings, JS/TS template backticks, and Python triple-quoted
-    // strings legally span newlines; reset only single-line string literals.
+    if (blockCommentDepth > 0 && topBlockLines !== undefined) {
+      topBlockLines.push(line.slice(topBlockLineStart));
+    }
+
+    // Regular Rust strings, JS/TS template backticks, Python triple-quoted
+    // strings, and backslash line-continued strings (!isCSharp) legally span
+    // newlines; reset only uncontinued single-line string literals.
     if (
       literal !== undefined &&
+      !literalContinued &&
       literal !== "`" &&
       literal.length !== 3 &&
       !(isRust && literal === '"')
@@ -595,12 +847,13 @@ function auditPureLeadingTrivia(
     rawHashes < 0 &&
     !csVerbatimString &&
     csRawQuotes === 0 &&
-    literal === undefined
+    literal === undefined &&
+    templateExprBraceDepths.length === 0
   ) {
     return head0;
   }
 
-  if (allowAttributeCloseOnHead && attrKind !== null && head0 < lines.length) {
+  if (allowAttributeCloseOnHead && (attrKind !== null || blockCommentDepth > 0) && head0 < lines.length) {
     const headLine = lines[head0] ?? "";
     let i = 0;
     while (i < headLine.length) {
@@ -613,6 +866,27 @@ function auditPureLeadingTrivia(
         }
         if (ch === "*" && headLine[i + 1] === "/") {
           blockCommentDepth -= 1;
+          if (
+            blockCommentDepth === 0 &&
+            attrKind === null &&
+            rawHashes < 0 &&
+            !csVerbatimString &&
+            csRawQuotes === 0 &&
+            literal === undefined &&
+            templateExprBraceDepths.length === 0
+          ) {
+            if (topBlockLines !== undefined) {
+              topBlockLines.push(headLine.slice(0, i));
+              comments?.push({
+                kind: "block",
+                isJsDoc: topBlockIsJsDoc,
+                lines: topBlockLines,
+                closedOnHeadLine: true,
+              });
+              topBlockLines = undefined;
+            }
+            return head0;
+          }
           i += 2;
           continue;
         }
@@ -683,8 +957,18 @@ function auditPureLeadingTrivia(
           i += 2;
           continue;
         }
+        if (literal === "`" && isTsLike && ch === "$" && headLine[i + 1] === "{") {
+          literal = undefined;
+          templateExprBraceDepths.push(0);
+          tsRegexState.canStartRegex = true;
+          tsRegexState.afterDot = false;
+          i += 2;
+          continue;
+        }
         if (ch === literal) {
           literal = undefined;
+          tsRegexState.canStartRegex = false;
+          tsRegexState.afterDot = false;
         }
         i += 1;
         continue;
@@ -699,6 +983,15 @@ function auditPureLeadingTrivia(
         blockCommentDepth = 1;
         i += 2;
         continue;
+      }
+      if (isTsLike && attrKind === "decorator" && ch === "/" && tsRegexState.canStartRegex) {
+        const regexEnd = trySkipTsRegexLiteral(headLine, i);
+        if (regexEnd > i) {
+          tsRegexState.canStartRegex = false;
+          tsRegexState.afterDot = false;
+          i = regexEnd;
+          continue;
+        }
       }
       if (isRust && (ch === "r" || ch === "b" || ch === "c")) {
         const prev = i > 0 ? headLine[i - 1] : "";
@@ -754,7 +1047,7 @@ function auditPureLeadingTrivia(
         i += 1;
         continue;
       }
-      if (ch === "`" && isTsLikeBodyLanguage(languageId)) {
+      if (ch === "`" && isTsLike) {
         literal = "`";
         i += 1;
         continue;
@@ -772,6 +1065,28 @@ function auditPureLeadingTrivia(
           continue;
         }
       }
+      if (isTsLike && templateExprBraceDepths.length > 0) {
+        if (ch === "{") {
+          templateExprBraceDepths[templateExprBraceDepths.length - 1] += 1;
+          tsRegexState.canStartRegex = true;
+          tsRegexState.afterDot = false;
+          i += 1;
+          continue;
+        }
+        if (ch === "}") {
+          const topIdx = templateExprBraceDepths.length - 1;
+          if (templateExprBraceDepths[topIdx] > 0) {
+            templateExprBraceDepths[topIdx] -= 1;
+            tsRegexState.canStartRegex = true;
+            tsRegexState.afterDot = false;
+          } else {
+            templateExprBraceDepths.pop();
+            literal = "`";
+          }
+          i += 1;
+          continue;
+        }
+      }
       if (attrKind === "bracket") {
         if (ch === "[") {
           attrDepth += 1;
@@ -784,11 +1099,18 @@ function auditPureLeadingTrivia(
       } else {
         if (ch === "(" || ch === "[" || ch === "{") {
           attrDepth += 1;
+          tsRegexState.canStartRegex = true;
+          tsRegexState.afterDot = false;
         } else if (ch === ")" || ch === "]" || ch === "}") {
           attrDepth -= 1;
-          if (attrDepth <= 0) {
+          tsRegexState.canStartRegex = ch === "}";
+          tsRegexState.afterDot = false;
+          if (attrDepth <= 0 && templateExprBraceDepths.length === 0) {
             return head0;
           }
+        } else if (isTsLike) {
+          i = advanceTsRegexContextToken(headLine, i, tsRegexState);
+          continue;
         }
       }
       i += 1;
@@ -796,6 +1118,31 @@ function auditPureLeadingTrivia(
   }
 
   return start0;
+}
+
+function auditPureLeadingTrivia(
+  lines: readonly string[],
+  start0: number,
+  head0: number,
+  languageId: string,
+  allowAttributeCloseOnHead = false,
+): number {
+  return scanLeadingTrivia(lines, start0, head0, languageId, allowAttributeCloseOnHead);
+}
+
+/** Collect top-level line and block comments from validated leading trivia in
+ *  `[start0, head0)` without ever reading inside multi-line attribute/decorator
+ *  strings or nested non-doc block comments. */
+export function collectLeadingTriviaComments(
+  lines: readonly string[],
+  start0: number,
+  head0: number,
+  languageId: string,
+  allowAttributeCloseOnHead = languageId !== "python",
+): LeadingTriviaComment[] {
+  const comments: LeadingTriviaComment[] = [];
+  const end = scanLeadingTrivia(lines, start0, head0, languageId, allowAttributeCloseOnHead, comments);
+  return end === head0 ? comments : [];
 }
 
 /** Return the earliest 0-based line in `[candidateStart0, head0]` whose entire
@@ -816,6 +1163,53 @@ export function findStrictLeadingTriviaStart(
     start = badLine + 1;
   }
   return head0;
+}
+
+/** Return the earliest 0-based line of attached leading trivia (docs, comments,
+ *  attributes/decorators) for the declaration heading at `head0`. Runs
+ *  `attachRunStart` first, then falls back to a bounded upward
+ *  `findStrictLeadingTriviaStart` scan for non-Python languages when a
+ *  multi-line attribute/decorator closes at column 0 on `head0` or spans an
+ *  internal blank line. */
+export function findAttachedLeadingTriviaStart(
+  lines: readonly string[],
+  head0: number,
+  languageId: string,
+  allowAttrCloseOnHead = languageId !== "python",
+): number {
+  if (head0 <= 0 || head0 >= lines.length) {
+    return Math.max(0, Math.min(head0, lines.length));
+  }
+  const getLine = (idx: number): string => (idx >= 0 && idx < lines.length ? lines[idx] : "");
+  const lineComments = languageId === "python" ? ["#"] : [];
+  const start0 = findStrictLeadingTriviaStart(
+    lines,
+    attachRunStart(getLine, head0, lineComments),
+    head0,
+    languageId,
+    allowAttrCloseOnHead,
+  );
+  if (
+    allowAttrCloseOnHead &&
+    languageId !== "python" &&
+    (start0 === head0 ||
+      (start0 > 0 &&
+        ((lines[start0 - 1] ?? "").trim() === "" ||
+          leadingIndentWidth(lines[start0 - 1] ?? "") > leadingIndentWidth(lines[head0] ?? "") ||
+          /(?:[\])]|\*\/)/.test(lines[start0 - 1] ?? ""))))
+  ) {
+    const fallbackStart0 = findStrictLeadingTriviaStart(
+      lines,
+      Math.max(0, head0 - MAX_LEADING_TRIVIA_FALLBACK_SCAN_LINES),
+      head0,
+      languageId,
+      true,
+    );
+    if (fallbackStart0 < start0) {
+      return fallbackStart0;
+    }
+  }
+  return start0;
 }
 
 export interface SymbolBodySlice {
@@ -860,13 +1254,7 @@ export function computeSymbolBodySpan(
   const lineComments = opts.languageId === "python" ? ["#"] : [];
   const head0 = declarationHeadLine(getLine, Math.min(rangeStart0, defLine0), defLine0, lineComments);
   const allowAttrCloseOnHead = opts.languageId !== "python";
-  let withDocStart0 = findStrictLeadingTriviaStart(
-    lines,
-    attachRunStart(getLine, head0, lineComments),
-    head0,
-    opts.languageId,
-    allowAttrCloseOnHead,
-  );
+  let withDocStart0 = findAttachedLeadingTriviaStart(lines, head0, opts.languageId, allowAttrCloseOnHead);
   let fullEnd0 = rangeEnd0;
 
   if (opts.isCallable) {
@@ -889,11 +1277,7 @@ export function computeSymbolBodySpan(
           opts.languageId,
           allowAttrCloseOnHead,
         );
-        if (
-          opts.languageId !== "python" &&
-          strictSlicedStart0 < withDocStart0 &&
-          !hasBlankLineBetween(lines, strictSlicedStart0, withDocStart0)
-        ) {
+        if (opts.languageId !== "python" && strictSlicedStart0 < withDocStart0) {
           withDocStart0 = strictSlicedStart0;
         }
         if (slicedEnd0 > fullEnd0) {

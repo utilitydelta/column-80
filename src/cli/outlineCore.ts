@@ -11,7 +11,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { pathToFileURL } from "url";
 import { isGoExportedName, parseGoReceiverSymbol } from "../core/goExtraction";
-import { attachRunStart, declarationHeadLine } from "../core/symbols";
+import { declarationHeadLine } from "../core/symbols";
 import type { KindScheme } from "../core/tightenRatify";
 import {
   containerAliasesFor,
@@ -36,7 +36,7 @@ import {
   type DocumentSymbolCapable,
   type OutlineSymbolKind,
 } from "./addressing";
-import { findStrictLeadingTriviaStart } from "./bodyCore";
+import { collectLeadingTriviaComments, findAttachedLeadingTriviaStart } from "./bodyCore";
 import { languageForFile } from "./language";
 import { canonicalRoot } from "./paths";
 import {
@@ -555,32 +555,19 @@ function extractPythonBodyDocstring(lines: readonly string[], defLine0: number, 
   return undefined;
 }
 
-function extractBlockDocSummary(
-  lines: readonly string[],
-  startIdx: number,
-  limitExclusive: number,
-  requireJsDoc: boolean,
-): string | undefined {
-  const firstLine = lines[startIdx].trim();
-  if (requireJsDoc && !firstLine.startsWith("/**")) {
+/** Extract the first non-tag summary line from the already-delimited interior
+ *  lines of a top-level block comment (or the first `@tag` line as fallback). */
+function extractBlockDocSummaryFromLines(contentLines: readonly string[]): string | undefined {
+  if (contentLines.length === 0) {
     return undefined;
   }
-  const openLen = firstLine.startsWith("/**") ? 3 : 2;
-  const afterOpen = firstLine.slice(openLen);
-  const sameLineClose = afterOpen.indexOf("*/");
-  if (sameLineClose >= 0) {
-    return clampDocSummary(afterOpen.slice(0, sameLineClose).replace(/^\*+/, ""));
-  }
-  const firstCandidate = clampDocSummary(afterOpen.replace(/^\*+/, ""));
+  const firstCandidate = clampDocSummary(contentLines[0].trim().replace(/^\*+/, ""));
   if (firstCandidate !== undefined && !firstCandidate.startsWith("@")) {
     return firstCandidate;
   }
   let fallbackTag: string | undefined = firstCandidate;
-  for (let i = startIdx + 1; i < limitExclusive; i++) {
-    const raw = lines[i].trim();
-    const closePos = raw.indexOf("*/");
-    const segment = closePos >= 0 ? raw.slice(0, closePos) : raw;
-    const stripped = segment.replace(/^\*\s?/, "").trim();
+  for (let i = 1; i < contentLines.length; i++) {
+    const stripped = contentLines[i].trim().replace(/^\*\s?/, "").trim();
     if (stripped.length > 0) {
       if (!stripped.startsWith("@")) {
         return clampDocSummary(stripped);
@@ -588,9 +575,6 @@ function extractBlockDocSummary(
       if (fallbackTag === undefined) {
         fallbackTag = clampDocSummary(stripped);
       }
-    }
-    if (closePos >= 0) {
-      break;
     }
   }
   return fallbackTag;
@@ -709,24 +693,19 @@ export function extractAttachedDocSummary(
   if (defLine0 < 0 || defLine0 >= lines.length) {
     return undefined;
   }
-  const getLine = (idx: number): string => (idx >= 0 && idx < lines.length ? lines[idx] : "");
-  const lineComments = languageId === "python" ? ["#"] : [];
 
   if (languageId === "python") {
     const bodyDoc = extractPythonBodyDocstring(lines, defLine0, endLine0);
     if (bodyDoc !== undefined) {
       return bodyDoc;
     }
-    const triviaStart0 = findStrictLeadingTriviaStart(
-      lines,
-      attachRunStart(getLine, defLine0, lineComments),
-      defLine0,
-      languageId,
-    );
-    for (let i = triviaStart0; i < defLine0; i++) {
-      const trimmed = lines[i].trim();
-      if (trimmed.startsWith("#")) {
-        const text = trimmed.replace(/^#+\s*/, "").trim();
+    const triviaStart0 = findAttachedLeadingTriviaStart(lines, defLine0, languageId, false);
+    if (triviaStart0 >= defLine0) {
+      return undefined;
+    }
+    for (const comment of collectLeadingTriviaComments(lines, triviaStart0, defLine0, languageId, false)) {
+      if (comment.kind === "line") {
+        const text = comment.text.replace(/^#+\s*/, "").trim();
         if (text.length > 0 && !/^(?:type:|noqa\b|pyright:|pylint:|pragma:)/i.test(text)) {
           return clampDocSummary(text);
         }
@@ -735,101 +714,68 @@ export function extractAttachedDocSummary(
     return undefined;
   }
 
-  const triviaStart0 = findStrictLeadingTriviaStart(
-    lines,
-    attachRunStart(getLine, defLine0, lineComments),
-    defLine0,
-    languageId,
-    true,
-  );
+  const triviaStart0 = findAttachedLeadingTriviaStart(lines, defLine0, languageId, true);
   if (triviaStart0 >= defLine0) {
     return undefined;
   }
 
+  const comments = collectLeadingTriviaComments(lines, triviaStart0, defLine0, languageId, true);
+
   if (languageId === "rust") {
-    let i = triviaStart0;
-    while (i < defLine0) {
-      const trimmed = lines[i].trim();
-      if (/^\/\/\/(?!\/)/.test(trimmed)) {
-        const summary = clampDocSummary(trimmed.slice(3));
+    for (const comment of comments) {
+      if (comment.kind === "line") {
+        if (/^\/\/\/(?!\/)/.test(comment.text)) {
+          const summary = clampDocSummary(comment.text.slice(3));
+          if (summary !== undefined) {
+            return summary;
+          }
+        }
+      } else if (comment.isJsDoc) {
+        const summary = extractBlockDocSummaryFromLines(comment.lines);
         if (summary !== undefined) {
           return summary;
         }
-        i++;
-        continue;
       }
-      if (trimmed.startsWith("/**") && !trimmed.startsWith("/***")) {
-        const summary = extractBlockDocSummary(lines, i, defLine0, true);
-        if (summary !== undefined) {
-          return summary;
-        }
-        while (i < defLine0 && !lines[i].includes("*/")) {
-          i++;
-        }
-        i++;
-        continue;
-      }
-      i++;
     }
     return undefined;
   }
 
   if (languageId === "go") {
-    let i = triviaStart0;
-    while (i < defLine0) {
-      const trimmed = lines[i].trim();
-      if (trimmed.startsWith("//")) {
-        if (!/^\/\/(?:go:|line\s|extern\s|\+build\b)/.test(trimmed)) {
-          const summary = clampDocSummary(trimmed.slice(2));
+    for (const comment of comments) {
+      if (comment.kind === "line") {
+        if (!/^\/\/(?:go:|line\s|extern\s|\+build\b)/.test(comment.text)) {
+          const summary = clampDocSummary(comment.text.slice(2));
           if (summary !== undefined) {
             return summary;
           }
         }
-        i++;
-        continue;
-      }
-      if (trimmed.startsWith("/*")) {
-        const summary = extractBlockDocSummary(lines, i, defLine0, false);
+      } else {
+        const summary = extractBlockDocSummaryFromLines(comment.lines);
         if (summary !== undefined) {
           return summary;
         }
-        while (i < defLine0 && !lines[i].includes("*/")) {
-          i++;
-        }
-        i++;
-        continue;
       }
-      i++;
     }
     return undefined;
   }
 
   if (isTsLike(languageId)) {
-    let i = triviaStart0;
-    while (i < defLine0) {
-      const trimmed = lines[i].trim();
-      if (trimmed.startsWith("/**") && !trimmed.startsWith("/***")) {
-        const summary = extractBlockDocSummary(lines, i, defLine0, true);
+    for (const comment of comments) {
+      if (comment.kind === "block" && comment.isJsDoc) {
+        const summary = extractBlockDocSummaryFromLines(comment.lines);
         if (summary !== undefined) {
           return summary;
         }
-        while (i < defLine0 && !lines[i].includes("*/")) {
-          i++;
-        }
-        i++;
-        continue;
       }
-      i++;
     }
     return undefined;
   }
 
   if (languageId === "csharp") {
     const xmlLines: string[] = [];
-    for (let i = triviaStart0; i < defLine0; i++) {
-      const trimmed = lines[i].trim();
-      if (/^\/\/\/(?!\/)/.test(trimmed)) {
-        xmlLines.push(lines[i]);
+    for (const comment of comments) {
+      if (comment.kind === "line" && /^\/\/\/(?!\/)/.test(comment.text)) {
+        xmlLines.push(comment.text);
       }
     }
     return extractCSharpXmlDocSummary(xmlLines);
@@ -3661,7 +3607,18 @@ export async function outlineWithExtractor(
   };
 }
 
-const OUTLINE_DIR_SKIP_DIRS = new Set([".git", "target", "node_modules", "bin", "obj", ".venv", "vendor"]);
+const OUTLINE_DIR_SKIP_DIRS = new Set([
+  ".git",
+  "target",
+  "node_modules",
+  "bin",
+  "obj",
+  ".venv",
+  "vendor",
+  "spikes",
+  "scratch",
+  "sessions",
+]);
 
 function isInsideOutlineWorkspace(candidate: string, canonWorkspaceRoot: string): boolean {
   if (candidate === canonWorkspaceRoot) {
@@ -3790,7 +3747,7 @@ export function collectOutlineDirectoryFiles(
         }
       }
       if (isDir) {
-        if (name.startsWith(".") || OUTLINE_DIR_SKIP_DIRS.has(name)) {
+        if (name.startsWith(".") || OUTLINE_DIR_SKIP_DIRS.has(name.toLowerCase())) {
           continue;
         }
         visitDir(fullPath, allowedRoot);

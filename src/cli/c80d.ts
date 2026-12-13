@@ -28,6 +28,7 @@ import {
   extractRustBaseIdent,
   hasSameFileAndLabelCollision,
   parseRustImplSpec,
+  parseRustTraitImplMemberSpec,
   resolveAnySymbolTarget,
   type AmbiguousCandidate,
   type CallableSpec,
@@ -53,7 +54,7 @@ import {
   type RankedFindCandidate,
   type RawWorkspaceSymbol,
 } from "./findCore";
-import { DEFAULT_MAX_CALLERS, isInsideWorkspace } from "./callersCore";
+import { DEFAULT_CALLERS_BUDGET, DEFAULT_MAX_CALLERS, isInsideWorkspace } from "./callersCore";
 import { DEFAULT_REFS_BUDGET, DEFAULT_REFS_CONTEXT, DEFAULT_REFS_MAX } from "./refsCore";
 import { DEFAULT_SHAPE_BATCH_BUDGET, DEFAULT_SHAPE_BUDGET, SHAPE_SHELL_SAFE_BYTES, type ShapeResult } from "./shapeCore";
 import {
@@ -1187,15 +1188,17 @@ async function resolveBareTargetInDaemon(
   prepCache?: Map<string, PreparedFindCacheEntry>,
   allowRustImpl = false,
 ): Promise<BareTargetResolution> {
+  const rustTraitImplMemberSpec = parseRustTraitImplMemberSpec(rawBareSymbol);
   const rustImplSpec = parseRustImplSpec(rawBareSymbol);
-  if (rustImplSpec !== undefined && !allowRustImpl) {
+  if (rustImplSpec !== undefined && rustTraitImplMemberSpec === undefined && !allowRustImpl) {
     return {
       status: "not-found",
       message: `Rust impl-block target '${rawBareSymbol}' is only supported in c80 body`,
     };
   }
+  const isRustImplOrMember = rustImplSpec !== undefined || rustTraitImplMemberSpec !== undefined;
   const canonWs = canonicalRoot(workspaceRoot);
-  const effectiveLang = rustImplSpec !== undefined && explicitLang === undefined ? "rust" : explicitLang;
+  const effectiveLang = isRustImplOrMember && explicitLang === undefined ? "rust" : explicitLang;
   const cacheKey = `${canonWs}\u0000${effectiveLang ?? ""}`;
   let cached = prepCache?.get(cacheKey);
   if (cached === undefined) {
@@ -1281,6 +1284,7 @@ async function resolveBareTargetInDaemon(
             includeQualifiedLabels: true,
             keepFieldCollisionsAmbiguous: true,
             allowLineFallback: true,
+            allowRustImplBlocks: allowRustImpl,
           },
         ),
       );
@@ -1288,7 +1292,9 @@ async function resolveBareTargetInDaemon(
         const qn =
           resolved.target.kind === "impl"
             ? resolved.target.symbol || rawBareSymbol
-            : preserveExplicitTargetSuffix(resolved.target.symbol || rawBareSymbol, rawBareSymbol);
+            : rustTraitImplMemberSpec !== undefined
+              ? rawBareSymbol
+              : preserveExplicitTargetSuffix(resolved.target.symbol || rawBareSymbol, rawBareSymbol);
         const key = `${entry.file}\u0000${resolved.target.defLine}\u0000${qn}`;
         if (!seenHits.has(key)) {
           seenHits.add(key);
@@ -1391,7 +1397,7 @@ async function resolveBareTargetInDaemon(
     return { status: "not-found", message: `no workspace symbol matching '${rawBareSymbol}'`, ...withWarnings };
   };
 
-  if (rustImplSpec !== undefined) {
+  if (isRustImplOrMember) {
     const rustTargets = readyTargets.filter((t) => t.languageId === "rust");
     if (rustTargets.length === 0) {
       return {
@@ -1400,19 +1406,40 @@ async function resolveBareTargetInDaemon(
         ...withWarnings,
       };
     }
-    const scan = scanRustWorkspaceImplCandidateFiles(canonWs, rustImplSpec);
-    const candidateFiles: Array<{ file: string; languageId: string }> = [...scan.files];
-    const seenCandidateFiles = new Set<string>(scan.files.map((f) => f.file));
-    if (scan.hitCap || candidateFiles.length === 0) {
-      const queryTerms: string[] = [];
-      const targetIdent = extractRustBaseIdent(rustImplSpec.targetTail);
-      if (targetIdent.length > 0) {
-        queryTerms.push(targetIdent);
+    const specsToScan: ParsedRustImplSpec[] = [];
+    if (allowRustImpl && rustImplSpec !== undefined) {
+      specsToScan.push(rustImplSpec);
+    }
+    if (rustTraitImplMemberSpec !== undefined) {
+      specsToScan.push(rustTraitImplMemberSpec.implSpec);
+    }
+    const candidateFiles: Array<{ file: string; languageId: string }> = [];
+    const seenCandidateFiles = new Set<string>();
+    let anyHitCap = false;
+    for (const scanSpec of specsToScan) {
+      const scan = scanRustWorkspaceImplCandidateFiles(canonWs, scanSpec);
+      if (scan.hitCap) {
+        anyHitCap = true;
       }
-      if (rustImplSpec.isTraitImpl && rustImplSpec.traitTail !== undefined) {
-        const traitIdent = extractRustBaseIdent(rustImplSpec.traitTail);
-        if (traitIdent.length > 0 && !queryTerms.includes(traitIdent)) {
-          queryTerms.push(traitIdent);
+      for (const f of scan.files) {
+        if (!seenCandidateFiles.has(f.file)) {
+          seenCandidateFiles.add(f.file);
+          candidateFiles.push(f);
+        }
+      }
+    }
+    if (anyHitCap || candidateFiles.length === 0) {
+      const queryTerms: string[] = [];
+      for (const scanSpec of specsToScan) {
+        const targetIdent = extractRustBaseIdent(scanSpec.targetTail);
+        if (targetIdent.length > 0 && !queryTerms.includes(targetIdent)) {
+          queryTerms.push(targetIdent);
+        }
+        if (scanSpec.isTraitImpl && scanSpec.traitTail !== undefined) {
+          const traitIdent = extractRustBaseIdent(scanSpec.traitTail);
+          if (traitIdent.length > 0 && !queryTerms.includes(traitIdent)) {
+            queryTerms.push(traitIdent);
+          }
         }
       }
       for (const term of queryTerms) {
@@ -1820,6 +1847,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   ...(seenTransitive.size > 0 ? { seenTransitive: [...seenTransitive] } : {}),
                   ...(targetFile !== undefined ? { targetFile } : {}),
                   projectRoot,
+                  workspaceRoot,
                 },
                 onUnopened,
               );
@@ -1964,6 +1992,10 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
             typeof params.maxCallers === "number" && Number.isInteger(params.maxCallers) && params.maxCallers >= 1
               ? params.maxCallers
               : DEFAULT_MAX_CALLERS,
+          budget:
+            typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+              ? params.budget
+              : DEFAULT_CALLERS_BUDGET,
           ...(languageId === "rust"
             ? {
                 ensureOpen: async (targetPath: string) => {
@@ -1995,6 +2027,10 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         typeof params.maxCallers === "number" && Number.isInteger(params.maxCallers) && params.maxCallers >= 1
           ? params.maxCallers
           : DEFAULT_MAX_CALLERS;
+      const budget =
+        typeof params.budget === "number" && Number.isInteger(params.budget) && params.budget >= 0
+          ? params.budget
+          : DEFAULT_CALLERS_BUDGET;
 
       type CallersBatchReplyItem =
         | { target: string; status: "ok"; result: unknown }
@@ -2165,6 +2201,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   reach,
                   noTests,
                   maxCallers,
+                  budget,
                   ...(item.languageId === "rust"
                     ? {
                         ensureOpen: async (targetPath: string) => {

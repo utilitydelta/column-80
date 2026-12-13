@@ -53,7 +53,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { fileURLToPath } = require("node:url");
 
-const EXPECTED_VERSION = "0.7.0";
+const EXPECTED_VERSION = "0.7.1";
 const DEFAULT_IDLE_MS = 1_800_000;
 const SHELL_CAP_BYTES = 10_240;
 const DEFAULT_OUTLINE_BUDGET = 2_000;

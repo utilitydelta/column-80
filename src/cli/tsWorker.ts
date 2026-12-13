@@ -17,7 +17,7 @@ import { parentPort } from "worker_threads";
 import { TsLsExtractor } from "../core/tsLsExtractor";
 import type { CallHierarchyIncomingCall, CallHierarchyItem } from "../core/callHierarchyLsp";
 import type { QualifyEdit, ReferenceLocation, ReferenceQuery, SourceCursor } from "../core/extraction";
-import { callersWithExtractor } from "./callersCore";
+import { applyCallersBudget, callersWithExtractor, DEFAULT_CALLERS_BUDGET } from "./callersCore";
 import type { CallersExtractor, CallersOutcomeData, CallersParams } from "./callersCore";
 import { canonicalRoot } from "./paths";
 import { refsWithExtractor } from "./refsCore";
@@ -1113,6 +1113,13 @@ class TsHost {
           outcome.result.unverifiedReason !== undefined && outcome.result.unverifiedReason.length > 0
             ? `${outcome.result.unverifiedReason}; ${detail}`
             : detail;
+        const effectiveBudget =
+          params.budget !== undefined && Number.isInteger(params.budget) && params.budget >= 0
+            ? params.budget
+            : DEFAULT_CALLERS_BUDGET;
+        if (effectiveBudget > 0) {
+          outcome.result = applyCallersBudget(outcome.result, params.workspaceRoot, effectiveBudget);
+        }
       }
     }
     return outcome;

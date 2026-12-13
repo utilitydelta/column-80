@@ -21,6 +21,7 @@ import {
   type OutlineSymbolKind,
 } from "./addressing";
 import {
+  formatRustTraitImplUnverifiedReason,
   isInsideWorkspace,
   isTestReferenceSite,
   isWorkspaceOwnedFile,
@@ -30,6 +31,7 @@ import {
 import { canonicalRoot } from "./paths";
 import { csharpRestoreHealthFor, type CSharpRestoreHealth } from "./roslynDiscovery";
 import {
+  checkRustFileCargoMembership,
   discoverCargoOptionalFeatures,
   extractCandidateFeatureNames,
   formatInactiveCfgCandidatesLines,
@@ -133,6 +135,7 @@ export interface RefsExtractor extends DocumentSymbolCapable {
   references?(cursor: SourceCursor, query?: ReferenceQuery): Promise<ReferenceLocation[]>;
   definition?(cursor: SourceCursor): Promise<DefinitionLocation | undefined>;
   isAlive?(): boolean;
+  verifyRustLinked?: (cursor: SourceCursor) => Promise<boolean>;
 }
 
 function compareCodeUnit(a: string, b: string): number {
@@ -373,6 +376,7 @@ export async function refsWithExtractor(
     includeQualifiedLabels: true,
     keepFieldCollisionsAmbiguous: true,
     allowLineFallback: !fromReexportLineFallback,
+    allowRustImplBlocks: false,
   });
   if (resolved.status !== "ok") {
     if (resolved.status === "not-found" && params.languageId === "rust" && params.target.kind === "symbol") {
@@ -656,7 +660,8 @@ export async function refsWithExtractor(
   }
 
   const shownRefs = refs.length;
-  let truncated = hitMaxRefs || windowsTruncated || shownRefs < totalWorkspaceRefs;
+  const activeTruncated = hitMaxRefs || windowsTruncated || shownRefs < totalWorkspaceRefs;
+  let truncated = activeTruncated;
 
   const activeSiteKeys = new Set<string>();
   for (const entry of allWorkspace) {
@@ -703,7 +708,18 @@ export async function refsWithExtractor(
     }
   }
 
+  const effectiveProjectRoot = canonicalRoot(params.projectRoot || workspaceRoot);
+  const rustDetachedFromCargo =
+    params.languageId === "rust" && provenZero
+      ? checkRustFileCargoMembership(file, effectiveProjectRoot)
+      : { attached: true };
+  if (!rustDetachedFromCargo.attached) {
+    provenZero = false;
+    unverifiedReason = `rust-detached-file: ${rustDetachedFromCargo.reason ?? "file is not part of a loaded Cargo crate"}; zero references cannot be proved`;
+  }
+
   const baseUnverifiedReason = unverifiedReason;
+  let traitDispatchReason: string | undefined;
   let inactiveCfgCandidates: InactiveCfgCandidate[] | undefined;
   let inactiveMeta:
     | {
@@ -712,7 +728,7 @@ export async function refsWithExtractor(
         targetGuardExpr?: string;
       }
     | undefined;
-  if (params.languageId === "rust") {
+  if (params.languageId === "rust" && rustDetachedFromCargo.attached) {
     let activeWindowsBytes = 0;
     for (const w of windows) {
       activeWindowsBytes += Buffer.byteLength(
@@ -806,6 +822,49 @@ export async function refsWithExtractor(
       provenZero = false;
       unverifiedReason = `inactive #[cfg(feature)] scan skipped ${inactiveScan.skippedFiles} large or unreadable Rust file(s)`;
     }
+
+    // Verify semantic module linkage BEFORE trait-impl advice and even when
+    // lexical inactive-#[cfg(feature)] candidates exist elsewhere in the crate;
+    // skip only when the target itself is gated by an inactive #[cfg(...)].
+    let rustDetachedByLinkCheck = false;
+    if (
+      refError === undefined &&
+      !activeTruncated &&
+      unmappedNote === undefined &&
+      totalWorkspaceRefs === 0 &&
+      filteredTestCount === 0 &&
+      inactiveScan.targetInactiveGuard === undefined &&
+      typeof extractor.verifyRustLinked === "function"
+    ) {
+      let linked = true;
+      try {
+        linked = await extractor.verifyRustLinked(cursor);
+      } catch {
+        linked = false;
+      }
+      if (!linked) {
+        rustDetachedByLinkCheck = true;
+        provenZero = false;
+        truncated = activeTruncated;
+        inactiveCfgCandidates = undefined;
+        inactiveMeta = undefined;
+        unverifiedReason =
+          "rust-detached-file: file is not linked into the loaded Cargo crate module graph (rust-analyzer resolved neither definition nor hover); zero references cannot be proved";
+      }
+    }
+
+    if (!rustDetachedByLinkCheck && totalWorkspaceRefs === 0 && target.enclosingRustTraitImpl !== undefined) {
+      provenZero = false;
+      traitDispatchReason = formatRustTraitImplUnverifiedReason(
+        "refs",
+        target.symbol,
+        target.enclosingRustTraitImpl,
+        file,
+        workspaceRoot,
+      );
+      unverifiedReason =
+        unverifiedReason !== undefined ? `${traitDispatchReason}; ${unverifiedReason}` : traitDispatchReason;
+    }
   }
 
   const result: RefsResult = {
@@ -849,16 +908,21 @@ export async function refsWithExtractor(
           : `${shownInactive} inactive #[cfg(feature)] candidate(s)`;
         let nextReason: string | undefined;
         if (inactiveMeta.targetGuardExpr !== undefined) {
-          nextReason =
-            totalInactive > 0
-              ? `target is gated by inactive #[cfg(${inactiveMeta.targetGuardExpr})]; found ${shownLabel}`
-              : result.unverifiedReason;
+          if (totalInactive > 0) {
+            const guardReason = `target is gated by inactive #[cfg(${inactiveMeta.targetGuardExpr})]; found ${shownLabel}`;
+            nextReason = traitDispatchReason !== undefined ? `${traitDispatchReason}; ${guardReason}` : guardReason;
+          } else {
+            nextReason = result.unverifiedReason;
+          }
         } else if (totalInactive > 0) {
           const candReason =
             result.totalWorkspaceRefs === 0
               ? `0 active refs, but ${shownLabel}: ${featList}`
               : `${result.totalWorkspaceRefs} active ref(s), plus ${shownLabel}: ${featList}`;
           const prefixReasons: string[] = [];
+          if (traitDispatchReason !== undefined) {
+            prefixReasons.push(traitDispatchReason);
+          }
           if (baseUnverifiedReason !== undefined && !baseUnverifiedReason.includes("inactive #[cfg(feature)]")) {
             prefixReasons.push(baseUnverifiedReason);
           }

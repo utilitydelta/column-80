@@ -132,6 +132,8 @@ export interface BatchCallersItem {
 export interface BatchCallersResult {
   batch: true;
   results: BatchCallersItem[];
+  truncated?: boolean;
+  omittedCount?: number;
 }
 
 export interface BatchRefsItem {

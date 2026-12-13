@@ -694,6 +694,7 @@ export async function resolveRustTypeByName(
   ex: WorkspaceSymbolCapable,
   name: string,
   targetFile?: string,
+  workspaceRoot?: string,
 ): Promise<TypeResolveResult> {
   const fileCache = new Map<string, string[] | undefined>();
   const kindByKey = new Map<string, OutlineSymbolKind>();
@@ -714,8 +715,17 @@ export async function resolveRustTypeByName(
     return { status: "not-found" };
   }
   const workspace = all.filter((c) => !isRustExternalUri(c.uri));
-  let pool = workspace.length > 0 ? workspace : all;
-  if (pool.length === 1) {
+  let pool = preferWorkspaceScopeCandidates(
+    workspace.length > 0 ? workspace : all,
+    workspaceRoot,
+    targetFile,
+  );
+  if (
+    pool.length === 1 &&
+    (typeof ex.definition !== "function" ||
+      isRustTypeDeclAt(pool[0], name, fileCache) ||
+      isRustAliasDeclAt(pool[0], name, fileCache))
+  ) {
     return { status: "ok", cursor: pool[0] };
   }
 
@@ -793,6 +803,7 @@ export async function resolveRustTypeByName(
     }
   }
 
+  pool = preferWorkspaceScopeCandidates(pool, workspaceRoot, targetFile);
   return disambiguateCandidatesByFile(pool, targetFile, readTextSafe, kindByKey);
 }
 
@@ -813,7 +824,33 @@ function readTextSafe(filePath: string): string | undefined {
 }
 
 function isSameOrInsideDir(childPath: string, rootDir: string): boolean {
-  return childPath === rootDir || childPath.startsWith(`${rootDir}${path.sep}`);
+  const prefix = rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`;
+  return childPath === rootDir || childPath.startsWith(prefix);
+}
+
+/** Prefer candidates inside `workspaceRoot` (`--root`) ahead of out-of-root
+ *  local path dependencies or sibling modules. Bypassed when `targetFile`
+ *  explicitly targets a path outside `workspaceRoot`; returns `cursors`
+ *  unchanged when zero or all candidates lie inside `workspaceRoot`. */
+export function preferWorkspaceScopeCandidates(
+  cursors: readonly SourceCursor[],
+  workspaceRoot?: string,
+  targetFile?: string,
+): SourceCursor[] {
+  if (cursors.length <= 1 || workspaceRoot === undefined || workspaceRoot.length === 0) {
+    return [...cursors];
+  }
+  const canonWs = canonicalRoot(workspaceRoot);
+  if (targetFile !== undefined && targetFile.length > 0) {
+    if (!isSameOrInsideDir(canonicalRoot(targetFile), canonWs)) {
+      return [...cursors];
+    }
+  }
+  const inWs = cursors.filter((c) => isSameOrInsideDir(canonicalFileForUri(c.uri), canonWs));
+  if (inWs.length > 0 && inWs.length < cursors.length) {
+    return inWs;
+  }
+  return [...cursors];
 }
 
 function isGoVendoredPath(filePath: string, canonRoot: string): boolean {
@@ -1057,21 +1094,29 @@ export async function resolveGoTypeByName(
   name: string,
   targetFile?: string,
   projectRoot?: string,
+  workspaceRoot?: string,
 ): Promise<TypeResolveResult> {
   const { qualifier, bareName } = parseGoQualifiedTypeName(name);
-  const allowVendored =
+  const targetOutsideProject =
     targetFile !== undefined &&
     targetFile.length > 0 &&
     projectRoot !== undefined &&
     projectRoot.length > 0 &&
-    isGoVendoredPath(canonicalRoot(targetFile), canonicalRoot(projectRoot));
+    !isSameOrInsideDir(canonicalRoot(targetFile), canonicalRoot(projectRoot));
+  const filterProjectRoot = targetOutsideProject ? undefined : projectRoot;
+  const allowVendored =
+    targetFile !== undefined &&
+    targetFile.length > 0 &&
+    filterProjectRoot !== undefined &&
+    filterProjectRoot.length > 0 &&
+    isGoVendoredPath(canonicalRoot(targetFile), canonicalRoot(filterProjectRoot));
   const kindByKey = new Map<string, OutlineSymbolKind>();
   let candidates: SourceCursor[] = [];
   try {
     candidates = extractGoTypeCandidates(
       await ex.workspaceSymbols(name),
       name,
-      projectRoot,
+      filterProjectRoot,
       readTextSafe,
       allowVendored,
       kindByKey,
@@ -1084,7 +1129,7 @@ export async function resolveGoTypeByName(
       candidates = extractGoTypeCandidates(
         await ex.workspaceSymbols(bareName),
         name,
-        projectRoot,
+        filterProjectRoot,
         readTextSafe,
         allowVendored,
         kindByKey,
@@ -1093,6 +1138,7 @@ export async function resolveGoTypeByName(
       return { status: "not-found" };
     }
   }
+  candidates = preferWorkspaceScopeCandidates(candidates, workspaceRoot, targetFile);
   return disambiguateCandidatesByFile(candidates, targetFile, undefined, kindByKey);
 }
 
@@ -2835,6 +2881,17 @@ export interface DocumentSymbolCapable {
   ensureOpen?(uri: string, text?: string): void | Promise<void>;
 }
 
+export interface EnclosingRustTraitImpl {
+  traitPath: string;
+  traitTail: string;
+  targetType: string;
+  traitInSameFile: boolean;
+  /** Module-qualified same-file trait path (e.g. `a::Worker`) whenever the
+   *  matched same-file trait lives in a nested module (`moduleContainers.length > 0`).
+   *  Omitted for top-level traits so `<relPath>::<traitTail>::<leafName>` is used. */
+  traitQueryPath?: string;
+}
+
 export interface ResolvedCallableTarget {
   symbol: string;
   kind?: OutlineSymbolKind;
@@ -2845,6 +2902,8 @@ export interface ResolvedCallableTarget {
   rangeStartLine: number;
   /** 1-based full declaration range end (for `--reach` body slicing). */
   rangeEndLine: number;
+  /** Present when this Rust callable is declared directly inside `impl Trait for Type`. */
+  enclosingRustTraitImpl?: EnclosingRustTraitImpl;
 }
 
 export type CallableResolveResult =
@@ -3236,7 +3295,7 @@ function stripTrailingRustWhereAndBrace(text: string): string {
       }
       if (
         text.startsWith("where", i) &&
-        (i === 0 || !/[A-Za-z0-9_]/.test(text[i - 1])) &&
+        (i === 0 || !/[A-Za-z0-9_#]/.test(text[i - 1])) &&
         (i + 5 >= text.length || !/[A-Za-z0-9_]/.test(text[i + 5]))
       ) {
         return text.slice(0, i).trim();
@@ -3281,9 +3340,119 @@ function findTopLevelRustFor(text: string): number {
   return -1;
 }
 
+function containsTopLevelRustAs(inner: string): boolean {
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "(") {
+      paren += 1;
+    } else if (ch === ")" && paren > 0) {
+      paren -= 1;
+    } else if (ch === "[") {
+      bracket += 1;
+    } else if (ch === "]" && bracket > 0) {
+      bracket -= 1;
+    } else if (ch === "<") {
+      angle += 1;
+    } else if (ch === ">" && inner[i - 1] !== "-" && inner[i - 1] !== "=") {
+      if (angle > 0) {
+        angle -= 1;
+      }
+    } else if (
+      angle === 0 &&
+      paren === 0 &&
+      bracket === 0 &&
+      ch === "a" &&
+      inner[i + 1] === "s" &&
+      (i === 0 || !/[A-Za-z0-9_#]/.test(inner[i - 1])) &&
+      (i + 2 >= inner.length || !/[A-Za-z0-9_]/.test(inner[i + 2]))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when `before` ends with the closing `>` of `impl<...>` or higher-ranked
+ *  `for<...>` (excluding qualified associated paths like `<T as Trait>`). */
+function endsWithRustGenericKeywordClose(before: string): boolean {
+  if (!before.endsWith(">")) {
+    return false;
+  }
+  const prev = before[before.length - 2];
+  if (prev === "-" || prev === "=") {
+    return false;
+  }
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let openIdx = -1;
+  for (let i = before.length - 1; i >= 0; i--) {
+    const ch = before[i];
+    if (ch === ")") {
+      paren += 1;
+    } else if (ch === "(" && paren > 0) {
+      paren -= 1;
+    } else if (ch === "]") {
+      bracket += 1;
+    } else if (ch === "[" && bracket > 0) {
+      bracket -= 1;
+    } else if (ch === ">" && before[i - 1] !== "-" && before[i - 1] !== "=") {
+      angle += 1;
+    } else if (ch === "<") {
+      angle -= 1;
+      if (angle === 0 && paren === 0 && bracket === 0) {
+        openIdx = i;
+        break;
+      }
+      if (angle < 0) {
+        return false;
+      }
+    }
+  }
+  if (openIdx <= 0) {
+    return false;
+  }
+  const inner = before.slice(openIdx + 1, before.length - 1);
+  if (containsTopLevelRustAs(inner)) {
+    return false;
+  }
+  const rawPrefix = before.slice(0, openIdx);
+  const prefix = rawPrefix.trimEnd();
+  if (/(?:^|[^#'A-Za-z0-9_])impl$/.test(prefix)) {
+    return true;
+  }
+  if (/(?:^|[^#'A-Za-z0-9_])for$/.test(prefix)) {
+    return rawPrefix.length === prefix.length || inner.trimStart().startsWith("'");
+  }
+  return false;
+}
+
 export function normalizeRustTypeExpr(raw: string): string {
   return raw
-    .replace(/\s*::\s*/g, "::")
+    .replace(/\s*::\s*/g, (match, offset: number, str: string) => {
+      if (offset === 0 || !/^\s/.test(match)) {
+        return "::";
+      }
+      const before = str.slice(0, offset);
+      // Preserve the separating space before a global-path leading `::` after
+      // Rust keywords, lifetimes, return arrows, single colons (`x: ::core`),
+      // `=` (`Item = ::ext::Val`), or `impl<...>` / `for<...>`. Exclude `#` so
+      // raw-identifier keyword paths (`r#for :: Ping`) collapse normally.
+      if (
+        /(?:^|[^#A-Za-z0-9_])(?:impl|for|unsafe|default|dyn|mut|const|as|where)$/.test(before) ||
+        /(?:^|[^A-Za-z0-9_])'[A-Za-z_][A-Za-z0-9_]*$/.test(before) ||
+        /->$/.test(before) ||
+        /(?:^|[^:]):$/.test(before) ||
+        /=$/.test(before) ||
+        endsWithRustGenericKeywordClose(before)
+      ) {
+        return " ::";
+      }
+      return "::";
+    })
     .replace(/<\s+/g, "<")
     .replace(/\s+>/g, ">")
     .replace(/\(\s+/g, "(")
@@ -3294,9 +3463,9 @@ export function normalizeRustTypeExpr(raw: string): string {
     .replace(/\s*\+\s*/g, " + ")
     .replace(/\s+/g, " ")
     .replace(/&\s+('[A-Za-z_][A-Za-z0-9_]*)(?!')/g, "&$1")
-    .replace(/(^|[^'A-Za-z0-9_])for\s+(?=<')/g, "$1for")
+    .replace(/(^|[^#'A-Za-z0-9_])for\s+(?=<')/g, "$1for")
     .replace(/(^|[^'A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\s+(?=<)/g, (m, prefix: string, ident: string) =>
-      RUST_NO_GENERIC_COLLAPSE_KEYWORDS.has(ident) ? m : `${prefix}${ident}`,
+      prefix !== "#" && RUST_NO_GENERIC_COLLAPSE_KEYWORDS.has(ident) ? m : `${prefix}${ident}`,
     )
     .trim();
 }
@@ -3629,6 +3798,78 @@ export function parseRustImplSpec(rawSpec: string): ParsedRustImplSpec | undefin
   };
 }
 
+export interface ParsedRustTraitImplMemberSpec {
+  /** Normalized trait-impl container spec (`isTraitImpl === true`). */
+  implSpec: ParsedRustImplSpec;
+  /** Container prefix before the trailing `::member`. */
+  implRaw: string;
+  /** Associated member identifier after the final depth-0 `::` on the RHS of `for`. */
+  memberName: string;
+}
+
+function findLastDepthZeroDoubleColon(text: string): number {
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  let last = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(") {
+      paren += 1;
+    } else if (ch === ")" && paren > 0) {
+      paren -= 1;
+    } else if (ch === "[") {
+      bracket += 1;
+    } else if (ch === "]" && bracket > 0) {
+      bracket -= 1;
+    } else if (ch === "<") {
+      angle += 1;
+    } else if (ch === ">" && angle > 0 && text[i - 1] !== "-" && text[i - 1] !== "=") {
+      angle -= 1;
+    } else if (paren === 0 && bracket === 0 && angle === 0 && ch === ":" && text[i + 1] === ":") {
+      last = i;
+      i += 1;
+    }
+  }
+  return last;
+}
+
+/** Parse a Rust trait-impl member target such as `SeamSubject for Probe::start`,
+ *  `impl SeamSubject for Probe::start`, `impl<'a> SeamSubject for Probe<'a>::start`,
+ *  `fmt::Display for Item::fmt`, or `mod_a::SeamSubject for Probe::start`.
+ *  Returns `undefined` for pure impl-block targets or non-member specs. */
+export function parseRustTraitImplMemberSpec(rawSpec: string): ParsedRustTraitImplMemberSpec | undefined {
+  const cleaned = stripRustCommentsForImpl(rawSpec).trim();
+  if (cleaned.length === 0 || cleaned.includes("/") || cleaned.includes("\\") || cleaned.includes("{")) {
+    return undefined;
+  }
+  const forIdx = findTopLevelRustFor(cleaned);
+  if (forIdx < 0) {
+    return undefined;
+  }
+  const lhs = cleaned.slice(0, forIdx);
+  const rhs = cleaned.slice(forIdx + 3);
+  const lastDbl = findLastDepthZeroDoubleColon(rhs);
+  if (lastDbl < 0) {
+    return undefined;
+  }
+  const targetExpr = rhs.slice(0, lastDbl).trim();
+  const memberName = rhs.slice(lastDbl + 2).trim();
+  if (
+    targetExpr.length === 0 ||
+    !/^[A-Za-z_][A-Za-z0-9_]*$/.test(memberName) ||
+    /(?:^|[^A-Za-z0-9_#])where(?=$|[^A-Za-z0-9_])/.test(targetExpr)
+  ) {
+    return undefined;
+  }
+  const implRaw = `${lhs}for ${targetExpr}`.trim();
+  const implSpec = parseRustImplSpec(implRaw);
+  if (implSpec === undefined || !implSpec.isTraitImpl) {
+    return undefined;
+  }
+  return { implSpec, implRaw, memberName };
+}
+
 /** True when two Rust `impl` headers refer to the same `impl` block (matching
  *  inherent vs trait kind, target type/generics, and trait type/generics).
  *  Used for LSP-wins deduplication so distinct `impl` blocks on the same type
@@ -3832,7 +4073,7 @@ export function classifyTargetInput(
         !trimmed.includes("/") &&
         !trimmed.includes("\\") &&
         !hasStraySingleColon(stripTrailingRustWhereAndBrace(trimmed)) &&
-        parseRustImplSpec(trimmed) !== undefined
+        (parseRustImplSpec(trimmed) !== undefined || parseRustTraitImplMemberSpec(trimmed) !== undefined)
       ) {
         return { kind: "bare-symbol", symbolSpec: trimmed };
       }
@@ -3851,7 +4092,7 @@ export function classifyTargetInput(
     !trimmed.includes(":::") &&
     !fileExists(trimmed) &&
     !hasStraySingleColon(stripTrailingRustWhereAndBrace(trimmed)) &&
-    parseRustImplSpec(trimmed) !== undefined
+    (parseRustImplSpec(trimmed) !== undefined || parseRustTraitImplMemberSpec(trimmed) !== undefined)
   ) {
     return { kind: "bare-symbol", symbolSpec: trimmed };
   }
@@ -4021,6 +4262,8 @@ interface FlattenedCallable {
   selectionRange?: RawRange;
   kind: number;
   parentKind?: OutlineSymbolKind;
+  insideCallable?: boolean;
+  enclosingRustBlocks?: EnclosingRustBlock[];
 }
 
 function parentContainerKind(
@@ -4030,7 +4273,7 @@ function parentContainerKind(
   languageId: string | undefined,
 ): OutlineSymbolKind | undefined {
   const k = kindScheme === "lsp" ? rawKind : rawKind + 1;
-  if (languageId === "rust" && /^impl\b/.test(rawName.trim())) {
+  if (languageId === "rust" && /^(?:(?:default|unsafe)\s+)*impl\b/.test(rawName.trim())) {
     return "impl";
   }
   if (k === 5) return "class";
@@ -4050,6 +4293,8 @@ function flattenCallables(
   ancestorPrimary: readonly string[] = [],
   ancestorAliases: readonly (readonly string[])[] = [],
   out: FlattenedCallable[] = [],
+  insideCallable = false,
+  ancestorRustBlocks: readonly EnclosingRustBlock[] = [],
 ): FlattenedCallable[] {
   if (!Array.isArray(raw)) {
     return out;
@@ -4085,6 +4330,8 @@ function flattenCallables(
           ancestorPrimary,
           ancestorAliases,
           out,
+          insideCallable,
+          ancestorRustBlocks,
         );
       }
       continue;
@@ -4102,7 +4349,8 @@ function flattenCallables(
       ownAliases.push(parsed.aliases);
     }
 
-    if (allowedKinds.has(obj.kind)) {
+    const isAllowed = allowedKinds.has(obj.kind);
+    if (isAllowed) {
       if (languageId === "csharp") {
         const csParsed = parseCSharpDocSymbolWithSource(
           obj.name,
@@ -4126,6 +4374,7 @@ function flattenCallables(
           ...(selectionRange !== undefined ? { selectionRange } : {}),
           kind: obj.kind,
           ...(parentKind !== undefined ? { parentKind } : {}),
+          insideCallable,
         });
       } else {
         const { bareName, receiver } = splitReceiverMethodName(obj.name);
@@ -4144,13 +4393,35 @@ function flattenCallables(
           ...(selectionRange !== undefined ? { selectionRange } : {}),
           kind: obj.kind,
           ...(parentKind !== undefined ? { parentKind } : {}),
+          insideCallable,
+          ...(ancestorRustBlocks.length > 0 ? { enclosingRustBlocks: [...ancestorRustBlocks] } : {}),
         });
       }
     }
 
     if (Array.isArray(obj.children) && obj.children.length > 0) {
       const parsed = containerAliasesFor(obj.name);
-      const nextParentKind = parentContainerKind(obj.name, obj.kind, kindScheme, languageId);
+      const nextParentKind =
+        parentContainerKind(obj.name, obj.kind, kindScheme, languageId) ??
+        (isAllowed ? (ownPrimary.length > 0 ? "method" : "function") : undefined);
+      let nextRustBlocks = ancestorRustBlocks;
+      if (languageId === "rust" && (nextParentKind === "impl" || nextParentKind === "module")) {
+        const effEnd = effectiveRangeEndLine0(range);
+        const effStart = lines !== undefined ? effectiveRangeStartLine0(range, lines, languageId, effEnd) : range.start.line;
+        const maxLineIdx = lines !== undefined && lines.length > 0 ? lines.length - 1 : effEnd;
+        const clampedEnd = Math.min(maxLineIdx, Math.max(effStart, effEnd));
+        const defLine0 = Math.min(clampedEnd, Math.max(effStart, selectionRange?.start.line ?? effStart));
+        nextRustBlocks = [
+          ...ancestorRustBlocks,
+          {
+            kind: nextParentKind,
+            defLine0,
+            effStartLine0: effStart,
+            effEndLine0: clampedEnd,
+            rawName: obj.name.trim(),
+          },
+        ];
+      }
       flattenCallables(
         obj.children,
         allowedKinds,
@@ -4161,6 +4432,8 @@ function flattenCallables(
         [...ownPrimary, parsed.primary],
         [...ownAliases, parsed.aliases],
         out,
+        insideCallable || isAllowed,
+        nextRustBlocks,
       );
     }
   }
@@ -4665,12 +4938,550 @@ function collapseTsAssignedNamedFnDuplicates(
   return out;
 }
 
+interface SameFileRustTrait {
+  moduleContainers: readonly string[];
+  name: string;
+}
+
+function rustModuleBlockName(rawName: string | undefined): string | undefined {
+  if (rawName === undefined) {
+    return undefined;
+  }
+  const stripped = rawName
+    .trim()
+    .replace(/^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+/, "")
+    .trim();
+  if (stripped.length === 0) {
+    return undefined;
+  }
+  return containerAliasesFor(stripped).primary;
+}
+
+function collectRustTraitsFromRaw(
+  raw: unknown,
+  kindScheme: KindScheme,
+  lines?: readonly string[],
+): SameFileRustTrait[] {
+  const traits: SameFileRustTrait[] = [];
+  const seen = new Set<string>();
+  const addTrait = (mods: readonly string[], name: string): void => {
+    if (name.length === 0) {
+      return;
+    }
+    const key = `${mods.join("::")}\u0000${name}`;
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    traits.push({ moduleContainers: [...mods], name });
+  };
+  const walk = (nodes: unknown, mods: readonly string[]): void => {
+    if (!Array.isArray(nodes)) {
+      return;
+    }
+    for (const item of nodes) {
+      if (item === null || typeof item !== "object") {
+        continue;
+      }
+      const obj = item as { name?: unknown; kind?: unknown; children?: unknown };
+      let containerKind: OutlineSymbolKind | undefined;
+      if (typeof obj.name === "string" && typeof obj.kind === "number") {
+        containerKind = parentContainerKind(obj.name, obj.kind, kindScheme, "rust");
+        if (containerKind === "trait") {
+          const clean = stripTypeParams(obj.name).trim();
+          const tail = clean.split("::").pop()?.trim();
+          if (tail !== undefined && tail.length > 0) {
+            addTrait(mods, tail);
+          }
+        }
+      }
+      if (
+        containerKind === "module" &&
+        typeof obj.name === "string" &&
+        Array.isArray(obj.children) &&
+        obj.children.length > 0
+      ) {
+        const modName = rustModuleBlockName(obj.name);
+        if (modName !== undefined && modName.length > 0) {
+          walk(obj.children, [...mods, modName]);
+        }
+      }
+    }
+  };
+  walk(raw, []);
+  if (lines !== undefined && lines.length > 0) {
+    const walkMacro = (items: readonly RustWrapperMacroItem[], mods: readonly string[]): void => {
+      for (const item of items) {
+        if (item.kind === "trait" && item.name.length > 0) {
+          addTrait(mods, item.name);
+        }
+        if (item.kind === "module" && item.children.length > 0) {
+          const modName = rustModuleBlockName(item.name) ?? item.name;
+          walkMacro(item.children, [...mods, modName]);
+        }
+      }
+    };
+    for (const item of scanRustWrapperMacros(lines)) {
+      const hostMods: string[] = [];
+      for (const h of item.hostContainers) {
+        if (h.kind === "module") {
+          const modName = rustModuleBlockName(h.rawName);
+          if (modName !== undefined && modName.length > 0) {
+            hostMods.push(modName);
+          }
+        }
+      }
+      walkMacro([item], hostMods);
+    }
+  }
+  return traits;
+}
+
+function matchSameFileRustTrait(
+  traitPath: string,
+  implModuleContainers: readonly string[],
+  sameFileTraits: readonly SameFileRustTrait[] | undefined,
+): { matched: SameFileRustTrait; traitQueryPath?: string } | undefined {
+  if (sameFileTraits === undefined || sameFileTraits.length === 0) {
+    return undefined;
+  }
+  const trimmed = traitPath.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("::")) {
+    return undefined;
+  }
+  const rawSegs = trimmed.split("::").map((s) => s.trim());
+  if (rawSegs.some((s) => s.length === 0)) {
+    return undefined;
+  }
+  // `crate::...` is crate-root-relative and may point into another file; do
+  // not match it against nested same-file modules by tail name.
+  if (rawSegs[0] === "crate") {
+    return undefined;
+  }
+
+  const baseMods = [...implModuleContainers];
+  let idx = 0;
+  if (rawSegs[0] === "self") {
+    idx = 1;
+  } else {
+    while (idx < rawSegs.length && rawSegs[idx] === "super") {
+      if (baseMods.length === 0) {
+        return undefined;
+      }
+      baseMods.pop();
+      idx += 1;
+    }
+  }
+
+  const relSegs = rawSegs.slice(idx);
+  if (relSegs.length === 0 || relSegs.some((s) => s === "crate" || s === "super" || s === "self")) {
+    return undefined;
+  }
+  const targetName = relSegs[relSegs.length - 1];
+  const targetMods = [...baseMods, ...relSegs.slice(0, -1)];
+
+  const exactMatches = sameFileTraits.filter(
+    (t) =>
+      t.name === targetName &&
+      t.moduleContainers.length === targetMods.length &&
+      t.moduleContainers.every((m, i) => m === targetMods[i]),
+  );
+  if (exactMatches.length !== 1) {
+    return undefined;
+  }
+  const matched = exactMatches[0];
+  const traitQueryPath =
+    matched.moduleContainers.length > 0
+      ? [...matched.moduleContainers, matched.name].join("::")
+      : undefined;
+  return { matched, ...(traitQueryPath !== undefined ? { traitQueryPath } : {}) };
+}
+
+function directRustImplParsed(
+  parentKind: OutlineSymbolKind | undefined,
+  enclosingRustBlocks: readonly EnclosingRustBlock[] | undefined,
+  lines: readonly string[] | undefined,
+): { block: EnclosingRustBlock; diskHeader?: string; parsed: ParsedRustImplSpec } | undefined {
+  if (parentKind !== "impl" || enclosingRustBlocks === undefined || enclosingRustBlocks.length === 0) {
+    return undefined;
+  }
+  const block = enclosingRustBlocks[enclosingRustBlocks.length - 1];
+  if (block.kind !== "impl") {
+    return undefined;
+  }
+  const diskHeader =
+    lines !== undefined
+      ? extractRustImplDiskHeader(lines, block.defLine0, block.effStartLine0, block.effEndLine0)
+      : undefined;
+  const parsed =
+    (diskHeader !== undefined ? parseRustImplSpec(diskHeader) : undefined) ??
+    (block.rawName !== undefined ? parseRustImplSpec(block.rawName.trim()) : undefined);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  return {
+    block,
+    ...(diskHeader !== undefined ? { diskHeader } : {}),
+    parsed,
+  };
+}
+
+function resolveEnclosingRustTraitImpl(
+  parentKind: OutlineSymbolKind | undefined,
+  enclosingRustBlocks: readonly EnclosingRustBlock[] | undefined,
+  lines: readonly string[] | undefined,
+  sameFileTraits: readonly SameFileRustTrait[] | undefined,
+): EnclosingRustTraitImpl | undefined {
+  const implInfo = directRustImplParsed(parentKind, enclosingRustBlocks, lines);
+  if (
+    implInfo === undefined ||
+    !implInfo.parsed.isTraitImpl ||
+    implInfo.parsed.traitPath === undefined ||
+    implInfo.parsed.traitTail === undefined
+  ) {
+    return undefined;
+  }
+  const implModuleContainers: string[] = [];
+  if (enclosingRustBlocks !== undefined) {
+    for (let i = 0; i < enclosingRustBlocks.length - 1; i++) {
+      const b = enclosingRustBlocks[i];
+      if (b.kind === "module") {
+        const modName = rustModuleBlockName(b.rawName);
+        if (modName !== undefined && modName.length > 0) {
+          implModuleContainers.push(modName);
+        }
+      }
+    }
+  }
+  const sameFileMatch = matchSameFileRustTrait(implInfo.parsed.traitPath, implModuleContainers, sameFileTraits);
+  return {
+    traitPath: implInfo.parsed.traitPath,
+    traitTail: implInfo.parsed.traitTail,
+    targetType: implInfo.parsed.targetPath,
+    traitInSameFile: sameFileMatch !== undefined,
+    ...(sameFileMatch?.traitQueryPath !== undefined ? { traitQueryPath: sameFileMatch.traitQueryPath } : {}),
+  };
+}
+
+function formatRustMemberAmbiguousLabels<
+  T extends {
+    entry: {
+      bareName: string;
+      primaryContainers: readonly string[];
+      parentKind?: OutlineSymbolKind;
+      enclosingRustBlocks?: readonly EnclosingRustBlock[];
+    };
+    resolved: {
+      symbol: string;
+      enclosingRustTraitImpl?: EnclosingRustTraitImpl;
+    };
+  },
+>(items: readonly T[], lines: readonly string[] | undefined): string[] {
+  const baseLabels = items.map((item) => {
+    const traitImpl = item.resolved.enclosingRustTraitImpl;
+    if (traitImpl !== undefined) {
+      const modContainers = item.entry.primaryContainers.slice(0, -1);
+      const modPrefix = modContainers.length > 0 ? `${modContainers.join("::")}::` : "";
+      return `${modPrefix}${traitImpl.traitPath} for ${traitImpl.targetType}::${item.entry.bareName}`;
+    }
+    return item.resolved.symbol;
+  });
+
+  // If two generic specializations (e.g. `impl Trait for Probe<i32>` vs `Probe<u32>`)
+  // collapse onto the same erased label, preserve explicit generics from the impl header.
+  const counts = new Map<string, number>();
+  for (const label of baseLabels) {
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return items.map((item, idx) => {
+    const base = baseLabels[idx];
+    if ((counts.get(base) ?? 0) <= 1 || item.resolved.enclosingRustTraitImpl === undefined) {
+      return base;
+    }
+    const implInfo = directRustImplParsed(item.entry.parentKind, item.entry.enclosingRustBlocks, lines);
+    if (implInfo === undefined || !implInfo.parsed.isTraitImpl) {
+      return base;
+    }
+    const modContainers = item.entry.primaryContainers.slice(0, -1);
+    const modPrefix = modContainers.length > 0 ? `${modContainers.join("::")}::` : "";
+    const traitExpr =
+      implInfo.parsed.traitWithGenerics ??
+      implInfo.parsed.traitPath ??
+      item.resolved.enclosingRustTraitImpl.traitPath;
+    return `${modPrefix}${traitExpr} for ${implInfo.parsed.targetWithGenerics}::${item.entry.bareName}`;
+  });
+}
+
+function narrowQualifiedByContainerSpecificity<
+  T extends {
+    entry: {
+      primaryContainers: readonly string[];
+      containerAliasLayers: readonly (readonly string[])[];
+      parentKind?: OutlineSymbolKind;
+    };
+  },
+>(
+  items: readonly T[],
+  parsedContainers: readonly string[],
+  languageId: string | undefined,
+): T[] {
+  let surviving = [...items];
+  if (surviving.length <= 1 || parsedContainers.length === 0) {
+    return surviving;
+  }
+  const exactPrimary = surviving.filter(
+    (p) =>
+      p.entry.primaryContainers.length === parsedContainers.length &&
+      p.entry.primaryContainers.every((c, idx) => c === parsedContainers[idx]),
+  );
+  if (exactPrimary.length > 0 && exactPrimary.length < surviving.length) {
+    surviving = exactPrimary;
+  }
+  if (surviving.length > 1) {
+    const exactAlias = surviving.filter(
+      (p) =>
+        p.entry.containerAliasLayers.length === parsedContainers.length &&
+        matchesContainerSuffix(p.entry.containerAliasLayers, parsedContainers),
+    );
+    if (exactAlias.length > 0 && exactAlias.length < surviving.length) {
+      surviving = exactAlias;
+    }
+  }
+  if (surviving.length > 1) {
+    const primaryMatches = surviving.filter((p) =>
+      matchesContainerSuffix(
+        p.entry.primaryContainers.map((c) => [c]),
+        parsedContainers,
+      ),
+    );
+    if (primaryMatches.length > 0 && primaryMatches.length < surviving.length) {
+      surviving = primaryMatches;
+    }
+  }
+  if (languageId === "rust" && surviving.length > 1) {
+    const traitMembers = surviving.filter((p) => p.entry.parentKind === "trait");
+    if (traitMembers.length > 0 && traitMembers.length < surviving.length) {
+      surviving = traitMembers;
+    }
+  }
+  return surviving;
+}
+
+interface MatchableRustImplItem {
+  moduleContainers: readonly string[];
+  rawName: string;
+  parsed: ParsedRustImplSpec;
+  rawExact: string;
+  diskExact?: string;
+  insideCallable: boolean;
+  cursor: SourceCursor;
+}
+
+function selectMatchingRustImplItemsWithTier<T extends MatchableRustImplItem>(
+  indexed: readonly T[],
+  rawImplSpec: string,
+  parsedQuery: ParsedRustImplSpec,
+): { items: T[]; tier: number } {
+  if (indexed.length === 0) {
+    return { items: [], tier: 0 };
+  }
+  const trimmedSpec = rawImplSpec.trim();
+  const buildSpecWithoutMod = (spec: string, modContainers: readonly string[]): string => {
+    if (modContainers.length === 0) {
+      return spec;
+    }
+    const prefix = `${modContainers.join("::")}::`;
+    return spec.startsWith(prefix) ? spec.slice(prefix.length).trim() : spec;
+  };
+
+  // For shorthand `a::b for Target` without `impl`, try BOTH trait path `a::b`
+  // (e.g. `fmt::Display for Item`) AND module-scoped splits (`inner::Drop for Run`).
+  const queryVariants: ParsedRustImplSpec[] = [parsedQuery];
+  if (
+    !parsedQuery.hasImplKeyword &&
+    parsedQuery.isTraitImpl &&
+    parsedQuery.moduleContainers.length === 0 &&
+    parsedQuery.traitWithGenerics !== undefined &&
+    parsedQuery.traitWithGenerics.includes("::")
+  ) {
+    const segs = splitDepthZeroRustSegments(parsedQuery.traitWithGenerics);
+    for (let split = 1; split < segs.length; split++) {
+      const modPart = segs.slice(0, split);
+      if (!modPart.every((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s))) {
+        break;
+      }
+      const traitExpr = segs.slice(split).join("::");
+      const traitPath = stripRustGenericsFromExpr(traitExpr);
+      queryVariants.push({
+        ...parsedQuery,
+        moduleContainers: modPart,
+        traitWithGenerics: traitExpr,
+        traitPath,
+        traitTail: rustTypePathTail(traitPath),
+      });
+    }
+  }
+
+  const matchesModules = (
+    entryMods: readonly string[],
+    queryMods: readonly string[],
+    requireTopLevel: boolean,
+  ): boolean => {
+    if (queryMods.length > 0) {
+      if (entryMods.length < queryMods.length) {
+        return false;
+      }
+      const offset = entryMods.length - queryMods.length;
+      for (let i = 0; i < queryMods.length; i++) {
+        if (entryMods[offset + i] !== queryMods[i]) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return requireTopLevel ? entryMods.length === 0 : true;
+  };
+
+  const matchWithVariant = (
+    q: ParsedRustImplSpec,
+    requireTopLevel: boolean,
+  ): { matches: T[]; tier: number } => {
+    const basePool = indexed.filter(
+      (item) =>
+        item.parsed.isTraitImpl === q.isTraitImpl &&
+        matchesModules(item.moduleContainers, q.moduleContainers, requireTopLevel),
+    );
+    if (basePool.length === 0) {
+      return { matches: [], tier: 0 };
+    }
+    const specNoMod = buildSpecWithoutMod(trimmedSpec, q.moduleContainers);
+    const queryExact = normalizeRustImplExactForm(specNoMod);
+
+    // Tier 1: Exact rawName or exact normalized disk header match.
+    const tier1 = basePool.filter(
+      (item) =>
+        (q.moduleContainers.length === 0 && item.rawName.trim() === trimmedSpec) ||
+        item.rawExact === queryExact ||
+        (item.diskExact !== undefined && item.diskExact === queryExact),
+    );
+    if (tier1.length > 0) {
+      return { matches: tier1, tier: 1 };
+    }
+
+    // Tier 2: Generic-preserving (trait?, target) match.
+    const tier2 = basePool.filter(
+      (item) =>
+        item.parsed.targetWithGenerics === q.targetWithGenerics &&
+        (!q.isTraitImpl || item.parsed.traitWithGenerics === q.traitWithGenerics),
+    );
+    if (tier2.length > 0) {
+      return { matches: tier2, tier: 2 };
+    }
+
+    // Tier 3: Generic-erased exact path (traitPath?, targetPath) match.
+    const tier3 = basePool.filter(
+      (item) =>
+        item.parsed.targetPath === q.targetPath &&
+        (!q.isTraitImpl || item.parsed.traitPath === q.traitPath),
+    );
+    if (tier3.length > 0) {
+      return { matches: tier3, tier: 3 };
+    }
+
+    // Tier 4: Generic-erased tail segment (traitTail?, targetTail) match.
+    const tier4 = basePool.filter(
+      (item) =>
+        item.parsed.targetTail === q.targetTail &&
+        (!q.isTraitImpl || item.parsed.traitTail === q.traitTail),
+    );
+    if (tier4.length > 0) {
+      return { matches: tier4, tier: 4 };
+    }
+
+    return { matches: [], tier: 0 };
+  };
+
+  let surviving: T[] = [];
+  let winningQuery: ParsedRustImplSpec = parsedQuery;
+  let winningTier = 0;
+
+  // Prefer top-level impls when no module container was specified, while letting
+  // explicit module-split trait interpretations (`inner::Drop for Run` at Tier 2)
+  // beat a tail-only top-level fallback (Tier 4). Fall back to nested-module
+  // impls only if neither top-level nor module-split passes matched.
+  if (parsedQuery.moduleContainers.length === 0) {
+    const primaryPasses: Array<{ q: ParsedRustImplSpec; requireTopLevel: boolean }> = [
+      { q: parsedQuery, requireTopLevel: true },
+      ...queryVariants.slice(1).map((q) => ({ q, requireTopLevel: false })),
+    ];
+    let bestTier = Infinity;
+    for (const pass of primaryPasses) {
+      const res = matchWithVariant(pass.q, pass.requireTopLevel);
+      if (res.matches.length > 0 && res.tier < bestTier) {
+        bestTier = res.tier;
+        surviving = res.matches;
+        winningQuery = pass.q;
+        winningTier = res.tier;
+      }
+    }
+    if (surviving.length === 0) {
+      const fallback = matchWithVariant(parsedQuery, false);
+      if (fallback.matches.length > 0) {
+        surviving = fallback.matches;
+        winningQuery = parsedQuery;
+        winningTier = fallback.tier;
+      }
+    }
+  } else {
+    const res = matchWithVariant(parsedQuery, false);
+    if (res.matches.length > 0) {
+      surviving = res.matches;
+      winningQuery = parsedQuery;
+      winningTier = res.tier;
+    }
+  }
+
+  const dedup = new Map<string, T>();
+  for (const item of surviving) {
+    const key = canonicalCursorKey(item.cursor);
+    if (!dedup.has(key)) {
+      dedup.set(key, item);
+    }
+  }
+  surviving = [...dedup.values()];
+
+  if (surviving.length > 1) {
+    const nonLocal = surviving.filter((item) => !item.insideCallable);
+    if (nonLocal.length > 0 && nonLocal.length < surviving.length) {
+      surviving = nonLocal;
+    }
+  }
+  if (surviving.length > 1 && winningQuery.moduleContainers.length > 0) {
+    const exactModLen = surviving.filter(
+      (item) => item.moduleContainers.length === winningQuery.moduleContainers.length,
+    );
+    if (exactModLen.length > 0 && exactModLen.length < surviving.length) {
+      surviving = exactModLen;
+    }
+  }
+  return { items: surviving, tier: surviving.length > 0 ? winningTier : 0 };
+}
+
+function selectMatchingRustImplItems<T extends MatchableRustImplItem>(
+  indexed: readonly T[],
+  rawImplSpec: string,
+  parsedQuery: ParsedRustImplSpec,
+): T[] {
+  return selectMatchingRustImplItemsWithTier(indexed, rawImplSpec, parsedQuery).items;
+}
+
 function toResolvedTarget(
   uri: string,
   entry: FlattenedCallable,
   lines: readonly string[] | undefined,
   kindScheme: KindScheme,
   languageId: string | undefined,
+  sameFileTraits?: readonly SameFileRustTrait[],
 ): ResolvedCallableTarget {
   const cursor = narrowCallableCursor(uri, entry, lines, languageId, kindScheme);
   const effEnd = effectiveRangeEndLine0(entry.range);
@@ -4694,6 +5505,10 @@ function toResolvedTarget(
     : entry.primaryContainers.length > 0
       ? "method"
       : "function";
+  const enclosingRustTraitImpl =
+    languageId === "rust"
+      ? resolveEnclosingRustTraitImpl(entry.parentKind, entry.enclosingRustBlocks, lines, sameFileTraits)
+      : undefined;
   return {
     symbol: formatCallableDisplayName(entry, languageId),
     kind,
@@ -4701,6 +5516,7 @@ function toResolvedTarget(
     defLine: cursor.line + 1,
     rangeStartLine: effStart + 1,
     rangeEndLine: effEnd + 1,
+    ...(enclosingRustTraitImpl !== undefined ? { enclosingRustTraitImpl } : {}),
   };
 }
 
@@ -4743,6 +5559,8 @@ export async function resolveCallableTarget(
   if (languageId === "rust") {
     appendRustWrapperMacroCallables(callables, lines, kindScheme);
   }
+  const sameFileTraits =
+    languageId === "rust" ? collectRustTraitsFromRaw(rawSymbols, kindScheme, lines) : undefined;
   const isJsFunctionEntry = (entry: FlattenedCallable): boolean => {
     const startIdx = entry.selectionRange?.start.line ?? entry.range.start.line;
     return looksLikeJsFunctionBinding(
@@ -4772,7 +5590,7 @@ export async function resolveCallableTarget(
     const resolveLineIn = (list: readonly FlattenedCallable[]): CallableResolveResult | undefined => {
       const pairedAll = list.map((entry) => ({
         entry,
-        resolved: toResolvedTarget(uri, entry, lines, kindScheme, languageId),
+        resolved: toResolvedTarget(uri, entry, lines, kindScheme, languageId, sameFileTraits),
       }));
       const exactLinePairs = pairedAll.filter((p) => p.resolved.defLine === spec.line);
       const exactLine =
@@ -4838,6 +5656,64 @@ export async function resolveCallableTarget(
     };
   }
 
+  const trimmedSymbolSpec = spec.symbolSpec.trim();
+  const parsedRustTraitImplMember =
+    languageId === "rust" ? parseRustTraitImplMemberSpec(trimmedSymbolSpec) : undefined;
+  if (parsedRustTraitImplMember !== undefined) {
+    interface IndexedRustTraitImplCallable extends MatchableRustImplItem {
+      entry: FlattenedCallable;
+      resolved: ResolvedCallableTarget;
+    }
+    const indexed: IndexedRustTraitImplCallable[] = [];
+    for (const entry of callables) {
+      if (!symbolBareMatches(entry.bareName, parsedRustTraitImplMember.memberName, "rust")) {
+        continue;
+      }
+      const implInfo = directRustImplParsed(entry.parentKind, entry.enclosingRustBlocks, lines);
+      if (implInfo === undefined || !implInfo.parsed.isTraitImpl) {
+        continue;
+      }
+      const resolved = toResolvedTarget(uri, entry, lines, kindScheme, languageId, sameFileTraits);
+      const blockRaw = (implInfo.block.rawName ?? "").trim();
+      indexed.push({
+        entry,
+        resolved,
+        moduleContainers: entry.primaryContainers.slice(0, -1),
+        rawName: blockRaw,
+        parsed: implInfo.parsed,
+        rawExact: normalizeRustImplExactForm(blockRaw),
+        ...(implInfo.diskHeader !== undefined ? { diskExact: normalizeRustImplExactForm(implInfo.diskHeader) } : {}),
+        insideCallable: entry.insideCallable === true,
+        cursor: resolved.cursor,
+      });
+    }
+    const surviving = selectMatchingRustImplItems(
+      indexed,
+      parsedRustTraitImplMember.implRaw,
+      parsedRustTraitImplMember.implSpec,
+    );
+    if (surviving.length === 0) {
+      return {
+        status: "not-found",
+        message: `no callable symbol named '${spec.symbolSpec}' found in ${filePath}`,
+      };
+    }
+    if (surviving.length === 1) {
+      return { status: "ok", target: surviving[0].resolved };
+    }
+    const labels = formatRustMemberAmbiguousLabels(surviving, lines);
+    const candidates = surviving.map((t, idx) => toCandidate(t.resolved.cursor, labels[idx], t.resolved.kind));
+    const baseMessage = `multiple callable declarations match '${spec.symbolSpec}' in ${filePath}`;
+    const message = hasSameFileAndLabelCollision(candidates)
+      ? `${baseMessage}; re-run with <file>:<line>`
+      : baseMessage;
+    return {
+      status: "ambiguous",
+      candidates,
+      message,
+    };
+  }
+
   const parsed = splitQualifiedCallableSpec(spec.symbolSpec);
   const csQuery = languageId === "csharp" ? parseCSharpDocSymbolName(parsed.name) : undefined;
   const matchEntries = (list: readonly FlattenedCallable[]): FlattenedCallable[] =>
@@ -4896,7 +5772,7 @@ export async function resolveCallableTarget(
 
   const dedup = new Map<string, { entry: FlattenedCallable; resolved: ResolvedCallableTarget }>();
   for (const entry of matched) {
-    const resolved = toResolvedTarget(uri, entry, lines, kindScheme, languageId);
+    const resolved = toResolvedTarget(uri, entry, lines, kindScheme, languageId, sameFileTraits);
     const key = canonicalCursorKey(resolved.cursor);
     if (!dedup.has(key)) {
       dedup.set(key, { entry, resolved });
@@ -4918,6 +5794,12 @@ export async function resolveCallableTarget(
       uniquePairs = nonGeneric;
     }
   }
+  if (uniquePairs.length > 1) {
+    const nonLocal = uniquePairs.filter((p) => p.entry.insideCallable !== true);
+    if (nonLocal.length > 0 && nonLocal.length < uniquePairs.length) {
+      uniquePairs = nonLocal;
+    }
+  }
   // On bare queries, prefer top-level declarations over nested methods (matching
   // `resolveAnySymbolTarget`), while keeping member-vs-member collisions ambiguous.
   if (uniquePairs.length > 1 && parsed.containers.length === 0) {
@@ -4926,10 +5808,20 @@ export async function resolveCallableTarget(
       uniquePairs = topLevel;
     }
   }
-  const unique = uniquePairs.map((p) => ({
+  if (uniquePairs.length > 1 && parsed.containers.length > 0) {
+    uniquePairs = narrowQualifiedByContainerSpecificity(uniquePairs, parsed.containers, languageId);
+  }
+  const rustLabels =
+    languageId === "rust" && uniquePairs.length > 1 ? formatRustMemberAmbiguousLabels(uniquePairs, lines) : undefined;
+  const unique = uniquePairs.map((p, idx) => ({
     entry: p.entry,
     resolved: p.resolved,
-    label: languageId === "csharp" ? p.entry.signatureLabel : undefined,
+    label:
+      languageId === "csharp"
+        ? p.entry.signatureLabel
+        : languageId === "rust"
+          ? rustLabels?.[idx]
+          : undefined,
   }));
   if (unique.length === 0) {
     return {
@@ -5002,6 +5894,8 @@ export interface ResolvedSymbolTarget {
   relatedImpls?: RelatedImplRef[];
   /** True when synthesized from a Rust brace-delimited item-wrapper macro. */
   fromWrapperMacro?: boolean;
+  /** Present when this Rust symbol is declared directly inside `impl Trait for Type`. */
+  enclosingRustTraitImpl?: EnclosingRustTraitImpl;
 }
 
 export interface EnclosingRustBlock {
@@ -7005,6 +7899,7 @@ interface FlattenedAnySymbol {
   selectionRange?: RawRange;
   lspKind: number;
   outlineKind: OutlineSymbolKind;
+  parentKind?: OutlineSymbolKind;
   isCallable: boolean;
   insideCallable: boolean;
   depth: number;
@@ -7087,7 +7982,7 @@ function flattenAnySymbols(
       ownAliases.push(parsed.aliases);
     }
 
-    const isRustImplName = languageId === "rust" && /^impl\b/.test(obj.name.trim());
+    const isRustImplName = languageId === "rust" && /^(?:(?:default|unsafe)\s+)*impl\b/.test(obj.name.trim());
     const csParsed =
       languageId === "csharp"
         ? parseCSharpDocSymbolWithSource(
@@ -7200,6 +8095,7 @@ function flattenAnySymbols(
         ...(selectionRange !== undefined ? { selectionRange } : {}),
         lspKind: obj.kind,
         outlineKind,
+        ...(parentKind !== undefined ? { parentKind } : {}),
         isCallable,
         insideCallable,
         depth,
@@ -7284,7 +8180,12 @@ function toResolvedSymbolTarget(
   entry: FlattenedAnySymbol,
   languageId: string | undefined,
   lines?: readonly string[],
+  sameFileTraits?: readonly SameFileRustTrait[],
 ): ResolvedSymbolTarget {
+  const enclosingRustTraitImpl =
+    languageId === "rust"
+      ? resolveEnclosingRustTraitImpl(entry.parentKind, entry.enclosingRustBlocks, lines, sameFileTraits)
+      : undefined;
   return {
     symbol: formatAnySymbolDisplayName(entry, languageId, lines),
     kind: entry.outlineKind,
@@ -7294,6 +8195,7 @@ function toResolvedSymbolTarget(
     rangeEndLine: entry.effEndLine0 + 1,
     isCallable: entry.isCallable,
     ...(entry.fromWrapperMacro === true ? { fromWrapperMacro: true } : {}),
+    ...(enclosingRustTraitImpl !== undefined ? { enclosingRustTraitImpl } : {}),
   };
 }
 
@@ -7364,6 +8266,7 @@ function appendRustWrapperMacroCallables(
     ancestorPrimary: readonly string[],
     ancestorAliases: readonly (readonly string[])[],
     parentKind: OutlineSymbolKind | undefined,
+    ancestorRustBlocks: readonly EnclosingRustBlock[],
   ): void => {
     if ((item.kind === "function" || item.kind === "method") && !alreadyPresent(item, ancestorPrimary)) {
       const lspKind = item.kind === "method" ? 6 : 12;
@@ -7383,6 +8286,7 @@ function appendRustWrapperMacroCallables(
         },
         kind,
         ...(parentKind !== undefined ? { parentKind } : {}),
+        ...(ancestorRustBlocks.length > 0 ? { enclosingRustBlocks: [...ancestorRustBlocks] } : {}),
       });
     }
 
@@ -7391,9 +8295,22 @@ function appendRustWrapperMacroCallables(
       const nextPrimary = [...ancestorPrimary, parsed.primary];
       const nextAliases = [...ancestorAliases, parsed.aliases];
       const nextParentKind: OutlineSymbolKind | undefined =
-        item.kind === "impl" || item.kind === "module" ? item.kind : parentKind;
+        item.kind === "impl" || item.kind === "module" || item.kind === "trait" ? item.kind : parentKind;
+      const nextBlocks: EnclosingRustBlock[] =
+        item.kind === "impl" || item.kind === "module"
+          ? [
+              ...ancestorRustBlocks,
+              {
+                kind: item.kind,
+                defLine0: item.defLine0,
+                effStartLine0: item.startLine0,
+                effEndLine0: item.endLine0,
+                rawName: item.rawName.trim(),
+              },
+            ]
+          : [...ancestorRustBlocks];
       for (const child of item.children) {
-        walk(child, nextPrimary, nextAliases, nextParentKind);
+        walk(child, nextPrimary, nextAliases, nextParentKind, nextBlocks);
       }
     }
   };
@@ -7401,14 +8318,22 @@ function appendRustWrapperMacroCallables(
   for (const item of macroItems) {
     const ownPrimary: string[] = [];
     const ownAliases: string[][] = [];
+    const ownBlocks: EnclosingRustBlock[] = [];
     let ownParentKind: OutlineSymbolKind | undefined;
     for (const h of item.hostContainers) {
       const parsed = containerAliasesFor(h.rawName);
       ownPrimary.push(parsed.primary);
       ownAliases.push(parsed.aliases);
       ownParentKind = h.kind;
+      ownBlocks.push({
+        kind: h.kind,
+        defLine0: h.defLine0,
+        effStartLine0: h.startLine0,
+        effEndLine0: h.endLine0,
+        rawName: h.rawName.trim(),
+      });
     }
-    walk(item, ownPrimary, ownAliases, ownParentKind);
+    walk(item, ownPrimary, ownAliases, ownParentKind, ownBlocks);
   }
 }
 
@@ -7460,6 +8385,7 @@ function appendRustWrapperMacroSymbols(
     ancestorPrimary: readonly string[],
     ancestorAliases: readonly (readonly string[])[],
     ancestorRustBlocks: readonly EnclosingRustBlock[],
+    parentKind?: OutlineSymbolKind,
   ): void => {
     const existing = overlapsExisting(item, ancestorPrimary);
     if (existing === undefined) {
@@ -7482,6 +8408,7 @@ function appendRustWrapperMacroSymbols(
         },
         lspKind: outlineKindToLspSymbolKind(item.kind),
         outlineKind: item.kind,
+        ...(parentKind !== undefined ? { parentKind } : {}),
         isCallable,
         insideCallable: false,
         depth,
@@ -7510,7 +8437,7 @@ function appendRustWrapperMacroSymbols(
             ]
           : [...ancestorRustBlocks];
       for (const child of item.children) {
-        addItem(child, depth + 1, nextPrimary, nextAliases, nextBlocks);
+        addItem(child, depth + 1, nextPrimary, nextAliases, nextBlocks, item.kind);
       }
     }
   };
@@ -7519,10 +8446,12 @@ function appendRustWrapperMacroSymbols(
     const ownPrimary: string[] = [];
     const ownAliases: string[][] = [];
     const ownBlocks: EnclosingRustBlock[] = [];
+    let ownParentKind: OutlineSymbolKind | undefined;
     for (const h of item.hostContainers) {
       const parsed = containerAliasesFor(h.rawName);
       ownPrimary.push(parsed.primary);
       ownAliases.push(parsed.aliases);
+      ownParentKind = h.kind;
       ownBlocks.push({
         kind: h.kind,
         defLine0: h.defLine0,
@@ -7531,7 +8460,7 @@ function appendRustWrapperMacroSymbols(
         rawName: h.rawName.trim(),
       });
     }
-    addItem(item, item.hostContainers.length, ownPrimary, ownAliases, ownBlocks);
+    addItem(item, item.hostContainers.length, ownPrimary, ownAliases, ownBlocks, ownParentKind);
   }
 }
 
@@ -7592,14 +8521,10 @@ function resolveRustImplEntries(
   filePath: string,
   rawSpec: string,
   parsedQuery: ParsedRustImplSpec,
-): SymbolResolveResult {
-  interface IndexedRustImpl {
+): { result: SymbolResolveResult; matchTier: number } {
+  interface IndexedRustImpl extends MatchableRustImplItem {
     entry: FlattenedAnySymbol;
     resolved: ResolvedSymbolTarget;
-    diskHeader?: string;
-    parsed: ParsedRustImplSpec;
-    rawExact: string;
-    diskExact?: string;
     displayLabel: string;
   }
 
@@ -7620,198 +8545,91 @@ function resolveRustImplEntries(
     indexed.push({
       entry,
       resolved,
-      ...(diskHeader !== undefined ? { diskHeader } : {}),
+      moduleContainers: entry.primaryContainers,
+      rawName: entry.rawName.trim(),
       parsed,
       rawExact: normalizeRustImplExactForm(entry.rawName.trim()),
       ...(diskHeader !== undefined ? { diskExact: normalizeRustImplExactForm(diskHeader) } : {}),
+      insideCallable: entry.insideCallable,
+      cursor: resolved.cursor,
       displayLabel,
     });
   }
 
-  if (indexed.length === 0) {
+  const matched = selectMatchingRustImplItemsWithTier(indexed, rawSpec, parsedQuery);
+  const surviving = matched.items;
+  if (surviving.length === 0) {
     return {
-      status: "not-found",
-      message: `no symbol named '${rawSpec}' found in ${filePath}`,
+      result: {
+        status: "not-found",
+        message: `no symbol named '${rawSpec}' found in ${filePath}`,
+      },
+      matchTier: 0,
     };
   }
+  if (surviving.length === 1) {
+    return { result: { status: "ok", target: surviving[0].resolved }, matchTier: matched.tier };
+  }
 
-  const trimmedSpec = rawSpec.trim();
-  const buildSpecWithoutMod = (spec: string, modContainers: readonly string[]): string => {
-    if (modContainers.length === 0) {
-      return spec;
-    }
-    const prefix = `${modContainers.join("::")}::`;
-    return spec.startsWith(prefix) ? spec.slice(prefix.length).trim() : spec;
+  const candidates = surviving.map((item) => toCandidate(item.resolved.cursor, item.displayLabel, "impl"));
+  const baseMessage = `multiple declarations match '${rawSpec}' in ${filePath}`;
+  const message = hasSameFileAndLabelCollision(candidates)
+    ? `${baseMessage}; re-run with <file>:<line>`
+    : baseMessage;
+  return {
+    result: {
+      status: "ambiguous",
+      candidates,
+      message,
+      resolvedTargets: surviving.map((item) => ({
+        target: item.resolved,
+        ...(item.entry.enclosingRustBlocks.length > 0
+          ? { enclosingRustBlocks: item.entry.enclosingRustBlocks }
+          : {}),
+      })),
+    },
+    matchTier: matched.tier,
   };
+}
 
-  // For shorthand `a::b for Target` without `impl`, try BOTH trait path `a::b`
-  // (e.g. `fmt::Display for Item`) AND module-scoped splits (`inner::Drop for Run`).
-  const queryVariants: ParsedRustImplSpec[] = [parsedQuery];
-  if (
-    !parsedQuery.hasImplKeyword &&
-    parsedQuery.isTraitImpl &&
-    parsedQuery.moduleContainers.length === 0 &&
-    parsedQuery.traitWithGenerics !== undefined &&
-    parsedQuery.traitWithGenerics.includes("::")
-  ) {
-    const segs = splitDepthZeroRustSegments(parsedQuery.traitWithGenerics);
-    for (let split = 1; split < segs.length; split++) {
-      const modPart = segs.slice(0, split);
-      if (!modPart.every((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s))) {
-        break;
-      }
-      const traitExpr = segs.slice(split).join("::");
-      const traitPath = stripRustGenericsFromExpr(traitExpr);
-      queryVariants.push({
-        ...parsedQuery,
-        moduleContainers: modPart,
-        traitWithGenerics: traitExpr,
-        traitPath,
-        traitTail: rustTypePathTail(traitPath),
-      });
-    }
+function resolveRustTraitImplMemberAny(
+  allSymbols: readonly FlattenedAnySymbol[],
+  lines: readonly string[],
+  filePath: string,
+  rawSpec: string,
+  parsedMember: ParsedRustTraitImplMemberSpec,
+  sameFileTraits: readonly SameFileRustTrait[],
+): SymbolResolveResult {
+  interface IndexedRustTraitImplMember extends MatchableRustImplItem {
+    entry: FlattenedAnySymbol;
+    resolved: ResolvedSymbolTarget;
   }
 
-  const matchesModules = (
-    entryMods: readonly string[],
-    queryMods: readonly string[],
-    requireTopLevel: boolean,
-  ): boolean => {
-    if (queryMods.length > 0) {
-      if (entryMods.length < queryMods.length) {
-        return false;
-      }
-      const offset = entryMods.length - queryMods.length;
-      for (let i = 0; i < queryMods.length; i++) {
-        if (entryMods[offset + i] !== queryMods[i]) {
-          return false;
-        }
-      }
-      return true;
+  const indexed: IndexedRustTraitImplMember[] = [];
+  for (const entry of allSymbols) {
+    if (entry.outlineKind === "impl" || !symbolBareMatches(entry.bareName, parsedMember.memberName, "rust")) {
+      continue;
     }
-    return requireTopLevel ? entryMods.length === 0 : true;
-  };
-
-  const matchWithVariant = (
-    q: ParsedRustImplSpec,
-    requireTopLevel: boolean,
-  ): { matches: IndexedRustImpl[]; tier: number } => {
-    const basePool = indexed.filter(
-      (item) =>
-        item.parsed.isTraitImpl === q.isTraitImpl &&
-        matchesModules(item.entry.primaryContainers, q.moduleContainers, requireTopLevel),
-    );
-    if (basePool.length === 0) {
-      return { matches: [], tier: 0 };
+    const implInfo = directRustImplParsed(entry.parentKind, entry.enclosingRustBlocks, lines);
+    if (implInfo === undefined || !implInfo.parsed.isTraitImpl) {
+      continue;
     }
-    const specNoMod = buildSpecWithoutMod(trimmedSpec, q.moduleContainers);
-    const queryExact = normalizeRustImplExactForm(specNoMod);
-
-    // Tier 1: Exact rawName or exact normalized disk header match.
-    const tier1 = basePool.filter(
-      (item) =>
-        (q.moduleContainers.length === 0 && item.entry.rawName.trim() === trimmedSpec) ||
-        item.rawExact === queryExact ||
-        (item.diskExact !== undefined && item.diskExact === queryExact),
-    );
-    if (tier1.length > 0) {
-      return { matches: tier1, tier: 1 };
-    }
-
-    // Tier 2: Generic-preserving (trait?, target) match.
-    const tier2 = basePool.filter(
-      (item) =>
-        item.parsed.targetWithGenerics === q.targetWithGenerics &&
-        (!q.isTraitImpl || item.parsed.traitWithGenerics === q.traitWithGenerics),
-    );
-    if (tier2.length > 0) {
-      return { matches: tier2, tier: 2 };
-    }
-
-    // Tier 3: Generic-erased exact path (traitPath?, targetPath) match.
-    const tier3 = basePool.filter(
-      (item) =>
-        item.parsed.targetPath === q.targetPath &&
-        (!q.isTraitImpl || item.parsed.traitPath === q.traitPath),
-    );
-    if (tier3.length > 0) {
-      return { matches: tier3, tier: 3 };
-    }
-
-    // Tier 4: Generic-erased tail segment (traitTail?, targetTail) match.
-    const tier4 = basePool.filter(
-      (item) =>
-        item.parsed.targetTail === q.targetTail &&
-        (!q.isTraitImpl || item.parsed.traitTail === q.traitTail),
-    );
-    if (tier4.length > 0) {
-      return { matches: tier4, tier: 4 };
-    }
-
-    return { matches: [], tier: 0 };
-  };
-
-  let surviving: IndexedRustImpl[] = [];
-  let winningQuery: ParsedRustImplSpec = parsedQuery;
-
-  // Prefer top-level impls when no module container was specified, while letting
-  // explicit module-split trait interpretations (`inner::Drop for Run` at Tier 2)
-  // beat a tail-only top-level fallback (Tier 4). Fall back to nested-module
-  // impls only if neither top-level nor module-split passes matched.
-  if (parsedQuery.moduleContainers.length === 0) {
-    const primaryPasses: Array<{ q: ParsedRustImplSpec; requireTopLevel: boolean }> = [
-      { q: parsedQuery, requireTopLevel: true },
-      ...queryVariants.slice(1).map((q) => ({ q, requireTopLevel: false })),
-    ];
-    let bestTier = Infinity;
-    for (const pass of primaryPasses) {
-      const res = matchWithVariant(pass.q, pass.requireTopLevel);
-      if (res.matches.length > 0 && res.tier < bestTier) {
-        bestTier = res.tier;
-        surviving = res.matches;
-        winningQuery = pass.q;
-      }
-    }
-    if (surviving.length === 0) {
-      const fallback = matchWithVariant(parsedQuery, false);
-      if (fallback.matches.length > 0) {
-        surviving = fallback.matches;
-        winningQuery = parsedQuery;
-      }
-    }
-  } else {
-    const res = matchWithVariant(parsedQuery, false);
-    if (res.matches.length > 0) {
-      surviving = res.matches;
-      winningQuery = parsedQuery;
-    }
+    const resolved = toResolvedSymbolTarget(entry, "rust", lines, sameFileTraits);
+    const blockRaw = (implInfo.block.rawName ?? "").trim();
+    indexed.push({
+      entry,
+      resolved,
+      moduleContainers: entry.primaryContainers.slice(0, -1),
+      rawName: blockRaw,
+      parsed: implInfo.parsed,
+      rawExact: normalizeRustImplExactForm(blockRaw),
+      ...(implInfo.diskHeader !== undefined ? { diskExact: normalizeRustImplExactForm(implInfo.diskHeader) } : {}),
+      insideCallable: entry.insideCallable,
+      cursor: resolved.cursor,
+    });
   }
 
-  // Deduplicate by canonical cursor key.
-  const dedup = new Map<string, IndexedRustImpl>();
-  for (const item of surviving) {
-    const key = canonicalCursorKey(item.resolved.cursor);
-    if (!dedup.has(key)) {
-      dedup.set(key, item);
-    }
-  }
-  surviving = [...dedup.values()];
-
-  if (surviving.length > 1) {
-    const nonLocal = surviving.filter((item) => !item.entry.insideCallable);
-    if (nonLocal.length > 0 && nonLocal.length < surviving.length) {
-      surviving = nonLocal;
-    }
-  }
-  if (surviving.length > 1 && winningQuery.moduleContainers.length > 0) {
-    const exactModLen = surviving.filter(
-      (item) => item.entry.primaryContainers.length === winningQuery.moduleContainers.length,
-    );
-    if (exactModLen.length > 0 && exactModLen.length < surviving.length) {
-      surviving = exactModLen;
-    }
-  }
-
+  const surviving = selectMatchingRustImplItems(indexed, parsedMember.implRaw, parsedMember.implSpec);
   if (surviving.length === 0) {
     return {
       status: "not-found",
@@ -7821,8 +8639,8 @@ function resolveRustImplEntries(
   if (surviving.length === 1) {
     return { status: "ok", target: surviving[0].resolved };
   }
-
-  const candidates = surviving.map((item) => toCandidate(item.resolved.cursor, item.displayLabel, "impl"));
+  const labels = formatRustMemberAmbiguousLabels(surviving, lines);
+  const candidates = surviving.map((item, idx) => toCandidate(item.resolved.cursor, labels[idx], item.resolved.kind));
   const baseMessage = `multiple declarations match '${rawSpec}' in ${filePath}`;
   const message = hasSameFileAndLabelCollision(candidates)
     ? `${baseMessage}; re-run with <file>:<line>`
@@ -7896,6 +8714,11 @@ export interface ResolveAnySymbolOptions {
   /** On `<file>:<line>`, if no DocumentSymbol declares on `line`, extract a member
    *  declaration directly on `line` when enclosed inside a non-callable container. */
   allowLineFallback?: boolean;
+  /** When false (e.g. `c80 refs` / bare `callers` daemon resolution), never
+   *  resolve bare Rust `impl` blocks as standalone targets; trait-impl member
+   *  specs (`Trait for Type::member`) still resolve directly to the member.
+   *  Defaults to `true` (`c80 body` compatibility). */
+  allowRustImplBlocks?: boolean;
 }
 
 const NON_CALLABLE_CONTAINERS = new Set<OutlineSymbolKind>(["struct", "enum", "interface", "class", "trait"]);
@@ -7948,6 +8771,33 @@ export async function resolveAnySymbolTarget(
   if (languageId === "rust") {
     appendRustWrapperMacroSymbols(allSymbols, uri, lines);
   }
+  const sameFileTraits: SameFileRustTrait[] | undefined =
+    languageId === "rust"
+      ? (() => {
+          const out: SameFileRustTrait[] = [];
+          const seen = new Set<string>();
+          for (const s of allSymbols) {
+            if (s.outlineKind !== "trait" || s.insideCallable) {
+              continue;
+            }
+            const mods: string[] = [];
+            for (const b of s.enclosingRustBlocks) {
+              if (b.kind === "module") {
+                const modName = rustModuleBlockName(b.rawName);
+                if (modName !== undefined && modName.length > 0) {
+                  mods.push(modName);
+                }
+              }
+            }
+            const key = `${mods.join("::")}\u0000${s.bareName}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              out.push({ moduleContainers: mods, name: s.bareName });
+            }
+          }
+          return out;
+        })()
+      : undefined;
 
   if (spec.kind === "line") {
     if (spec.line < 1 || spec.line > lines.length) {
@@ -7956,7 +8806,10 @@ export async function resolveAnySymbolTarget(
         message: `line ${spec.line} is out of range for ${filePath} (${lines.length} lines)`,
       };
     }
-    const pairedAll = allSymbols.map((entry) => ({ entry, resolved: toResolvedSymbolTarget(entry, languageId, lines) }));
+    const pairedAll = allSymbols.map((entry) => ({
+      entry,
+      resolved: toResolvedSymbolTarget(entry, languageId, lines, sameFileTraits),
+    }));
     const exactPairs = pairedAll.filter((p) => p.resolved.defLine === spec.line);
     let exact =
       isTsLikeLanguage(languageId) && exactPairs.length > 1
@@ -8089,9 +8942,50 @@ export async function resolveAnySymbolTarget(
   }
 
   const trimmedSpec = spec.symbolSpec.trim();
-  const parsedRustImpl = languageId === "rust" ? parseRustImplSpec(trimmedSpec) : undefined;
-  if (parsedRustImpl !== undefined) {
-    return resolveRustImplEntries(allSymbols, lines, filePath, spec.symbolSpec, parsedRustImpl);
+  if (languageId === "rust") {
+    const parsedRustImpl = parseRustImplSpec(trimmedSpec);
+    const parsedTraitImplMember = parseRustTraitImplMemberSpec(trimmedSpec);
+    if (options?.allowRustImplBlocks !== false && parsedRustImpl !== undefined) {
+      const implAttempt = resolveRustImplEntries(allSymbols, lines, filePath, spec.symbolSpec, parsedRustImpl);
+      if (parsedTraitImplMember === undefined) {
+        return implAttempt.result;
+      }
+      // Only let an impl-block match preempt trait-impl member lookup when the
+      // impl matched at Tiers 1-3; a weak Tier-4 tail-only match (e.g.
+      // `Factory for Error::Error` matching `impl Factory for Error`) must try
+      // the member (`type Error`) first and fall back to the impl only if absent.
+      if (implAttempt.result.status !== "not-found" && implAttempt.matchTier > 0 && implAttempt.matchTier <= 3) {
+        return implAttempt.result;
+      }
+      const memberRes = resolveRustTraitImplMemberAny(
+        allSymbols,
+        lines,
+        filePath,
+        spec.symbolSpec,
+        parsedTraitImplMember,
+        sameFileTraits ?? [],
+      );
+      if (memberRes.status !== "not-found") {
+        return memberRes;
+      }
+      return implAttempt.result.status !== "not-found" ? implAttempt.result : memberRes;
+    }
+    if (parsedTraitImplMember !== undefined) {
+      return resolveRustTraitImplMemberAny(
+        allSymbols,
+        lines,
+        filePath,
+        spec.symbolSpec,
+        parsedTraitImplMember,
+        sameFileTraits ?? [],
+      );
+    }
+    if (options?.allowRustImplBlocks === false && parsedRustImpl !== undefined) {
+      return {
+        status: "not-found",
+        message: `no symbol named '${spec.symbolSpec}' found in ${filePath}`,
+      };
+    }
   }
   const isExplicitImpl = /^impl\b/.test(trimmedSpec);
   const parsed = splitQualifiedCallableSpec(trimmedSpec);
@@ -8149,7 +9043,7 @@ export async function resolveAnySymbolTarget(
 
   const dedup = new Map<string, { entry: FlattenedAnySymbol; resolved: ResolvedSymbolTarget }>();
   for (const entry of matched) {
-    const resolved = toResolvedSymbolTarget(entry, languageId, lines);
+    const resolved = toResolvedSymbolTarget(entry, languageId, lines, sameFileTraits);
     const key = canonicalCursorKey(resolved.cursor);
     if (!dedup.has(key)) {
       dedup.set(key, { entry, resolved });
@@ -8196,41 +9090,10 @@ export async function resolveAnySymbolTarget(
     }
   }
 
-  // Narrow container-qualified queries by path specificity before refusing as
-  // ambiguous: exact full-length primary path -> exact full-length alias path
-  // -> primary-container suffix. This keeps top-level `Store::new` / `B.run`
-  // unambiguous alongside nested `tests::Store::new` / `a.B.run` while
-  // preserving ambiguity when only suffix matches exist (`mod_a::X::f` vs `mod_b::X::f`).
+  // Narrow container-qualified queries by path specificity (and on Rust prefer
+  // `trait` declarations ahead of `impl Trait for Type` methods) before refusing.
   if (surviving.length > 1 && parsed.containers.length > 0) {
-    const exactPrimary = surviving.filter(
-      (p) =>
-        p.entry.primaryContainers.length === parsed.containers.length &&
-        p.entry.primaryContainers.every((c, idx) => c === parsed.containers[idx]),
-    );
-    if (exactPrimary.length > 0 && exactPrimary.length < surviving.length) {
-      surviving = exactPrimary;
-    }
-    if (surviving.length > 1) {
-      const exactAlias = surviving.filter(
-        (p) =>
-          p.entry.containerAliasLayers.length === parsed.containers.length &&
-          matchesContainerSuffix(p.entry.containerAliasLayers, parsed.containers),
-      );
-      if (exactAlias.length > 0 && exactAlias.length < surviving.length) {
-        surviving = exactAlias;
-      }
-    }
-    if (surviving.length > 1) {
-      const primaryMatches = surviving.filter((p) =>
-        matchesContainerSuffix(
-          p.entry.primaryContainers.map((c) => [c]),
-          parsed.containers,
-        ),
-      );
-      if (primaryMatches.length > 0 && primaryMatches.length < surviving.length) {
-        surviving = primaryMatches;
-      }
-    }
+    surviving = narrowQualifiedByContainerSpecificity(surviving, parsed.containers, languageId);
   }
 
   // For a bare Rust type name matching both `struct Foo` and `impl Foo`,
@@ -8264,7 +9127,9 @@ export async function resolveAnySymbolTarget(
       target: attachRustRelatedImpls(surviving[0].resolved, surviving[0].entry, allSymbols, lines, languageId),
     };
   }
-  const candidates = surviving.map((p) =>
+  const rustAmbiguousLabels =
+    languageId === "rust" ? formatRustMemberAmbiguousLabels(surviving, lines) : undefined;
+  const candidates = surviving.map((p, idx) =>
     toCandidate(
       p.resolved.cursor,
       languageId === "csharp"
@@ -8273,9 +9138,12 @@ export async function resolveAnySymbolTarget(
           : p.entry.signatureLabel
         : p.entry.outlineKind === "impl"
           ? p.resolved.symbol
-          : options?.includeQualifiedLabels === true
-            ? p.resolved.symbol
-            : undefined,
+          : languageId === "rust" &&
+              (p.resolved.enclosingRustTraitImpl !== undefined || options?.includeQualifiedLabels === true)
+            ? rustAmbiguousLabels?.[idx]
+            : options?.includeQualifiedLabels === true
+              ? p.resolved.symbol
+              : undefined,
       p.resolved.kind,
     ),
   );

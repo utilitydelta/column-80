@@ -20,7 +20,7 @@ import { runSkill, type SkillInstallTarget } from "./commands/skill";
 import { runStats, tryRecordStat } from "./commands/stats";
 import { classifyTargetInput } from "./addressing";
 import { DEFAULT_FIND_BUDGET, DEFAULT_FIND_MAX_RESULTS, parseFindKindFilter } from "./findCore";
-import { DEFAULT_MAX_CALLERS, isInsideWorkspace } from "./callersCore";
+import { DEFAULT_CALLERS_BUDGET, DEFAULT_MAX_CALLERS, isInsideWorkspace } from "./callersCore";
 import { DEFAULT_REFS_BUDGET, DEFAULT_REFS_CONTEXT, DEFAULT_REFS_MAX } from "./refsCore";
 import { DEFAULT_SHAPE_BUDGET, type ShapeResult } from "./shapeCore";
 import {
@@ -89,7 +89,7 @@ Commands:
   find <query...> [--lang <id>] [--kind <kinds>] [--file <path|substr>] [--max-results <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   verify <file> [--remediate] [--root <dir>] [--json] [--wait-ready <ms>] [--no-wait]
   shape <TypeName...> [--file <path>|--lang <id>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
-  callers <target...> [--lang <id>] [--usages] [--context <n>] [--reach] [--no-tests] [--max-callers <n>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
+  callers <target...> [--lang <id>] [--no-tests] [--usages] [--context <n>] [--reach] [--max-callers <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   refs <target...> [--lang <id>] [--no-tests] [--no-def] [--context <n>] [--max-refs <n>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   outline <file|dir...> [--exported] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
   body <target...> [--lang <id>] [--no-doc] [--max-lines <n>] [--context <n>] [--budget <tokens>] [--raw] [--with-imports] [--root <dir>] [--wait-ready <ms>] [--no-wait] [--json]
@@ -102,7 +102,7 @@ Commands:
 
 Notes:
   --lang <id>        rust (rs), typescript (ts), javascript (js), go, python (py), csharp (cs)
-  --budget <tokens>  0 = unlimited on find, shape, outline, pack, refs, and body (default 2200 on shape/body)
+  --budget <tokens>  0 = unlimited on find, shape, callers, refs, outline, body, and pack (default 2200 on shape/body; 2000 on find/callers/refs/outline/pack)
   pack               --no-tests with --no-callers is ignored with a warning in meta.warnings
 
 Options:
@@ -256,7 +256,7 @@ const VALUE_FLAGS_BY_COMMAND: Readonly<Partial<Record<CliCommand, ReadonlySet<st
   find: new Set(["--lang", "--kind", "--file", "--max-results", "--budget", "--root", "--wait-ready"]),
   verify: new Set(["--wait-ready", "--root"]),
   shape: new Set(["--file", "--lang", "--budget", "--wait-ready", "--root"]),
-  callers: new Set(["--lang", "--max-callers", "--context", "--wait-ready", "--root"]),
+  callers: new Set(["--lang", "--max-callers", "--context", "--budget", "--wait-ready", "--root"]),
   refs: new Set(["--lang", "--context", "--max-refs", "--budget", "--wait-ready", "--root"]),
   outline: new Set(["--depth", "--match", "--kind", "--budget", "--root", "--wait-ready"]),
   body: new Set(["--lang", "--max-lines", "--context", "--budget", "--root", "--wait-ready"]),
@@ -899,6 +899,8 @@ async function main(): Promise<void> {
     let reach = false;
     let noTests = false;
     let maxCallers = DEFAULT_MAX_CALLERS;
+    let budget = DEFAULT_CALLERS_BUDGET;
+    let budgetSpecified = false;
     let root: string | undefined;
     let waitReadyMs = 45_000;
     let noWait = false;
@@ -928,10 +930,14 @@ async function main(): Promise<void> {
         noWait = true;
         continue;
       }
-      const opt = parseValueOption(rest, i, ["--lang", "--max-callers", "--context", "--wait-ready", "--root"]);
+      const opt = parseValueOption(rest, i, ["--lang", "--max-callers", "--context", "--budget", "--wait-ready", "--root"]);
       if (opt !== undefined) {
         if ("error" in opt) {
-          await emitUsageError("callers", opt.error, json, rest, root, targets[0]);
+          const errMsg =
+            opt.flag === "--budget"
+              ? `${opt.error} (--budget must be a non-negative integer)`
+              : opt.error;
+          await emitUsageError("callers", errMsg, json, rest, root, targets[0]);
           return;
         }
         if (opt.flag === "--lang") {
@@ -969,6 +975,14 @@ async function main(): Promise<void> {
             return;
           }
           context = parsed;
+        } else if (opt.flag === "--budget") {
+          const parsed = parseNonNegativeInt(opt.value);
+          if (parsed === undefined) {
+            await emitUsageError("callers", "--budget must be a non-negative integer", json, rest, root, targets[0]);
+            return;
+          }
+          budget = parsed;
+          budgetSpecified = true;
         } else if (opt.flag === "--wait-ready") {
           const parsed = parseNonNegativeInt(opt.value);
           if (parsed === undefined) {
@@ -1011,6 +1025,8 @@ async function main(): Promise<void> {
       reach,
       noTests,
       maxCallers,
+      budget,
+      budgetSpecified,
       ...(root !== undefined ? { root } : {}),
       waitReadyMs,
       noWait,
@@ -1019,7 +1035,9 @@ async function main(): Promise<void> {
     const callersRes = outcome.envelope.result as CallersResult | BatchCallersResult | undefined;
     const callersTruncated =
       callersRes !== undefined && "batch" in callersRes && callersRes.batch === true
-        ? callersRes.results.some((item) => item.ok && item.result?.truncated === true)
+        ? callersRes.truncated === true ||
+          (callersRes.omittedCount ?? 0) > 0 ||
+          callersRes.results.some((item) => item.ok && item.result?.truncated === true)
         : callersRes !== undefined && !("batch" in callersRes) && callersRes.truncated === true;
     const callersLang =
       callersRes !== undefined && "batch" in callersRes && callersRes.batch === true
