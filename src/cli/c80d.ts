@@ -13,6 +13,7 @@ import { StringDecoder } from "string_decoder";
 import { fileURLToPath, pathToFileURL } from "url";
 import { canonicalRoot, lockPathFor, socketPathFor } from "./paths";
 import {
+  SKIP_DIRS,
   discoverWorkspaceLanguages,
   languagesAtRoot,
   projectRootForFile,
@@ -24,10 +25,14 @@ import { DiskSync } from "./diskSync";
 import { languageForFile } from "./language";
 import { csharpWarningsFor } from "./roslynDiscovery";
 import {
+  extractRustBaseIdent,
+  hasSameFileAndLabelCollision,
+  parseRustImplSpec,
   resolveAnySymbolTarget,
   type AmbiguousCandidate,
   type CallableSpec,
   type OutlineSymbolKind,
+  type ParsedRustImplSpec,
 } from "./addressing";
 import {
   DEFAULT_FIND_BUDGET,
@@ -62,6 +67,7 @@ import {
   DEFAULT_BODY_BUDGET,
   DEFAULT_BODY_MAX_LINES,
   bodyWithExtractor,
+  canMergeRustCfgTargets,
 } from "./bodyCore";
 import {
   DEFAULT_PACK_BUDGET,
@@ -74,6 +80,7 @@ import {
 import { MAX_CONTEXT_LINES, MIN_CONTEXT_LINES } from "./verbatimWindows";
 import type { RemediateParams } from "./remediateCore";
 import { RECORDED_COMMANDS, SessionStatsLog, type StatEventInput, type StatsQuery } from "./statsCore";
+import { C80_VERSION } from "./version";
 import type {
   DaemonRequest,
   DaemonResponse,
@@ -393,6 +400,7 @@ async function statusResult(): Promise<DaemonStatus> {
     socketPath,
     uptimeMs: Date.now() - startedAt,
     idleMs,
+    version: C80_VERSION,
     extractors: await pool.status(),
   };
 }
@@ -959,18 +967,239 @@ interface PreparedFindCacheEntry {
   prepared?: PreparedFindExtractors;
 }
 
+const RUST_IMPL_SCAN_MAX_FILES = 4_000;
+const RUST_IMPL_SCAN_MAX_DEPTH = 16;
+const RUST_IMPL_SCAN_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const RUST_IMPL_SCAN_MAX_CANDIDATE_FILES = 64;
+const RUST_IMPL_HEADER_MAX_SCAN_CHARS = 1_024;
+
+function escapeRegExpLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isPlainRustIdent(ident: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(ident);
+}
+
+function extractPlausibleImplHeaderSlice(content: string, implIdx: number): string {
+  const limit = Math.min(content.length, implIdx + RUST_IMPL_HEADER_MAX_SCAN_CHARS);
+  let angle = 0;
+  let paren = 0;
+  let out = "";
+  let i = implIdx;
+  while (i < limit) {
+    const ch = content[i];
+    const next = i + 1 < limit ? content[i + 1] : "";
+    if (ch === "/" && next === "/") {
+      const nl = content.indexOf("\n", i + 2);
+      if (nl < 0 || nl >= limit) {
+        break;
+      }
+      out += " ";
+      i = nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < limit && depth > 0) {
+        if (content[j] === "/" && content[j + 1] === "*") {
+          depth += 1;
+          j += 2;
+        } else if (content[j] === "*" && content[j + 1] === "/") {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      out += " ";
+      i = j;
+      continue;
+    }
+    if (ch === "<") {
+      angle += 1;
+    } else if (ch === ">" && angle > 0 && content[i - 1] !== "-" && content[i - 1] !== "=") {
+      angle -= 1;
+    } else if (ch === "(") {
+      paren += 1;
+    } else if (ch === ")" && paren > 0) {
+      paren -= 1;
+    } else if (angle === 0 && paren === 0 && (ch === "{" || ch === ";")) {
+      break;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function fileHasPlausibleRustImplHeader(
+  content: string,
+  targetIdent: string,
+  traitIdent: string | undefined,
+  isTraitImpl: boolean,
+  targetRe: RegExp | undefined,
+  traitRe: RegExp | undefined,
+): boolean {
+  if (!content.includes("impl")) {
+    return false;
+  }
+  if (targetRe !== undefined && !content.includes(targetIdent)) {
+    return false;
+  }
+  if (isTraitImpl) {
+    if (!content.includes("for")) {
+      return false;
+    }
+    if (traitRe !== undefined && traitIdent !== undefined && !content.includes(traitIdent)) {
+      return false;
+    }
+  }
+  const implRe = /\bimpl(?=\s|<|\/[*\/])/g;
+  let m: RegExpExecArray | null;
+  while ((m = implRe.exec(content)) !== null) {
+    const rawHeader = extractPlausibleImplHeaderSlice(content, m.index);
+    const whereIdx = rawHeader.search(/\bwhere\b/);
+    const headerCore = whereIdx >= 0 ? rawHeader.slice(0, whereIdx) : rawHeader;
+    if (isTraitImpl) {
+      const forRe = /\bfor\b(?!\s*<)/g;
+      let fm: RegExpExecArray | null;
+      while ((fm = forRe.exec(headerCore)) !== null) {
+        const beforeFor = headerCore.slice(0, fm.index);
+        const afterFor = headerCore.slice(fm.index + 3);
+        if ((traitRe === undefined || traitRe.test(beforeFor)) && (targetRe === undefined || targetRe.test(afterFor))) {
+          return true;
+        }
+      }
+    } else {
+      if (/\bfor\b(?!\s*<)/.test(headerCore)) {
+        continue;
+      }
+      if (targetRe === undefined || targetRe.test(headerCore)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Bounded lexical `.rs` workspace scan for bare Rust `impl` targets so
+ *  cross-file inherent/trait impls (and foreign-type impls like `Trait for String`)
+ *  are discovered and cross-file duplicates are surfaced honestly. */
+function scanRustWorkspaceImplCandidateFiles(
+  canonWs: string,
+  rustImplSpec: ParsedRustImplSpec,
+): { files: Array<{ file: string; languageId: string }>; hitCap: boolean } {
+  const targetIdent = extractRustBaseIdent(rustImplSpec.targetTail);
+  const traitIdent =
+    rustImplSpec.isTraitImpl && rustImplSpec.traitTail !== undefined
+      ? extractRustBaseIdent(rustImplSpec.traitTail)
+      : undefined;
+  const targetRe =
+    targetIdent.length > 0 && isPlainRustIdent(targetIdent)
+      ? new RegExp(`\\b${escapeRegExpLiteral(targetIdent)}\\b`)
+      : undefined;
+  const traitRe =
+    traitIdent !== undefined && traitIdent.length > 0 && isPlainRustIdent(traitIdent)
+      ? new RegExp(`\\b${escapeRegExpLiteral(traitIdent)}\\b`)
+      : undefined;
+
+  const files: Array<{ file: string; languageId: string }> = [];
+  const seenFiles = new Set<string>();
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: canonWs, depth: 0 }];
+  let scannedFiles = 0;
+  let hitCap = false;
+
+  while (stack.length > 0 && !hitCap) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const subdirs: Array<{ dir: string; depth: number }> = [];
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) {
+        continue;
+      }
+      if (ent.isDirectory()) {
+        if (ent.name.startsWith(".") || SKIP_DIRS.has(ent.name.toLowerCase())) {
+          continue;
+        }
+        if (current.depth + 1 <= RUST_IMPL_SCAN_MAX_DEPTH) {
+          subdirs.push({ dir: path.join(current.dir, ent.name), depth: current.depth + 1 });
+        }
+        continue;
+      }
+      if (!ent.isFile() || !ent.name.endsWith(".rs")) {
+        continue;
+      }
+      scannedFiles += 1;
+      if (scannedFiles > RUST_IMPL_SCAN_MAX_FILES) {
+        hitCap = true;
+        break;
+      }
+      const fullPath = path.join(current.dir, ent.name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (stat.size > RUST_IMPL_SCAN_MAX_FILE_BYTES) {
+        continue;
+      }
+      let content: string;
+      try {
+        content = fs.readFileSync(fullPath, "utf8");
+      } catch {
+        continue;
+      }
+      if (!fileHasPlausibleRustImplHeader(content, targetIdent, traitIdent, rustImplSpec.isTraitImpl, targetRe, traitRe)) {
+        continue;
+      }
+      const canonFile = canonicalRoot(fullPath);
+      if (!isInsideWorkspace(canonFile, canonWs) || seenFiles.has(canonFile)) {
+        continue;
+      }
+      seenFiles.add(canonFile);
+      files.push({ file: canonFile, languageId: "rust" });
+      if (files.length >= RUST_IMPL_SCAN_MAX_CANDIDATE_FILES) {
+        hitCap = true;
+        break;
+      }
+    }
+    for (let i = subdirs.length - 1; i >= 0; i--) {
+      stack.push(subdirs[i]);
+    }
+  }
+  return { files, hitCap };
+}
+
 async function resolveBareTargetInDaemon(
   params: Record<string, unknown>,
   rawBareSymbol: string,
   workspaceRoot: string,
   explicitLang?: string,
   prepCache?: Map<string, PreparedFindCacheEntry>,
+  allowRustImpl = false,
 ): Promise<BareTargetResolution> {
+  const rustImplSpec = parseRustImplSpec(rawBareSymbol);
+  if (rustImplSpec !== undefined && !allowRustImpl) {
+    return {
+      status: "not-found",
+      message: `Rust impl-block target '${rawBareSymbol}' is only supported in c80 body`,
+    };
+  }
   const canonWs = canonicalRoot(workspaceRoot);
-  const cacheKey = `${canonWs}\u0000${explicitLang ?? ""}`;
+  const effectiveLang = rustImplSpec !== undefined && explicitLang === undefined ? "rust" : explicitLang;
+  const cacheKey = `${canonWs}\u0000${effectiveLang ?? ""}`;
   let cached = prepCache?.get(cacheKey);
   if (cached === undefined) {
-    cached = { resolvedTargets: resolveFindTargets(canonWs, explicitLang, undefined) };
+    cached = { resolvedTargets: resolveFindTargets(canonWs, effectiveLang, undefined) };
     prepCache?.set(cacheKey, cached);
   }
   if (!cached.resolvedTargets.ok) {
@@ -980,7 +1209,7 @@ async function resolveBareTargetInDaemon(
   if (targets.length === 0) {
     return {
       status: "not-found",
-      message: `no ${explicitLang ?? "workspace"} project found for symbol '${rawBareSymbol}'`,
+      message: `no ${effectiveLang ?? "workspace"} project found for symbol '${rawBareSymbol}'`,
     };
   }
   if (cached.prepared === undefined) {
@@ -1035,6 +1264,7 @@ async function resolveBareTargetInDaemon(
       projectRoot: string;
       line: number;
       qualifiedName: string;
+      kind?: OutlineSymbolKind;
     }> = [];
     const seenHits = new Set<string>();
     for (const entry of uniqueFiles.values()) {
@@ -1055,7 +1285,10 @@ async function resolveBareTargetInDaemon(
         ),
       );
       if (resolved.status === "ok") {
-        const qn = preserveExplicitTargetSuffix(resolved.target.symbol || rawBareSymbol, rawBareSymbol);
+        const qn =
+          resolved.target.kind === "impl"
+            ? resolved.target.symbol || rawBareSymbol
+            : preserveExplicitTargetSuffix(resolved.target.symbol || rawBareSymbol, rawBareSymbol);
         const key = `${entry.file}\u0000${resolved.target.defLine}\u0000${qn}`;
         if (!seenHits.has(key)) {
           seenHits.add(key);
@@ -1065,21 +1298,59 @@ async function resolveBareTargetInDaemon(
             projectRoot: entry.projectRoot,
             line: resolved.target.defLine,
             qualifiedName: qn,
+            kind: resolved.target.kind,
           });
         }
       } else if (resolved.status === "ambiguous") {
-        for (const cand of resolved.candidates) {
-          const qn = cand.label || rawBareSymbol;
-          const key = `${entry.file}\u0000${cand.line}\u0000${qn}`;
-          if (!seenHits.has(key)) {
-            seenHits.add(key);
-            hits.push({
-              file: entry.file,
-              languageId: entry.languageId,
-              projectRoot: entry.projectRoot,
-              line: cand.line,
-              qualifiedName: qn,
-            });
+        // Preserve multi-arm Rust `#[cfg(...)]` variants in a single file as one
+        // logical hit using the exact same rules as `resolveRustCfgVariants`.
+        let mergedRustCfgArm = false;
+        if (
+          allowRustImpl &&
+          entry.languageId === "rust" &&
+          resolved.resolvedTargets !== undefined &&
+          resolved.resolvedTargets.length >= 2
+        ) {
+          let diskLines: string[] | undefined;
+          try {
+            const raw = fs.readFileSync(entry.file, "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+            diskLines = raw.endsWith("\n") ? raw.slice(0, -1).split("\n") : raw.length === 0 ? [] : raw.split("\n");
+          } catch {
+            diskLines = undefined;
+          }
+          if (diskLines !== undefined && canMergeRustCfgTargets(diskLines, resolved.resolvedTargets)) {
+            const firstTarget = resolved.resolvedTargets[0].target;
+            mergedRustCfgArm = true;
+            const qn = firstTarget.symbol || rawBareSymbol;
+            const key = `${entry.file}\u0000${firstTarget.defLine}\u0000${qn}`;
+            if (!seenHits.has(key)) {
+              seenHits.add(key);
+              hits.push({
+                file: entry.file,
+                languageId: entry.languageId,
+                projectRoot: entry.projectRoot,
+                line: firstTarget.defLine,
+                qualifiedName: qn,
+                kind: firstTarget.kind,
+              });
+            }
+          }
+        }
+        if (!mergedRustCfgArm) {
+          for (const cand of resolved.candidates) {
+            const qn = cand.label || rawBareSymbol;
+            const key = `${entry.file}\u0000${cand.line}\u0000${qn}`;
+            if (!seenHits.has(key)) {
+              seenHits.add(key);
+              hits.push({
+                file: entry.file,
+                languageId: entry.languageId,
+                projectRoot: entry.projectRoot,
+                line: cand.line,
+                qualifiedName: qn,
+                ...(cand.kind !== undefined ? { kind: cand.kind } : {}),
+              });
+            }
           }
         }
       }
@@ -1097,23 +1368,70 @@ async function resolveBareTargetInDaemon(
       };
     }
     if (hits.length >= 2) {
+      const candidates: AmbiguousCandidate[] = hits.map((m) => {
+        const rel = findRelPath(m.file, canonWs);
+        return {
+          file: rel,
+          line: m.line,
+          character: 0,
+          label: `${rel}::${m.qualifiedName}`,
+          ...(m.kind !== undefined ? { kind: m.kind } : {}),
+        };
+      });
+      const message = hasSameFileAndLabelCollision(candidates)
+        ? `ambiguous symbol '${rawBareSymbol}'; re-run with <file>:<line>`
+        : `ambiguous symbol '${rawBareSymbol}'; re-run with an explicit <file>::<symbol> target`;
       return {
         status: "ambiguous",
-        message: `ambiguous symbol '${rawBareSymbol}'; re-run with an explicit <file>::<symbol> target`,
-        candidates: hits.map((m) => {
-          const rel = findRelPath(m.file, canonWs);
-          return {
-            file: rel,
-            line: m.line,
-            character: 0,
-            label: `${rel}::${m.qualifiedName}`,
-          };
-        }),
+        message,
+        candidates,
         ...withWarnings,
       };
     }
     return { status: "not-found", message: `no workspace symbol matching '${rawBareSymbol}'`, ...withWarnings };
   };
+
+  if (rustImplSpec !== undefined) {
+    const rustTargets = readyTargets.filter((t) => t.languageId === "rust");
+    if (rustTargets.length === 0) {
+      return {
+        status: "not-found",
+        message: `no rust project found for impl target '${rawBareSymbol}'`,
+        ...withWarnings,
+      };
+    }
+    const scan = scanRustWorkspaceImplCandidateFiles(canonWs, rustImplSpec);
+    const candidateFiles: Array<{ file: string; languageId: string }> = [...scan.files];
+    const seenCandidateFiles = new Set<string>(scan.files.map((f) => f.file));
+    if (scan.hitCap || candidateFiles.length === 0) {
+      const queryTerms: string[] = [];
+      const targetIdent = extractRustBaseIdent(rustImplSpec.targetTail);
+      if (targetIdent.length > 0) {
+        queryTerms.push(targetIdent);
+      }
+      if (rustImplSpec.isTraitImpl && rustImplSpec.traitTail !== undefined) {
+        const traitIdent = extractRustBaseIdent(rustImplSpec.traitTail);
+        if (traitIdent.length > 0 && !queryTerms.includes(traitIdent)) {
+          queryTerms.push(traitIdent);
+        }
+      }
+      for (const term of queryTerms) {
+        const wsCands = await queryWorkspaceSymbolsFor(rustTargets, canonWs, term, { filterLanguageId: "rust" });
+        const exactTerm = selectExactBareCandidates(wsCands);
+        const poolEntries = exactTerm.length > 0 ? exactTerm : wsCands.map((c) => c.entry);
+        for (const m of poolEntries) {
+          if (m.languageId === "rust" && isInsideWorkspace(m.file, canonWs) && !seenCandidateFiles.has(m.file)) {
+            seenCandidateFiles.add(m.file);
+            candidateFiles.push({ file: m.file, languageId: "rust" });
+          }
+        }
+      }
+    }
+    if (candidateFiles.length === 0) {
+      return { status: "not-found", message: `no workspace symbol matching '${rawBareSymbol}'`, ...withWarnings };
+    }
+    return resolveAcrossCandidateFiles(candidateFiles);
+  }
 
   const candidates = await queryWorkspaceSymbolsFor(readyTargets, canonWs, rawBareSymbol, {
     ...(filterLanguageId !== undefined ? { filterLanguageId } : {}),
@@ -1153,6 +1471,7 @@ async function resolveBareTargetInDaemon(
         line: m.line,
         character: 0,
         label: m.target,
+        kind: m.kind,
       })),
       ...withWarnings,
     };
@@ -1190,7 +1509,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
   const params = (request.params ?? {}) as Record<string, unknown>;
   switch (request.method) {
     case "ping":
-      return { pong: true, pid: process.pid, uptimeMs: Date.now() - startedAt };
+      return { pong: true, pid: process.pid, uptimeMs: Date.now() - startedAt, version: C80_VERSION };
     case "status":
       return await statusResult();
     case "recordStat": {
@@ -1232,8 +1551,18 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
     }
     case "warm":
       return await warmResult(params);
-    case "stop":
-      return { stopped: true };
+    case "stop": {
+      const ifVersionNot = typeof params.ifVersionNot === "string" ? params.ifVersionNot : undefined;
+      const expectedPid =
+        typeof params.expectedPid === "number" && Number.isInteger(params.expectedPid) ? params.expectedPid : undefined;
+      if (ifVersionNot !== undefined && ifVersionNot === C80_VERSION) {
+        return { stopped: false, reason: "version-matches", pid: process.pid, version: C80_VERSION };
+      }
+      if (expectedPid !== undefined && expectedPid !== process.pid) {
+        return { stopped: false, reason: "pid-mismatch", pid: process.pid, version: C80_VERSION };
+      }
+      return { stopped: true, pid: process.pid, version: C80_VERSION };
+    }
     case "symbols": {
       const target = resolveQueryTarget(params);
       const uri = canonicalizeUri(String(params.uri ?? ""));
@@ -1635,6 +1964,13 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
             typeof params.maxCallers === "number" && Number.isInteger(params.maxCallers) && params.maxCallers >= 1
               ? params.maxCallers
               : DEFAULT_MAX_CALLERS,
+          ...(languageId === "rust"
+            ? {
+                ensureOpen: async (targetPath: string) => {
+                  await handle.ensureOpen(pathToFileURL(targetPath).href);
+                },
+              }
+            : {}),
         });
       });
       return bareWarnings.length > 0 ? { ...callersOutcome, warnings: bareWarnings } : callersOutcome;
@@ -1829,6 +2165,13 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   reach,
                   noTests,
                   maxCallers,
+                  ...(item.languageId === "rust"
+                    ? {
+                        ensureOpen: async (targetPath: string) => {
+                          await handle.ensureOpen(pathToFileURL(targetPath).href);
+                        },
+                      }
+                    : {}),
                 });
                 if (outcome.status === "ok") {
                   results[item.index] = { target: item.targetRaw, status: "ok", result: outcome.result };
@@ -1957,6 +2300,13 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           context: refsContext,
           maxRefs,
           budget,
+          ...(languageId === "rust"
+            ? {
+                ensureOpen: async (targetPath: string) => {
+                  await handle.ensureOpen(pathToFileURL(targetPath).href);
+                },
+              }
+            : {}),
         });
       });
       return bareWarnings.length > 0 ? { ...refsOutcome, warnings: bareWarnings } : refsOutcome;
@@ -2154,6 +2504,13 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   context: refsContext,
                   maxRefs,
                   budget,
+                  ...(item.languageId === "rust"
+                    ? {
+                        ensureOpen: async (targetPath: string) => {
+                          await handle.ensureOpen(pathToFileURL(targetPath).href);
+                        },
+                      }
+                    : {}),
                 });
                 if (outcome.status === "ok") {
                   results[item.index] = { target: item.targetRaw, status: "ok", result: outcome.result };
@@ -2495,7 +2852,14 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
 
       if (typeof params.bareSymbol === "string" && params.bareSymbol.trim().length > 0) {
         const bareLang = languageId.length > 0 ? languageId : undefined;
-        const resolved = await resolveBareTargetInDaemon(params, params.bareSymbol.trim(), workspaceRoot, bareLang);
+        const resolved = await resolveBareTargetInDaemon(
+          params,
+          params.bareSymbol.trim(),
+          workspaceRoot,
+          bareLang,
+          undefined,
+          true,
+        );
         if (resolved.status === "warming") {
           return { warming: true, languageId: resolved.languageId, projectRoot: resolved.projectRoot };
         }
@@ -2622,6 +2986,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
             workspaceRoot,
             entryLang,
             barePrepCache,
+            true,
           );
           if ("warnings" in resolved && Array.isArray(resolved.warnings)) {
             for (const w of resolved.warnings) {
@@ -3206,7 +3571,12 @@ function handleConnection(socket: net.Socket): void {
     void dispatch(request)
       .then((result) => {
         send({ id: request.id, ok: true, result });
-        if (request.method === "stop") {
+        if (
+          request.method === "stop" &&
+          result !== null &&
+          typeof result === "object" &&
+          (result as { stopped?: unknown }).stopped === true
+        ) {
           setTimeout(() => void shutdown(0), 25);
         }
       })

@@ -13,6 +13,7 @@ import {
   classifyTargetInput,
   formatCandidateSummary,
   parseCallableTargetSpec,
+  parseRustImplSpec,
   type AmbiguousCandidate,
   type CallableSpec,
 } from "../addressing";
@@ -328,6 +329,15 @@ export async function runRefs(opts: RefsOptions): Promise<RefsOutcome> {
   if (targets.length === 1) {
     const rawTarget = targets[0];
     const classified = classifyTargetInput(rawTarget, targetFileExists);
+    if (classified.kind === "bare-symbol" && parseRustImplSpec(classified.symbolSpec) !== undefined) {
+      return failure(
+        fallbackWorkspaceRoot,
+        started,
+        opts.processStartMs,
+        "usage",
+        `Rust impl-block target '${rawTarget}' is only supported in c80 body; refs requires a referenceable symbol`,
+      );
+    }
     if (classified.kind === "invalid") {
       return failure(
         fallbackWorkspaceRoot,
@@ -367,6 +377,15 @@ export async function runRefs(opts: RefsOptions): Promise<RefsOutcome> {
           opts.processStartMs,
           "unsupported-language",
           `no refs extractor handles ${path.extname(targetFile) || "this file type"}`,
+        );
+      }
+      if (parsed.kind === "symbol" && languageId === "rust" && parseRustImplSpec(parsed.symbolSpec) !== undefined) {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "usage",
+          `Rust impl-block target '${rawTarget}' is only supported in c80 body; refs requires a referenceable symbol`,
         );
       }
 
@@ -574,6 +593,17 @@ export async function runRefs(opts: RefsOptions): Promise<RefsOutcome> {
   for (let i = 0; i < targets.length; i++) {
     const rawTarget = targets[i];
     const classified = classifyTargetInput(rawTarget, targetFileExists);
+    if (classified.kind === "bare-symbol" && parseRustImplSpec(classified.symbolSpec) !== undefined) {
+      slots[i] = {
+        target: rawTarget,
+        ok: false,
+        error: {
+          code: "usage",
+          message: `Rust impl-block target '${rawTarget}' is only supported in c80 body; refs requires a referenceable symbol`,
+        },
+      };
+      continue;
+    }
     if (classified.kind === "invalid") {
       slots[i] = {
         target: rawTarget,
@@ -618,6 +648,17 @@ export async function runRefs(opts: RefsOptions): Promise<RefsOutcome> {
         error: {
           code: "unsupported-language",
           message: `no refs extractor handles ${path.extname(targetFile) || "this file type"}`,
+        },
+      };
+      continue;
+    }
+    if (parsed.kind === "symbol" && languageId === "rust" && parseRustImplSpec(parsed.symbolSpec) !== undefined) {
+      slots[i] = {
+        target: rawTarget,
+        ok: false,
+        error: {
+          code: "usage",
+          message: `Rust impl-block target '${rawTarget}' is only supported in c80 body; refs requires a referenceable symbol`,
         },
       };
       continue;

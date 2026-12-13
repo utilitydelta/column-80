@@ -59,8 +59,9 @@ export async function runWarm(opts: DaemonCommandOptions): Promise<DaemonOutcome
       normalizedLang !== undefined ? { languageId: normalizedLang } : undefined,
       30_000,
     )) as { pid: number; socketPath: string; warming: WarmEntry[] };
-    const text = result.warming.length > 0
-      ? result.warming.map((entry) => `warming ${entry.languageId} ${entry.projectRoot}`).join("\n")
+    const warming = Array.isArray(result?.warming) ? result.warming : [];
+    const text = warming.length > 0
+      ? warming.map((entry) => `warming ${entry.languageId} ${entry.projectRoot}`).join("\n")
       : `warming nothing (no language project detected under ${root})`;
     return {
       exitCode: EXIT_OK,

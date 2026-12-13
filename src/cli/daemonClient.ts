@@ -11,6 +11,7 @@ import { spawn } from "child_process";
 import { StringDecoder } from "string_decoder";
 import { canonicalRoot, lockPathFor, repoKey, runtimeDir, socketPathFor } from "./paths";
 import type { DaemonRequest, DaemonResponse } from "./protocol";
+import { C80_VERSION } from "./version";
 
 const CONNECT_PROBE_MS = 1000;
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -204,29 +205,312 @@ export function requestOnce(
   });
 }
 
-async function isAlive(repoRoot: string): Promise<boolean> {
+interface PingProbe {
+  alive: boolean;
+  version?: string;
+  pid?: number;
+}
+
+const RESTART_LOCK_STALE_MS = 10_000;
+
+async function probePing(repoRoot: string): Promise<PingProbe> {
   try {
-    await requestOnce(repoRoot, "ping", undefined, CONNECT_PROBE_MS);
-    return true;
+    const reply = (await requestOnce(repoRoot, "ping", undefined, CONNECT_PROBE_MS)) as
+      | { pong?: unknown; version?: unknown; pid?: unknown }
+      | null
+      | undefined;
+    const version =
+      reply !== null && reply !== undefined && typeof reply === "object" && typeof reply.version === "string"
+        ? reply.version
+        : undefined;
+    const pid =
+      reply !== null &&
+      reply !== undefined &&
+      typeof reply === "object" &&
+      typeof reply.pid === "number" &&
+      Number.isInteger(reply.pid) &&
+      reply.pid > 0
+        ? reply.pid
+        : undefined;
+    return {
+      alive: true,
+      ...(version !== undefined ? { version } : {}),
+      ...(pid !== undefined ? { pid } : {}),
+    };
   } catch {
+    return { alive: false };
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) {
     return false;
   }
-}
-
-/** Return true when a live `c80d` daemon is already listening for `repoRoot`,
- *  without spawning a daemon or creating runtime directories on disk. */
-export async function isDaemonRunning(repoRoot: string): Promise<boolean> {
-  return isAlive(canonicalRoot(repoRoot));
-}
-
-/** Ensure a daemon is listening, spawning one detached when it is not. The
- *  daemon's own lock directory makes ten concurrent starters collapse to one
- *  process. */
-export async function ensureDaemon(repoRoot: string, timeoutMs = 15_000): Promise<void> {
-  const root = canonicalRoot(repoRoot);
-  if (await isAlive(root)) {
-    return;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return Boolean(err && (err as NodeJS.ErrnoException).code === "EPERM");
   }
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const close = stat.lastIndexOf(")");
+      if (close >= 0) {
+        const state = stat.slice(close + 1).trimStart()[0];
+        if (state === "Z" || state === "X") {
+          return false;
+        }
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function acquireRestartLock(
+  root: string,
+  restartLockPath: string,
+  deadline: number,
+): Promise<"acquired" | "upgraded" | "timed-out"> {
+  const pidFile = path.join(restartLockPath, "pid");
+  while (Date.now() < deadline) {
+    const probe = await probePing(root);
+    if (probe.alive && probe.version === C80_VERSION) {
+      return "upgraded";
+    }
+    try {
+      fs.mkdirSync(restartLockPath, { mode: 0o700 });
+      try {
+        fs.writeFileSync(pidFile, String(process.pid), "utf8");
+      } catch {
+        // best effort
+      }
+      return "acquired";
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "EEXIST") {
+        let stale = false;
+        let ownerAlive = false;
+        let observedPid: number | undefined;
+        try {
+          const rawPid = fs.readFileSync(pidFile, "utf8").trim();
+          const ownerPid = Number(rawPid);
+          if (Number.isInteger(ownerPid) && ownerPid > 1) {
+            observedPid = ownerPid;
+            if (isProcessAlive(ownerPid)) {
+              ownerAlive = true;
+            } else {
+              stale = true;
+            }
+          }
+        } catch {
+          // pid file may not be written yet; rely on mtime age below
+        }
+        if (!stale && !ownerAlive) {
+          try {
+            const st = fs.statSync(restartLockPath);
+            if (Date.now() - st.mtimeMs > RESTART_LOCK_STALE_MS) {
+              stale = true;
+            }
+          } catch {
+            // lock already released
+            continue;
+          }
+        }
+        if (stale) {
+          const tomb = `${restartLockPath}.stale.${process.pid}.${Math.random().toString(16).slice(2, 10)}`;
+          try {
+            fs.renameSync(restartLockPath, tomb);
+          } catch {
+            // another contender won eviction or lock already released
+            continue;
+          }
+          let restoreFresh = false;
+          try {
+            const movedRawPid = fs.readFileSync(path.join(tomb, "pid"), "utf8").trim();
+            const movedPid = Number(movedRawPid);
+            if (
+              Number.isInteger(movedPid) &&
+              movedPid > 1 &&
+              movedPid !== process.pid &&
+              movedPid !== observedPid &&
+              isProcessAlive(movedPid)
+            ) {
+              restoreFresh = true;
+            }
+          } catch {
+            // no pid file in evicted lock; safe to remove
+          }
+          if (restoreFresh) {
+            try {
+              fs.renameSync(tomb, restartLockPath);
+            } catch {
+              try {
+                fs.rmSync(tomb, { recursive: true, force: true });
+              } catch {
+                // best effort
+              }
+            }
+          } else {
+            try {
+              fs.rmSync(tomb, { recursive: true, force: true });
+            } catch {
+              // best effort
+            }
+          }
+          continue;
+        }
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return "timed-out";
+}
+
+function releaseRestartLock(restartLockPath: string): void {
+  const pidFile = path.join(restartLockPath, "pid");
+  try {
+    const owner = fs.readFileSync(pidFile, "utf8").trim();
+    if (owner.length > 0 && owner !== String(process.pid)) {
+      return;
+    }
+  } catch {
+    // pid file missing or unreadable; still safe to attempt cleanup if lock exists
+  }
+  try {
+    fs.rmSync(restartLockPath, { recursive: true, force: true });
+  } catch {
+    // already gone
+  }
+}
+
+async function stopStaleDaemon(
+  root: string,
+  expectedPid: number | undefined,
+  timeoutMs: number,
+): Promise<"stopped" | "already-upgraded"> {
+  const deadline = Date.now() + timeoutMs;
+  const socketPath = socketPathFor(root);
+  const lockPath = lockPathFor(root);
+  let currentExpectedPid = expectedPid;
+
+  const isSocketAndLockGone = (): boolean => {
+    const socketGone = process.platform === "win32" || !fs.existsSync(socketPath);
+    const lockGone = !fs.existsSync(lockPath);
+    return socketGone && lockGone;
+  };
+
+  while (Date.now() < deadline) {
+    const stopParams: Record<string, unknown> = {
+      ifVersionNot: C80_VERSION,
+      ...(currentExpectedPid !== undefined ? { expectedPid: currentExpectedPid } : {}),
+    };
+    let reply: { stopped?: unknown; reason?: unknown; version?: unknown; pid?: unknown } | null | undefined;
+    try {
+      const rpcTimeoutMs = Math.max(100, Math.min(2_000, deadline - Date.now()));
+      reply = (await requestOnce(root, "stop", stopParams, rpcTimeoutMs)) as
+        | { stopped?: unknown; reason?: unknown; version?: unknown; pid?: unknown }
+        | null
+        | undefined;
+    } catch {
+      // Stale daemon may close the connection without replying.
+      break;
+    }
+
+    if (reply === null || reply === undefined || typeof reply !== "object" || reply.stopped !== false) {
+      break;
+    }
+
+    const replyVersion = typeof reply.version === "string" ? reply.version : undefined;
+    const replyReason = typeof reply.reason === "string" ? reply.reason : undefined;
+    const replyPid = typeof reply.pid === "number" && Number.isInteger(reply.pid) ? reply.pid : undefined;
+
+    if (replyVersion === C80_VERSION || (replyReason === "version-matches" && replyVersion === undefined)) {
+      // Verify a live current-version daemon via probePing before returning "already-upgraded".
+      const verifyDeadline = Math.min(deadline, Date.now() + 1_000);
+      let retryStale = false;
+      while (Date.now() < verifyDeadline) {
+        const probe = await probePing(root);
+        if (probe.alive && probe.version === C80_VERSION) {
+          return "already-upgraded";
+        }
+        if (probe.alive && probe.version !== C80_VERSION) {
+          currentExpectedPid = probe.pid;
+          retryStale = true;
+          break;
+        }
+        if (isSocketAndLockGone()) {
+          return "stopped";
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      if (retryStale) {
+        continue;
+      }
+      // Verification window expired without confirming a live current daemon:
+      // run final-probe-guarded cleanup rather than blindly returning "already-upgraded".
+      const finalProbe = await probePing(root);
+      if (finalProbe.alive && finalProbe.version === C80_VERSION) {
+        return "already-upgraded";
+      }
+      if (finalProbe.alive && finalProbe.version !== C80_VERSION && Date.now() < deadline) {
+        currentExpectedPid = finalProbe.pid;
+        continue;
+      }
+      try {
+        fs.rmSync(socketPath, { force: true });
+        fs.rmSync(lockPath, { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
+      return "stopped";
+    }
+
+    // pid-mismatch or any other stopped:false where replyVersion !== C80_VERSION.
+    const probe = await probePing(root);
+    if (probe.alive && probe.version === C80_VERSION) {
+      return "already-upgraded";
+    }
+    if (!probe.alive) {
+      if (isSocketAndLockGone()) {
+        return "stopped";
+      }
+      break;
+    }
+    const nextPid = probe.pid ?? replyPid;
+    if (nextPid === currentExpectedPid) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    currentExpectedPid = nextPid;
+  }
+
+  while (Date.now() < deadline) {
+    if (isSocketAndLockGone()) {
+      return "stopped";
+    }
+    const probe = await probePing(root);
+    if (probe.alive && probe.version === C80_VERSION) {
+      return "already-upgraded";
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+
+  // Final probe before any forced cleanup: never unlink a live current-version daemon.
+  const finalProbe = await probePing(root);
+  if (finalProbe.alive && finalProbe.version === C80_VERSION) {
+    return "already-upgraded";
+  }
+  try {
+    fs.rmSync(socketPath, { force: true });
+    fs.rmSync(lockPath, { recursive: true, force: true });
+  } catch {
+    // best effort
+  }
+  return "stopped";
+}
+
+async function spawnAndWaitCurrentDaemon(root: string, timeoutMs: number): Promise<void> {
   const daemonPath = path.join(__dirname, "c80d.cjs");
   if (!fs.existsSync(daemonPath)) {
     throw new Error(`daemon bundle missing at ${daemonPath}; run npm run build:cli`);
@@ -251,12 +535,70 @@ export async function ensureDaemon(repoRoot: string, timeoutMs = 15_000): Promis
   child.unref();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await isAlive(root)) {
+    const probe = await probePing(root);
+    if (probe.alive && probe.version === C80_VERSION) {
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new Error(`c80d did not start for ${root} within ${timeoutMs}ms`);
+}
+
+async function isAlive(repoRoot: string): Promise<boolean> {
+  return (await probePing(repoRoot)).alive;
+}
+
+/** Return true when a live `c80d` daemon is already listening for `repoRoot`,
+ *  without spawning a daemon or creating runtime directories on disk. */
+export async function isDaemonRunning(repoRoot: string): Promise<boolean> {
+  return isAlive(canonicalRoot(repoRoot));
+}
+
+/** Ensure a daemon is listening, spawning one detached when it is not. If an
+ *  already-running daemon reports a different `C80_VERSION` (including pre-0.7.0
+ *  daemons that omit `version`), serialize restart via a per-root `.restart`
+ *  lock and conditional `stop` so concurrent callers never kill a freshly
+ *  upgraded current-version daemon. */
+export async function ensureDaemon(repoRoot: string, timeoutMs = 15_000): Promise<void> {
+  const root = canonicalRoot(repoRoot);
+  const deadline = Date.now() + timeoutMs;
+  const initial = await probePing(root);
+  if (initial.alive) {
+    if (initial.version === C80_VERSION) {
+      return;
+    }
+    const restartLockPath = `${lockPathFor(root)}.restart`;
+    const lockState = await acquireRestartLock(root, restartLockPath, deadline);
+    if (lockState === "upgraded") {
+      return;
+    }
+    if (lockState === "timed-out") {
+      const lastProbe = await probePing(root);
+      if (lastProbe.alive && lastProbe.version === C80_VERSION) {
+        return;
+      }
+      throw new Error(`c80d restart timed out for ${root} within ${timeoutMs}ms`);
+    }
+    try {
+      const recheck = await probePing(root);
+      if (recheck.alive && recheck.version === C80_VERSION) {
+        return;
+      }
+      if (recheck.alive) {
+        const remaining = deadline - Date.now();
+        const stopBudget = Math.max(1_000, Math.min(Math.max(1_000, remaining - 3_000), 8_000));
+        const outcome = await stopStaleDaemon(root, recheck.pid, stopBudget);
+        if (outcome === "already-upgraded") {
+          return;
+        }
+      }
+      await spawnAndWaitCurrentDaemon(root, Math.max(1_000, deadline - Date.now()));
+      return;
+    } finally {
+      releaseRestartLock(restartLockPath);
+    }
+  }
+  await spawnAndWaitCurrentDaemon(root, Math.max(1_000, deadline - Date.now()));
 }
 
 /** Ask the daemon to stop and wait for both the socket and lock directory to

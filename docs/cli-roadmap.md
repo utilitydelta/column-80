@@ -17,7 +17,8 @@ Concept and evidence live in [agent-cli-mcp.md](agent-cli-mcp.md). Technical arc
 | **4C (`v0.4.0`)** | **Direct-to-Edit Confidence:** verbatim disk-indented `--usages`, `--context <n>`, `--raw`, `--with-imports`, and workspace `c80 refs` across all 5 LSP languages | `session-v87/goal.md` | **Done** (`9a128eb`, `c80-v0.4.0`) |
 | **4D (`v0.5.0`)** | **Production Hardening:** inactive Rust `#[cfg(feature)]` honesty, `--root` / short `--lang` / batched `callers` & `refs` / `shape --budget 0`, barrel `outline` & macro/import `body`, `shape` batch dedupe + visibility + cross-module inherent `impl`s, multi-line verbatim windows, `body --budget` | `session-v88/goal.md` | **Done (`v0.5.0`)** |
 | **4E (`v0.6.0`)** | **Zero-Filepath Discovery, Filtered Outlines & Shell-Safe Budgeting:** batched `c80 find <query...>` + bare-symbol targets across all 5 LSPs, `outline --match`/`--kind`/`<dir>`, `refs` `definitionWindow`/`--no-def`, `pack --usages` budget reservation, batched `body --with-imports` dedupe, `2200`-token shell-safe defaults | `session-v91/goal.md` | **Done (`v0.6.0`)** |
-| **4F (Deferred)** | Thin `c80 mcp` stdio adapter (for OpenCode/local models), optional `--no-wait` harness hooks, optional `c80 tests` | `docs/c80-cli/04-roslyn-mcp-hooks/goal.md` | Deferred |
+| **4F (`v0.7.0`)** | **Rust `impl` Addressing, Line-Centered Body Slicing, Wrapper-Macro Visibility & Barrel Parity:** Rust `impl Type`/`Trait for Type`/bare `impl` body addressing + generic tolerance, line-centered `body <file>:<line>` (`anchoredLine`), `cfg_*!` wrapper-macro `outline`/`body` + `macro_rules!` fallback, kind-tagged `ambiguous-symbol` (`[field]`/`[method]`), `refs`/`callers` `pub use` barrel parity, `c80d` version-mismatch auto-restart, `P3c-F1`/`P3c-F2` | `session-v92/goal.md` | **Done (`v0.7.0`)** |
+| **4G (Deferred)** | Thin `c80 mcp` stdio adapter (for OpenCode/local models), optional `--no-wait` harness hooks, optional `c80 tests` | `docs/c80-cli/04-roslyn-mcp-hooks/goal.md` | Deferred |
 | **5** | High-leverage crossovers (human picks 1-2 after dogfooding: VS Code bridge, `implement`, `dictate`, or `pr-pack`) | `docs/c80-cli/05-crossovers/goal.md` | Gated on S4 |
 
 ---
@@ -149,7 +150,20 @@ Goal file: `session-v91/goal.md`. Benchmark report: `session-v91/bench/report-v0
 
 ---
 
-## Session 4F (Deferred): Thin `c80 mcp`, Harness Hooks & Optional `c80 tests`
+## Session 4F (`v0.7.0`): Rust `impl` Addressing, Line-Centered Body Slicing, Wrapper-Macro Visibility & Barrel Parity - **DONE**
+
+Goal file: `session-v92/goal.md`. Driven by three overnight dogfooding datasets (`celeriant-net-bots` `v2`/`v3`, `celeriant-db-bots` `v116`, and `column-80` `session-v91` carryovers `P3c-F1`/`P3c-F2`) across 2,300+ live `c80` calls.
+
+- **Rust `impl`-block addressing & generic tolerance (`src/cli/addressing.ts`, `bodyCore.ts`, `c80d.ts`):** adds 4-tier normalized Rust `impl` header matching (`"<file>::impl Type"`, `"<file>::impl<'a> Type<'a>"`, `"<file>::impl Trait for Type"`, `"<file>::Trait for Type"`, module-scoped `mod::impl ...`, bare workspace `"impl Type"` / `"Trait for Type"` with `--lang rs`, and `<file>:<impl-line>`), Rust non-`impl` generic type-name tolerance (`ResponseHead<'a>`), and same-file `relatedImpls` hints on struct/enum `body` results while keeping bare `<file>::Type` returning the struct/enum and refusing duplicate `impl` blocks honestly.
+- **Line-centered slicing for `c80 body <file>:<line>` (`src/cli/bodyCore.ts`, `commands/body.ts`):** when `<file>:<line>` truncates under `--budget` or `--max-lines` and top-down slicing would drop `:line`, centers a contiguous disk-line window around `:line` (`startLine <= anchoredLine <= endLine`), preserves exact disk line numbers and verbatim `--raw` output, prints a 1-line omitted-above preamble, and enforces the `<= 9,500 B` shell-safe ceiling.
+- **Rust wrapper-macro visibility & declarative-macro fallback (`src/cli/rustMacros.ts`, `outlineCore.ts`, `addressing.ts`, `bodyCore.ts`):** lexically scans top-level, `mod`-level, and inside-`impl` brace wrapper macros (`cfg_*! { ... }`, `cfg_net!`, `cfg_not_wasip1!`) into `outline` and `body` with strict LSP-wins deduplication, `macro_rules!` exclusion, and inherent `impl` `--exported` propagation; adds `<file>:<line>` declarative-macro invocation extraction (`kind: "macro"`) and same-file `macro_rules!` `Type::method` fallback (`macroGenerated`, refusing honestly when absent).
+- **Kind-tagged `ambiguous-symbol` candidates (`src/cli/addressing.ts`, `c80d.ts`, `commands/{body,refs,callers,shape}.ts`):** adds `kind?: OutlineSymbolKind` to `AmbiguousCandidate`, renders `<file>:<line> [kind] (<label>)` (e.g. `[field]` vs `[method]`, `[impl]`), and appends `; re-run with <file>:<line>` on same-file label collisions.
+- **Rust `pub use` barrel parity in `c80 refs` & `c80 callers` (`src/cli/rustReexports.ts`, `refsCore.ts`, `callersCore.ts`):** extracts shared bounded multi-hop `pub use` barrel resolution (`reexportedFrom`, target `ensureOpen` sync, direct/grouped/aliased/module/associated-member hops) while preserving `definitionWindow`, `provenZero`, `inactiveCfgCandidates`, and workspace-only filtering.
+- **Daemon version-mismatch auto-restart & `session-v91` carryovers (`src/cli/daemonClient.ts`, `c80d.ts`, `commands/body.ts`, `projectPool.ts`):** exposes `version` in `c80d` `ping`/`status` (`c80 status --json` `result.version`) and auto-restarts stale/version-mismatched daemons inside `ensureDaemon` while keeping `status`/`stats`/`stop` strictly non-spawning; closes `P3c-F1` (mixed `body` batch import dedupe + `okIndices` byte simulation before `ambiguousSummaryMaxBytes`) and `P3c-F2` (case-insensitive `SKIP_DIRS` in `projectPool.ts`); packages `@utilitydelta/c80@0.7.0` (exact 7 tarball entries, zero `vscode` imports).
+
+---
+
+## Session 4G (Deferred): Thin `c80 mcp`, Harness Hooks & Optional `c80 tests`
 
 - **Thin `c80 mcp` adapter (`src/cli/mcp.ts`):** Stdio JSON-RPC 2.0 server forwarding over the shared `c80d` socket (never spawns its own LSPs), targeting OpenCode and smaller local models where the Early Gate benchmark showed MCP beats bash CLI (`-49%` double-reads, `-35%` tokens).
 - **Harness hooks:** Optional `--no-wait` `PostToolUse` hook alongside the shipped `c80 skill --install` + 2-line `AGENTS.md` pointer workflow.

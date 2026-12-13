@@ -3116,13 +3116,13 @@ test("Phase 2 [C# body]: all declaration kinds, dotted parameter types, /// + [A
       const rendered = `${ambigText.stdout}\n${ambigText.stderr}`;
       assert.match(
         rendered,
-        new RegExp(`Types\\.cs:${fx.lines.processInt} \\(${escapeRegExp(intCand.label)}\\)`),
-        `text refusal must render file:line (label) for Process(int); got:\n${rendered}`
+        new RegExp(`Types\\.cs:${fx.lines.processInt} \\[method\\] \\(${escapeRegExp(intCand.label)}\\)`),
+        `text refusal must render file:line [method] (label) for Process(int); got:\n${rendered}`
       );
       assert.match(
         rendered,
-        new RegExp(`Types\\.cs:${fx.lines.processStr} \\(${escapeRegExp(strCand.label)}\\)`),
-        `text refusal must render file:line (label) for Process(string); got:\n${rendered}`
+        new RegExp(`Types\\.cs:${fx.lines.processStr} \\[method\\] \\(${escapeRegExp(strCand.label)}\\)`),
+        `text refusal must render file:line [method] (label) for Process(string); got:\n${rendered}`
       );
     });
   });
@@ -3245,8 +3245,8 @@ test("Phase 2 [C# callers]: methods/ctors/generics/overloads/properties, multi-T
       });
       assert.strictEqual(ambigText.status, 2);
       const rendered = `${ambigText.stdout}\n${ambigText.stderr}`;
-      assert.match(rendered, new RegExp(`Types\\.cs:${fx.lines.processInt} \\(${escapeRegExp(intCand.label)}\\)`));
-      assert.match(rendered, new RegExp(`Types\\.cs:${fx.lines.processStr} \\(${escapeRegExp(strCand.label)}\\)`));
+      assert.match(rendered, new RegExp(`Types\\.cs:${fx.lines.processInt} \\[method\\] \\(${escapeRegExp(intCand.label)}\\)`));
+      assert.match(rendered, new RegExp(`Types\\.cs:${fx.lines.processStr} \\[method\\] \\(${escapeRegExp(strCand.label)}\\)`));
 
       // 4.1d: Conservative provenZero=false on restored warm project with 0 callers -> "roslyn-unverified-warm"
       const warmZero = await runC80(["callers", "src/Demo/Types.cs::LogCodec.UnusedHelper", "--json"], {

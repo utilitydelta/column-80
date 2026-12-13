@@ -9,7 +9,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { fileURLToPath } from "url";
-import type { ReferenceLocation, ReferenceQuery, SourceCursor } from "../core/extraction";
+import type { DefinitionLocation, ReferenceLocation, ReferenceQuery, SourceCursor } from "../core/extraction";
 import {
   anchorIdentifierColumn,
   parseCSharpDocSymbolName,
@@ -39,6 +39,7 @@ import {
   type InactiveCfgCandidate,
   type RustInactiveCfgSpan,
 } from "./rustFeatures";
+import { resolveRustPublicReexportHop, type RustReexportOrigin } from "./rustReexports";
 import {
   collectVerbatimWindows,
   MAX_CONTEXT_LINES,
@@ -97,6 +98,8 @@ export interface RefsResult {
   provenZero: boolean;
   /** Populated whenever `provenZero` is false on an empty result, or when any LSP failure occurred. */
   unverifiedReason?: string;
+  /** Populated ONLY when a Rust symbol was resolved through a barrel `pub use` re-export. */
+  reexportedFrom?: RustReexportOrigin;
 }
 
 export interface RefsParams {
@@ -117,6 +120,8 @@ export interface RefsParams {
   budget?: number;
   /** Optional pre-computed C# NuGet restore health. */
   restoreHealth?: CSharpRestoreHealth;
+  /** Optional hook to open/sync a resolved sibling target file before querying LSP. */
+  ensureOpen?: (filePath: string) => Promise<void>;
 }
 
 export type RefsOutcomeData =
@@ -126,6 +131,7 @@ export type RefsOutcomeData =
 
 export interface RefsExtractor extends DocumentSymbolCapable {
   references?(cursor: SourceCursor, query?: ReferenceQuery): Promise<ReferenceLocation[]>;
+  definition?(cursor: SourceCursor): Promise<DefinitionLocation | undefined>;
   isAlive?(): boolean;
 }
 
@@ -255,10 +261,79 @@ function estimateRefsHeaderOverheadBytes(
   file: string,
   defLine: number,
   workspaceRoot: string,
+  reexportedFrom?: RustReexportOrigin,
 ): number {
-  const headerLine = `${symbol} (${kind}, ${languageId}) in ${displayRelPath(file, workspaceRoot)}:${defLine}\n`;
+  const reexportSuffix =
+    reexportedFrom !== undefined
+      ? ` (re-exported from ${displayRelPath(reexportedFrom.file, workspaceRoot)}:${reexportedFrom.line})`
+      : "";
+  const headerLine = `${symbol} (${kind}, ${languageId}) in ${displayRelPath(file, workspaceRoot)}:${defLine}${reexportSuffix}\n`;
   const summaryMarginBytes = 128;
   return Buffer.byteLength(headerLine, "utf8") + summaryMarginBytes;
+}
+
+async function resolveRefsViaRustReexport(
+  extractor: RefsExtractor,
+  params: RefsParams,
+  file: string,
+  symbolSpec: string,
+  hopDepth: number,
+  visitedReexports: Set<string>,
+  entryOrigin?: RustReexportOrigin,
+): Promise<RefsOutcomeData | undefined> {
+  let rawText: string | undefined;
+  try {
+    rawText = fs.readFileSync(file, "utf8");
+  } catch {
+    return undefined;
+  }
+  const reexportHop = await resolveRustPublicReexportHop<RefsResult>({
+    barrelFile: file,
+    displayFile: params.file,
+    rawText,
+    symbolSpec,
+    hopDepth,
+    visited: visitedReexports,
+    entryOrigin,
+    extractor,
+    ensureOpenFile: params.ensureOpen,
+    resolveInFile: async (targetFile, target, nextHopDepth, visited, origin) => {
+      const inner = await refsWithExtractor(
+        extractor,
+        { ...params, file: targetFile, target },
+        {
+          hopDepth: nextHopDepth,
+          visited,
+          entryOrigin: origin,
+          fromReexportLineFallback: target.kind === "line",
+        },
+      );
+      if (inner.status === "ok") {
+        return {
+          status: "ok",
+          value: inner.result,
+          symbol: inner.result.symbol,
+          isImport: inner.result.kind === "import" || inner.result.kind === "reexport",
+          coversDefLine: (defFile, defLine1) => inner.result.file !== defFile || inner.result.line === defLine1,
+        };
+      }
+      return inner;
+    },
+  });
+  if (reexportHop.status === "ambiguous") {
+    return {
+      status: "ambiguous",
+      candidates: reexportHop.candidates,
+      message: reexportHop.message,
+    };
+  }
+  if (reexportHop.status === "ok") {
+    return {
+      status: "ok",
+      result: { ...reexportHop.value, reexportedFrom: reexportHop.origin },
+    };
+  }
+  return undefined;
 }
 
 /** Execute the full `c80 refs` pipeline against a ready extractor. Callers in
@@ -267,7 +342,15 @@ function estimateRefsHeaderOverheadBytes(
 export async function refsWithExtractor(
   extractor: RefsExtractor,
   params: RefsParams,
+  reexportState?: {
+    hopDepth: number;
+    visited: Set<string>;
+    entryOrigin?: RustReexportOrigin;
+    fromReexportLineFallback?: boolean;
+  },
 ): Promise<RefsOutcomeData> {
+  const entryOrigin = reexportState?.entryOrigin;
+  const fromReexportLineFallback = reexportState?.fromReexportLineFallback === true;
   const file = canonicalRoot(params.file);
   const workspaceRoot = canonicalRoot(params.workspaceRoot);
   const maxRefs =
@@ -289,10 +372,30 @@ export async function refsWithExtractor(
   const resolved = await resolveAnySymbolTarget(extractor, file, params.target, "lsp", params.languageId, {
     includeQualifiedLabels: true,
     keepFieldCollisionsAmbiguous: true,
-    allowLineFallback: true,
+    allowLineFallback: !fromReexportLineFallback,
   });
   if (resolved.status !== "ok") {
+    if (resolved.status === "not-found" && params.languageId === "rust" && params.target.kind === "symbol") {
+      const hopped = await resolveRefsViaRustReexport(
+        extractor,
+        params,
+        file,
+        params.target.symbolSpec,
+        reexportState?.hopDepth ?? 0,
+        reexportState?.visited ?? new Set<string>(),
+        entryOrigin,
+      );
+      if (hopped !== undefined) {
+        return hopped;
+      }
+    }
     return resolved;
+  }
+  if (resolved.target.kind === "impl") {
+    return {
+      status: "not-found",
+      message: `Rust impl-block '${resolved.target.symbol}' is not a referenceable symbol; use c80 body for impl blocks or c80 refs on a type/method`,
+    };
   }
 
   const target = resolved.target;
@@ -465,6 +568,7 @@ export async function refsWithExtractor(
           file,
           target.defLine,
           workspaceRoot,
+          entryOrigin,
         )
       : 0;
 
@@ -599,7 +703,15 @@ export async function refsWithExtractor(
     }
   }
 
+  const baseUnverifiedReason = unverifiedReason;
   let inactiveCfgCandidates: InactiveCfgCandidate[] | undefined;
+  let inactiveMeta:
+    | {
+        totalInactive: number;
+        allInactiveFeatures: string[];
+        targetGuardExpr?: string;
+      }
+    | undefined;
   if (params.languageId === "rust") {
     let activeWindowsBytes = 0;
     for (const w of windows) {
@@ -608,15 +720,14 @@ export async function refsWithExtractor(
         "utf8",
       );
     }
+    const remainingForInactive =
+      budget > 0 ? budget * 4 - headerOverhead - defOverheadBytes - activeWindowsBytes : 0;
+    const includeInactiveWindows = budget === 0 || remainingForInactive > 0;
     const inactiveMaxBytes =
       budget > 0
-        ? Math.max(
-            1,
-            Math.min(
-              Math.max(1, budget * 4 - headerOverhead - defOverheadBytes - activeWindowsBytes),
-              Math.max(1024, Math.floor((budget * 4) / 2)),
-            ),
-          )
+        ? remainingForInactive > 0
+          ? Math.min(remainingForInactive, Math.max(1024, Math.floor((budget * 4) / 2)))
+          : 1
         : 0;
     const inactiveScan = scanInactiveRustFeatureCandidates({
       workspaceRoot,
@@ -627,7 +738,7 @@ export async function refsWithExtractor(
       mode: "refs",
       activeSites: activeSiteKeys,
       noTests: params.noTests === true,
-      includeWindows: true,
+      includeWindows: includeInactiveWindows,
       contextLines: context,
       maxWindowBytes: inactiveMaxBytes,
       lineCache,
@@ -649,6 +760,15 @@ export async function refsWithExtractor(
         ...inactiveScan.filteredTestFeatures,
       ]),
     ].sort(compareCodeUnit);
+    if (totalInactive > 0 || inactiveScan.targetInactiveGuard !== undefined) {
+      inactiveMeta = {
+        totalInactive,
+        allInactiveFeatures,
+        ...(inactiveScan.targetInactiveGuard !== undefined
+          ? { targetGuardExpr: inactiveScan.targetInactiveGuard.featureExpr }
+          : {}),
+      };
+    }
     const shownLabel =
       inactiveScan.truncatedCount > 0
         ? `${inactiveScan.candidates.length} of ${totalInactive} inactive #[cfg(feature)] candidate(s) (truncated)`
@@ -702,10 +822,125 @@ export async function refsWithExtractor(
     truncated,
     externalCount,
     ...(params.noTests === true && filteredTestCount > 0 ? { filteredTestCount } : {}),
-    ...(inactiveCfgCandidates !== undefined ? { inactiveCfgCandidates } : {}),
+    ...(inactiveCfgCandidates !== undefined ? { inactiveCfgCandidates: [...inactiveCfgCandidates] } : {}),
     provenZero,
     ...(unverifiedReason !== undefined ? { unverifiedReason } : {}),
+    ...(entryOrigin !== undefined ? { reexportedFrom: entryOrigin } : {}),
   };
+
+  // Enforce the exact single-target UTF-8 byte ceiling (`budget * 4`, including
+  // the CLI's trailing newline) against `formatRefsResultText` so long
+  // `reexportedFrom` paths or `inactiveCfgCandidates` can never overflow.
+  if (budget > 0) {
+    const maxBytes = budget * 4;
+    const measureBytes = (): number => Buffer.byteLength(formatRefsResultText(result, workspaceRoot), "utf8") + 1;
+    const syncUnverifiedAfterTrim = (inactiveTrimmed: boolean): void => {
+      const shownInactive = result.inactiveCfgCandidates?.length ?? 0;
+      const totalInactive = inactiveMeta?.totalInactive ?? 0;
+      const hadInactive = totalInactive > 0 || inactiveMeta?.targetGuardExpr !== undefined;
+      if (hadInactive || result.truncated) {
+        result.provenZero = false;
+      }
+      if (inactiveMeta !== undefined && (inactiveTrimmed || totalInactive > 0)) {
+        const isInactiveTrunc = inactiveTrimmed || shownInactive < totalInactive;
+        const featList = inactiveMeta.allInactiveFeatures.join(", ");
+        const shownLabel = isInactiveTrunc
+          ? `${shownInactive} of ${totalInactive} inactive #[cfg(feature)] candidate(s) (truncated)`
+          : `${shownInactive} inactive #[cfg(feature)] candidate(s)`;
+        let nextReason: string | undefined;
+        if (inactiveMeta.targetGuardExpr !== undefined) {
+          nextReason =
+            totalInactive > 0
+              ? `target is gated by inactive #[cfg(${inactiveMeta.targetGuardExpr})]; found ${shownLabel}`
+              : result.unverifiedReason;
+        } else if (totalInactive > 0) {
+          const candReason =
+            result.totalWorkspaceRefs === 0
+              ? `0 active refs, but ${shownLabel}: ${featList}`
+              : `${result.totalWorkspaceRefs} active ref(s), plus ${shownLabel}: ${featList}`;
+          const prefixReasons: string[] = [];
+          if (baseUnverifiedReason !== undefined && !baseUnverifiedReason.includes("inactive #[cfg(feature)]")) {
+            prefixReasons.push(baseUnverifiedReason);
+          }
+          if (
+            result.shownRefs === 0 &&
+            result.totalWorkspaceRefs > 0 &&
+            !prefixReasons.some((r) => r.includes("references were truncated by --budget bound"))
+          ) {
+            prefixReasons.push("references were truncated by --budget bound");
+          }
+          nextReason = prefixReasons.length > 0 ? `${prefixReasons.join("; ")}; ${candReason}` : candReason;
+        }
+        if (nextReason !== undefined) {
+          result.unverifiedReason = nextReason;
+        }
+      } else if (result.shownRefs === 0 && result.totalWorkspaceRefs > 0) {
+        const note = "references were truncated by --budget bound";
+        if (result.unverifiedReason === undefined) {
+          result.unverifiedReason = note;
+        } else if (!result.unverifiedReason.includes(note)) {
+          result.unverifiedReason = `${result.unverifiedReason}; ${note}`;
+        }
+      }
+    };
+
+    if (measureBytes() > maxBytes) {
+      // 1. Strip `.window` from `inactiveCfgCandidates` entries (tail to head).
+      if (result.inactiveCfgCandidates !== undefined) {
+        for (let i = result.inactiveCfgCandidates.length - 1; i >= 0 && measureBytes() > maxBytes; i--) {
+          if (result.inactiveCfgCandidates[i].window !== undefined) {
+            const { window: _droppedWindow, ...rest } = result.inactiveCfgCandidates[i];
+            result.inactiveCfgCandidates[i] = rest;
+            result.truncated = true;
+            result.provenZero = false;
+          }
+        }
+      }
+
+      // 2. Trim trailing `inactiveCfgCandidates` down to at most 1 entry.
+      if (result.inactiveCfgCandidates !== undefined) {
+        while (result.inactiveCfgCandidates.length > 1 && measureBytes() > maxBytes) {
+          result.inactiveCfgCandidates.pop();
+          result.truncated = true;
+          syncUnverifiedAfterTrim(true);
+        }
+      }
+
+      // 3. Drop trailing active `windows` (syncing `refs` & `shownRefs`).
+      while (result.windows.length > 0 && measureBytes() > maxBytes) {
+        result.windows.pop();
+        result.refs = result.refs.filter((r) =>
+          result.windows.some(
+            (w) =>
+              (w.file === r.file || canonicalRoot(w.file) === canonicalRoot(r.file)) &&
+              r.line >= w.startLine &&
+              r.line <= w.endLine,
+          ),
+        );
+        result.shownRefs = result.refs.length;
+        result.truncated = true;
+        syncUnverifiedAfterTrim(false);
+      }
+
+      // 4. Drop the final remaining `inactiveCfgCandidates` entry while keeping
+      //    `provenZero: false` and naming all inactive features in `unverifiedReason`.
+      if (
+        result.inactiveCfgCandidates !== undefined &&
+        result.inactiveCfgCandidates.length > 0 &&
+        measureBytes() > maxBytes
+      ) {
+        delete result.inactiveCfgCandidates;
+        result.truncated = true;
+        syncUnverifiedAfterTrim(true);
+      }
+
+      // 5. Extreme tiny budget fallback: drop `definitionWindow`.
+      if (result.definitionWindow !== undefined && measureBytes() > maxBytes) {
+        delete result.definitionWindow;
+        result.truncated = true;
+      }
+    }
+  }
 
   return { status: "ok", result };
 }
@@ -717,7 +952,11 @@ export function formatRefsResultText(result: RefsResult, workspaceRoot: string):
   const canonWs = canonicalRoot(workspaceRoot);
   const lines: string[] = [];
   const targetLoc = `${displayRelPath(result.file, canonWs)}:${result.line}`;
-  lines.push(`${result.symbol} (${result.kind}, ${result.languageId}) in ${targetLoc}`);
+  const reexportSuffix =
+    result.reexportedFrom !== undefined
+      ? ` (re-exported from ${displayRelPath(result.reexportedFrom.file, canonWs)}:${result.reexportedFrom.line})`
+      : "";
+  lines.push(`${result.symbol} (${result.kind}, ${result.languageId}) in ${targetLoc}${reexportSuffix}`);
 
   if (result.definitionWindow !== undefined) {
     const def = result.definitionWindow;
@@ -795,6 +1034,28 @@ function formatBatchRefsItemText(item: BatchRefsBudgetItem, canonWs: string): st
   return `${item.target}: ${err.code}: ${err.message}`;
 }
 
+function syncBatchInactiveUnverifiedReason(
+  reason: string | undefined,
+  shownInactive: number,
+  fallbackTotal: number,
+): string {
+  const pattern = /(\d+)(?:\s+of\s+(\d+))?\s+inactive #\[cfg\(feature\)\] candidate\(s\)(?:\s+\(truncated\))?/;
+  const match = reason !== undefined ? pattern.exec(reason) : null;
+  if (match !== null) {
+    const parsedTotal = Number.parseInt(match[2] ?? match[1], 10);
+    const total = Math.max(
+      shownInactive,
+      Number.isFinite(parsedTotal) && parsedTotal > 0 ? parsedTotal : fallbackTotal,
+      fallbackTotal,
+    );
+    const replacement = `${shownInactive} of ${total} inactive #[cfg(feature)] candidate(s) (truncated)`;
+    return reason!.replace(pattern, replacement);
+  }
+  const total = Math.max(shownInactive, fallbackTotal);
+  const note = `${shownInactive} of ${total} inactive #[cfg(feature)] candidate(s) (truncated)`;
+  return reason !== undefined && reason.trim().length > 0 ? `${reason}; ${note}` : note;
+}
+
 /** Share a single UTF-8 byte budget across a multi-target `c80 refs` batch:
  *  water-fill trims trailing reference windows from the longest resolved items
  *  first (keeping `definitionWindow` and `totalWorkspaceRefs` intact), then
@@ -815,6 +1076,7 @@ export function applyBatchRefsBudget<T extends BatchRefsBudgetItem>(params: {
   const rawMaxBytes = budget * 4;
   const maxBytes = budget <= DEFAULT_REFS_BUDGET ? Math.min(rawMaxBytes, REFS_SHELL_SAFE_BYTES) : rawMaxBytes;
   const sepBytes = Buffer.byteLength("\n---\n", "utf8");
+  const trailingNewlineBytes = 1;
 
   const working: T[] = items.map((it) =>
     it.ok && it.result !== undefined
@@ -834,7 +1096,9 @@ export function applyBatchRefsBudget<T extends BatchRefsBudgetItem>(params: {
 
   const sectionBytes = working.map((it) => Buffer.byteLength(formatBatchRefsItemText(it, canonWs), "utf8"));
   let totalBytes =
-    sectionBytes.reduce((sum, b) => sum + b, 0) + Math.max(0, working.length - 1) * sepBytes;
+    sectionBytes.reduce((sum, b) => sum + b, 0) +
+    Math.max(0, working.length - 1) * sepBytes +
+    trailingNewlineBytes;
   if (totalBytes <= maxBytes) {
     return { items: [...items], truncated: false, omittedCount: 0 };
   }
@@ -898,6 +1162,9 @@ export function applyBatchRefsBudget<T extends BatchRefsBudgetItem>(params: {
   }
 
   // Pass 2: Trim trailing inactive `#[cfg(feature)]` candidates from longest items.
+  const initialInactiveCounts = working.map((it) =>
+    it.ok && it.result !== undefined ? (it.result.inactiveCfgCandidates?.length ?? 0) : 0,
+  );
   while (totalBytes > maxBytes) {
     let bestIdx = -1;
     let bestBytes = -1;
@@ -920,6 +1187,11 @@ export function applyBatchRefsBudget<T extends BatchRefsBudgetItem>(params: {
       ...res,
       truncated: true,
       provenZero: false,
+      unverifiedReason: syncBatchInactiveUnverifiedReason(
+        res.unverifiedReason,
+        nextInactive.length,
+        initialInactiveCounts[bestIdx],
+      ),
     };
     if (nextInactive.length > 0) {
       nextRes.inactiveCfgCandidates = nextInactive;
@@ -983,7 +1255,8 @@ export function applyBatchRefsBudget<T extends BatchRefsBudgetItem>(params: {
     const newLen = picked.length + 1;
     const omitted = totalItems - newLen;
     const footerBytes = Buffer.byteLength(formatBatchRefsOmittedFooter(omitted), "utf8");
-    const candidateBytes = runningBytes + sectionBytes[idx] + (newLen - 1) * sepBytes + footerBytes;
+    const candidateBytes =
+      runningBytes + sectionBytes[idx] + (newLen - 1) * sepBytes + footerBytes + trailingNewlineBytes;
     if (candidateBytes <= maxBytes) {
       picked.push(idx);
       runningBytes += sectionBytes[idx];

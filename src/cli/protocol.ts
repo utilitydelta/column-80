@@ -12,7 +12,14 @@ import type { ShapeResult } from "./shapeCore";
 import type { CallerEntry, CallersResult, InactiveCfgCandidate, ReachEntry, UsageWindowEntry } from "./callersCore";
 import type { RefEntry, RefsResult } from "./refsCore";
 import type { OutlineCompaction, OutlineCompactionStage, OutlineResult, OutlineSymbol, OutlineSymbolKind } from "./outlineCore";
-import type { BodyReexportOrigin, BodyResult, BodyTruncationCause, BodyVariant } from "./bodyCore";
+import type {
+  BodyMacroGeneratedOrigin,
+  BodyReexportOrigin,
+  BodyResult,
+  BodyTruncationCause,
+  BodyVariant,
+} from "./bodyCore";
+import type { RustReexportOrigin } from "./rustReexports";
 import type { ImportsSlice } from "./importsSlice";
 import type { PackCallersSummary, PackDroppedItem, PackResult } from "./packCore";
 import type {
@@ -30,6 +37,7 @@ export type {
   ActorStatBucket,
   BatchFindItem,
   BatchFindResult,
+  BodyMacroGeneratedOrigin,
   BodyReexportOrigin,
   BodyResult,
   BodyTruncationCause,
@@ -51,6 +59,7 @@ export type {
   ReachEntry,
   RefEntry,
   RefsResult,
+  RustReexportOrigin,
   StatBucket,
   StatEvent,
   StatEventInput,
@@ -262,6 +271,7 @@ export interface DaemonStatus {
   socketPath: string;
   uptimeMs?: number;
   idleMs?: number;
+  version?: string;
   extractors?: ExtractorStatus[];
 }
 

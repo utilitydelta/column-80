@@ -26,6 +26,7 @@ import {
   narrowAnySymbolCursor,
   parseCSharpDocSymbolWithSource,
   resolveCSharpDeclaratorContextInLines,
+  rustImplHeadersMatch,
   skipCSharpStringOrChar,
   statementSliceAtCol,
   stripCSharpLineComment,
@@ -35,8 +36,14 @@ import {
   type DocumentSymbolCapable,
   type OutlineSymbolKind,
 } from "./addressing";
+import { findStrictLeadingTriviaStart } from "./bodyCore";
 import { languageForFile } from "./language";
 import { canonicalRoot } from "./paths";
+import {
+  scanRustWrapperMacros,
+  type RustMacroHostContainer,
+  type RustWrapperMacroItem,
+} from "./rustMacros";
 import {
   createTsRegexLexState,
   skipTsRegexLiteral,
@@ -710,7 +717,12 @@ export function extractAttachedDocSummary(
     if (bodyDoc !== undefined) {
       return bodyDoc;
     }
-    const triviaStart0 = attachRunStart(getLine, defLine0, lineComments);
+    const triviaStart0 = findStrictLeadingTriviaStart(
+      lines,
+      attachRunStart(getLine, defLine0, lineComments),
+      defLine0,
+      languageId,
+    );
     for (let i = triviaStart0; i < defLine0; i++) {
       const trimmed = lines[i].trim();
       if (trimmed.startsWith("#")) {
@@ -723,7 +735,13 @@ export function extractAttachedDocSummary(
     return undefined;
   }
 
-  const triviaStart0 = attachRunStart(getLine, defLine0, lineComments);
+  const triviaStart0 = findStrictLeadingTriviaStart(
+    lines,
+    attachRunStart(getLine, defLine0, lineComments),
+    defLine0,
+    languageId,
+    true,
+  );
   if (triviaStart0 >= defLine0) {
     return undefined;
   }
@@ -1286,11 +1304,14 @@ function isRustPubLine(line: string): boolean {
 }
 
 function isRustTraitImpl(rawName: string, headLine: string): boolean {
-  return /\bfor\b/.test(rawName) || /^(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+.*\bfor\b/.test(stripLeadingRustAttributes(headLine));
+  return (
+    /\bfor\b/.test(rawName) ||
+    /^(?:(?:default|unsafe)\s+)*impl(?:\s*<[^>]*>)?\s+.*\bfor\b/.test(stripLeadingRustAttributes(headLine))
+  );
 }
 
 function rustImplTraitName(rawName: string): string | undefined {
-  const cleaned = rawName.replace(/^impl\b/, "").trim();
+  const cleaned = rawName.trim().replace(/^(?:(?:default|unsafe)\s+)*impl\b/, "").trim();
   const forMatch = /^(.+?)\s+for\s+(.+)$/.exec(cleaned);
   if (forMatch === null) {
     return undefined;
@@ -3000,7 +3021,7 @@ export async function outlineWithExtractor(
   if (params.languageId === "rust") {
     for (const rawItem of rawTop) {
       const node = parseRawSymbolNode(rawItem);
-      if (node === undefined || /^impl\b/.test(node.name.trim())) {
+      if (node === undefined || /^(?:(?:default|unsafe)\s+)*impl\b/.test(node.name.trim())) {
         continue;
       }
       const effEnd = effectiveRangeEndLine0(node.range);
@@ -3335,6 +3356,231 @@ export async function outlineWithExtractor(
   };
 
   let built = buildNodes(rawTop);
+  if (params.languageId === "rust") {
+    const macroItems = scanRustWrapperMacros(lines);
+    if (macroItems.length > 0) {
+      for (const item of macroItems) {
+        if (item.hostContainers.length === 0 && item.kind !== "impl" && !rustTopExported.has(item.name)) {
+          rustTopExported.set(item.name, isRustPubLine((lines[item.declLine0] ?? "").slice(item.declChar0)));
+        }
+      }
+
+      type OutlineParentCtx = {
+        kind: OutlineSymbolKind;
+        qualifiedPrefix: string;
+        exported: boolean;
+        isTraitImpl: boolean;
+      };
+
+      const makeChildParentCtx = (node: BuiltOutlineNode, parent?: OutlineParentCtx): OutlineParentCtx => {
+        const headLine = lines[node.sym.defLine - 1] ?? "";
+        const isTrait = node.sym.kind === "impl" && isRustTraitImpl(node.rawName, headLine);
+        const implTarget = containerAliasesFor(node.rawName).primary;
+        const childPrefix =
+          node.sym.kind === "impl"
+            ? parent !== undefined
+              ? `${parent.qualifiedPrefix}${sep}${implTarget}`
+              : implTarget
+            : node.sym.qualifiedName;
+        return {
+          kind: node.sym.kind,
+          qualifiedPrefix: childPrefix,
+          exported: node.sym.exported,
+          isTraitImpl: isTrait,
+        };
+      };
+
+      const buildSynthNode = (item: RustWrapperMacroItem, parent?: OutlineParentCtx): BuiltOutlineNode => {
+        const declLineText = lines[item.declLine0] ?? "";
+        const visibilityLine = declLineText.slice(item.declChar0);
+        const qualifiedName =
+          item.kind === "impl"
+            ? item.rawName.trim()
+            : parent !== undefined
+              ? `${parent.qualifiedPrefix}${sep}${item.name}`
+              : item.name;
+        const isTrait = item.kind === "impl" && isRustTraitImpl(item.rawName, visibilityLine);
+        let exported =
+          parent !== undefined && parent.isTraitImpl
+            ? parent.exported
+            : computeExportedFlag({
+                languageId: "rust",
+                kind: item.kind,
+                name: item.name,
+                rawName: item.rawName,
+                headLine: visibilityLine,
+                ...(parent !== undefined ? { parent: { kind: parent.kind, exported: parent.exported } } : {}),
+                rustTopExported,
+              });
+        const sigLines = lines.slice(item.declLine0, Math.min(lines.length, item.endLine0 + 1));
+        if (sigLines.length > 0) {
+          if (item.endLine0 === item.declLine0) {
+            sigLines[0] =
+              item.endChar0 > item.declChar0
+                ? sigLines[0].slice(item.declChar0, item.endChar0)
+                : sigLines[0].slice(item.declChar0);
+          } else {
+            sigLines[0] = sigLines[0].slice(item.declChar0);
+            if (item.endChar0 > 0) {
+              const lastIdx = sigLines.length - 1;
+              sigLines[lastIdx] = sigLines[lastIdx].slice(0, item.endChar0);
+            }
+          }
+        }
+        const signature = extractCompactSignature(sigLines, 0, Math.max(0, sigLines.length - 1), item.kind, "rust", item.name);
+        const startLineText = lines[item.startLine0] ?? "";
+        const hasInlinePrefixBeforeItem = startLineText.slice(0, item.startChar0).trim().length > 0;
+        const doc = hasInlinePrefixBeforeItem
+          ? undefined
+          : (extractAttachedDocSummary(lines, item.declLine0, item.endLine0, "rust") ??
+            (item.startLine0 !== item.declLine0
+              ? extractAttachedDocSummary(lines, item.startLine0, item.endLine0, "rust")
+              : undefined));
+        const builtNode: BuiltOutlineNode = {
+          sym: {
+            name: item.name,
+            qualifiedName,
+            kind: item.kind,
+            signature,
+            startLine: item.startLine0 + 1,
+            endLine: item.endLine0 + 1,
+            defLine: item.defLine0 + 1,
+            exported,
+            ...(doc !== undefined ? { doc } : {}),
+          },
+          rawName: item.rawName,
+          startChar: item.startChar0,
+          children: [],
+        };
+        if (item.children.length > 0 && OUTLINE_CONTAINER_KINDS.has(item.kind)) {
+          const childCtx = makeChildParentCtx(builtNode, parent);
+          builtNode.children = item.children.map((ch) => buildSynthNode(ch, childCtx));
+        }
+        if (item.kind === "impl" && !isTrait) {
+          exported = builtNode.children.some((c) => c.sym.exported);
+          builtNode.sym.exported = exported;
+        }
+        return builtNode;
+      };
+
+      const matchesExisting = (existing: BuiltOutlineNode, item: RustWrapperMacroItem): boolean => {
+        const itemDef1 = item.defLine0 + 1;
+        const itemStart1 = item.startLine0 + 1;
+        const itemEnd1 = item.endLine0 + 1;
+        if (item.kind === "impl" && existing.sym.kind === "impl") {
+          if (
+            existing.sym.defLine === itemDef1 ||
+            (existing.sym.startLine <= itemEnd1 && itemStart1 <= existing.sym.endLine)
+          ) {
+            return rustImplHeadersMatch(existing.rawName, item.rawName);
+          }
+          return false;
+        }
+        if (existing.sym.name !== item.name) {
+          return false;
+        }
+        return (
+          existing.sym.defLine === itemDef1 ||
+          (existing.sym.startLine <= itemEnd1 && itemStart1 <= existing.sym.endLine)
+        );
+      };
+
+      const mergeIntoSiblings = (
+        siblings: BuiltOutlineNode[],
+        item: RustWrapperMacroItem,
+        parent?: OutlineParentCtx,
+      ): void => {
+        const existing = siblings.find((e) => matchesExisting(e, item));
+        if (existing !== undefined) {
+          if (item.children.length > 0 && OUTLINE_CONTAINER_KINDS.has(existing.sym.kind)) {
+            const childCtx = makeChildParentCtx(existing, parent);
+            for (const child of item.children) {
+              mergeIntoSiblings(existing.children, child, childCtx);
+            }
+          }
+          return;
+        }
+        siblings.push(buildSynthNode(item, parent));
+      };
+
+      const ensureHostChain = (
+        hosts: readonly RustMacroHostContainer[],
+      ): { siblings: BuiltOutlineNode[]; parent?: OutlineParentCtx } => {
+        let siblings = built;
+        let parent: OutlineParentCtx | undefined;
+        for (const h of hosts) {
+          const hDef1 = h.defLine0 + 1;
+          const hStart1 = h.startLine0 + 1;
+          const hEnd1 = h.endLine0 + 1;
+          let hostNode = siblings.find(
+            (e) =>
+              e.sym.kind === h.kind &&
+              (h.kind === "impl"
+                ? (e.sym.defLine === hDef1 || (e.sym.startLine <= hEnd1 && hStart1 <= e.sym.endLine)) &&
+                  rustImplHeadersMatch(e.rawName, h.rawName)
+                : e.sym.defLine === hDef1 ||
+                  (e.sym.startLine <= hEnd1 && hStart1 <= e.sym.endLine && e.sym.name === h.name)),
+          );
+          if (hostNode === undefined) {
+            hostNode = buildSynthNode(
+              {
+                name: h.name,
+                rawName: h.rawName,
+                kind: h.kind,
+                startLine0: h.startLine0,
+                endLine0: h.endLine0,
+                defLine0: h.defLine0,
+                declLine0: h.declLine0,
+                declChar0: h.declChar0,
+                endChar0: (lines[h.endLine0] ?? "").length,
+                defChar0: 0,
+                startChar0: h.startChar0,
+                macroDepth: 0,
+                hostContainers: [],
+                children: [],
+              },
+              parent,
+            );
+            siblings.push(hostNode);
+          }
+          parent = makeChildParentCtx(hostNode, parent);
+          siblings = hostNode.children;
+        }
+        return { siblings, parent };
+      };
+
+      for (const item of macroItems) {
+        if (item.hostContainers.length > 0) {
+          const target = ensureHostChain(item.hostContainers);
+          mergeIntoSiblings(target.siblings, { ...item, hostContainers: [] }, target.parent);
+        } else {
+          mergeIntoSiblings(built, item, undefined);
+        }
+      }
+
+      const sortAndPropagate = (nodes: BuiltOutlineNode[]): void => {
+        nodes.sort(
+          (a, b) =>
+            a.sym.startLine - b.sym.startLine ||
+            a.sym.defLine - b.sym.defLine ||
+            a.startChar - b.startChar ||
+            a.sym.endLine - b.sym.endLine,
+        );
+        for (const node of nodes) {
+          if (node.children.length > 0) {
+            sortAndPropagate(node.children);
+          }
+          if (node.sym.kind === "impl") {
+            const headLine = lines[node.sym.defLine - 1] ?? "";
+            if (!isRustTraitImpl(node.rawName, headLine)) {
+              node.sym.exported = node.children.some((c) => c.sym.exported);
+            }
+          }
+        }
+      };
+      sortAndPropagate(built);
+    }
+  }
   const reexports = extractPublicReexportNodes(lines, params.languageId);
   if (reexports.length > 0) {
     for (const node of reexports) {

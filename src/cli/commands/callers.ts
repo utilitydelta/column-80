@@ -11,6 +11,7 @@ import {
   classifyTargetInput,
   formatCandidateSummary,
   parseCallableTargetSpec,
+  parseRustImplSpec,
   type AmbiguousCandidate,
   type CallableSpec,
 } from "../addressing";
@@ -92,7 +93,11 @@ function displayPath(absPath: string, workspaceRoot: string): string {
 export function formatCallersText(result: CallersResult, workspaceRoot: string): string {
   const lines: string[] = [];
   const targetLoc = `${displayPath(result.file, workspaceRoot)}:${result.line}`;
-  lines.push(`${result.symbol} (${result.languageId}) in ${targetLoc}`);
+  const reexportSuffix =
+    result.reexportedFrom !== undefined
+      ? ` (re-exported from ${displayPath(result.reexportedFrom.file, workspaceRoot)}:${result.reexportedFrom.line})`
+      : "";
+  lines.push(`${result.symbol} (${result.languageId}) in ${targetLoc}${reexportSuffix}`);
 
   if (result.callers.length === 0 && result.provenZero) {
     lines.push("0 callers (provenZero)");
@@ -388,6 +393,15 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
   if (targets.length === 1) {
     const rawTarget = targets[0];
     const classified = classifyTargetInput(rawTarget, targetFileExists);
+    if (classified.kind === "bare-symbol" && parseRustImplSpec(classified.symbolSpec) !== undefined) {
+      return failure(
+        fallbackWorkspaceRoot,
+        started,
+        opts.processStartMs,
+        "usage",
+        `Rust impl-block target '${rawTarget}' is only supported in c80 body; callers requires a callable symbol`,
+      );
+    }
     if (classified.kind === "invalid") {
       return failure(
         fallbackWorkspaceRoot,
@@ -427,6 +441,15 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
           opts.processStartMs,
           "unsupported-language",
           `no callers extractor handles ${path.extname(targetFile) || "this file type"}`,
+        );
+      }
+      if (parsed.kind === "symbol" && languageId === "rust" && parseRustImplSpec(parsed.symbolSpec) !== undefined) {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "usage",
+          `Rust impl-block target '${rawTarget}' is only supported in c80 body; callers requires a callable symbol`,
         );
       }
 
@@ -634,6 +657,17 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
   for (let i = 0; i < targets.length; i++) {
     const rawTarget = targets[i];
     const classified = classifyTargetInput(rawTarget, targetFileExists);
+    if (classified.kind === "bare-symbol" && parseRustImplSpec(classified.symbolSpec) !== undefined) {
+      slots[i] = {
+        target: rawTarget,
+        ok: false,
+        error: {
+          code: "usage",
+          message: `Rust impl-block target '${rawTarget}' is only supported in c80 body; callers requires a callable symbol`,
+        },
+      };
+      continue;
+    }
     if (classified.kind === "invalid") {
       slots[i] = {
         target: rawTarget,
@@ -678,6 +712,17 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
         error: {
           code: "unsupported-language",
           message: `no callers extractor handles ${path.extname(targetFile) || "this file type"}`,
+        },
+      };
+      continue;
+    }
+    if (parsed.kind === "symbol" && languageId === "rust" && parseRustImplSpec(parsed.symbolSpec) !== undefined) {
+      slots[i] = {
+        target: rawTarget,
+        ok: false,
+        error: {
+          code: "usage",
+          message: `Rust impl-block target '${rawTarget}' is only supported in c80 body; callers requires a callable symbol`,
         },
       };
       continue;

@@ -15,12 +15,14 @@ import { goLspSymbolRole, isPlainGoIdentifier, parseGoPackageClause, parseGoRece
 import { attachedCandidateIndex, declarationHeadLine } from "../core/symbols";
 import type { KindScheme } from "../core/tightenRatify";
 import { canonicalRoot } from "./paths";
+import { scanRustWrapperMacros, type RustWrapperMacroItem } from "./rustMacros";
 
 export interface AmbiguousCandidate {
   file: string;
   line: number;
   character: number;
   label?: string;
+  kind?: OutlineSymbolKind;
 }
 
 /** Default UTF-8 byte cap for `ambiguous-symbol` text summaries so single- and
@@ -126,9 +128,12 @@ export function ambiguousSummaryMaxBytes(
 }
 
 export function formatCandidateSummary(candidates: readonly AmbiguousCandidate[], maxBytes?: number): string {
-  const entries = candidates.map((c) =>
-    c.label !== undefined && c.label.length > 0 ? `${c.file}:${c.line} (${c.label})` : `${c.file}:${c.line}`,
-  );
+  const entries = candidates.map((c) => {
+    const loc = `${c.file}:${c.line}`;
+    const kindTag = c.kind !== undefined && c.kind.length > 0 ? ` [${c.kind}]` : "";
+    const labelTag = c.label !== undefined && c.label.length > 0 ? ` (${c.label})` : "";
+    return `${loc}${kindTag}${labelTag}`;
+  });
   const full = entries.join(", ");
   if (maxBytes === undefined || maxBytes === Infinity) {
     return full;
@@ -414,7 +419,7 @@ export function narrowRustIdentifierCursor(
   return { uri, line: startLine, character: startChar };
 }
 
-function canonicalCursorKey(cursor: SourceCursor): string {
+export function canonicalCursorKey(cursor: SourceCursor): string {
   let pathKey = cursor.uri;
   try {
     pathKey = canonicalRoot(fileURLToPath(cursor.uri));
@@ -509,7 +514,110 @@ function isRustExternalUri(uri: string): boolean {
   return uri.includes("/.cargo/registry/") || uri.includes("/rustlib/") || uri.includes("\\.cargo\\registry\\");
 }
 
-function toCandidate(cursor: SourceCursor, label?: string): AmbiguousCandidate {
+export function lspTypeKindToOutlineKind(lspKind: number, languageId?: string): OutlineSymbolKind | undefined {
+  switch (lspKind) {
+    case 2:
+      return "module";
+    case 5:
+      return languageId === "go" ? "type" : "class";
+    case 10:
+      return "enum";
+    case 11:
+      return languageId === "rust" ? "trait" : "interface";
+    case 23:
+      return "struct";
+    case 26:
+      return "type";
+    default:
+      return undefined;
+  }
+}
+
+/** Resolve the `OutlineSymbolKind` of a type candidate cursor from raw LSP
+ *  `textDocument/documentSymbol` output (hierarchical `DocumentSymbol[]` or
+ *  flat `SymbolInformation[]`). Prefers exact `selectionRange.start` matches,
+ *  falling back to same-line or enclosing `range` with matching `typeName`. */
+export function findDocumentSymbolTypeKind(
+  rawSymbols: unknown,
+  cursor: SourceCursor,
+  typeName: string,
+  languageId: string,
+): OutlineSymbolKind | undefined {
+  if (!Array.isArray(rawSymbols)) {
+    return undefined;
+  }
+  let bestKind: OutlineSymbolKind | undefined;
+  let bestRank = Number.POSITIVE_INFINITY;
+  let bestSpan = Number.POSITIVE_INFINITY;
+
+  const visit = (node: unknown): void => {
+    if (node === null || typeof node !== "object") {
+      return;
+    }
+    const sym = node as {
+      name?: unknown;
+      kind?: unknown;
+      range?: { start?: { line?: unknown; character?: unknown }; end?: { line?: unknown; character?: unknown } };
+      selectionRange?: { start?: { line?: unknown; character?: unknown } };
+      location?: { range?: { start?: { line?: unknown; character?: unknown }; end?: { line?: unknown; character?: unknown } } };
+      children?: unknown;
+    };
+    const outlineKind = typeof sym.kind === "number" ? lspTypeKindToOutlineKind(sym.kind, languageId) : undefined;
+    if (outlineKind !== undefined) {
+      const range = sym.range ?? sym.location?.range;
+      const selStart = sym.selectionRange?.start ?? range?.start;
+      const selLine = typeof selStart?.line === "number" ? selStart.line : undefined;
+      const selChar = typeof selStart?.character === "number" ? selStart.character : undefined;
+      const startLine = typeof range?.start?.line === "number" ? range.start.line : selLine;
+      const endLine = typeof range?.end?.line === "number" ? range.end.line : startLine;
+      const span = startLine !== undefined && endLine !== undefined ? Math.max(0, endLine - startLine) : Number.POSITIVE_INFINITY;
+      const nameMatches = typeof sym.name === "string" && sym.name === typeName;
+
+      let rank = Number.POSITIVE_INFINITY;
+      if (selLine === cursor.line && selChar === cursor.character) {
+        rank = nameMatches ? 0 : 1;
+      } else if (selLine === cursor.line && nameMatches) {
+        rank = 2;
+      } else if (startLine !== undefined && endLine !== undefined && startLine <= cursor.line && cursor.line <= endLine && nameMatches) {
+        rank = 3;
+      } else if (selLine === cursor.line) {
+        rank = 4;
+      }
+      if (rank < bestRank || (rank === bestRank && span < bestSpan)) {
+        bestRank = rank;
+        bestSpan = span;
+        bestKind = outlineKind;
+      }
+    }
+    if (Array.isArray(sym.children)) {
+      for (const child of sym.children) {
+        visit(child);
+      }
+    }
+  };
+
+  for (const item of rawSymbols) {
+    visit(item);
+  }
+  return bestKind;
+}
+
+export function hasSameFileAndLabelCollision(candidates: readonly AmbiguousCandidate[]): boolean {
+  const seen = new Set<string>();
+  for (const c of candidates) {
+    if (!c.label) {
+      continue;
+    }
+    const key = `${c.file}\u0000${c.label}`;
+    if (seen.has(key)) {
+      return true;
+    }
+    seen.add(key);
+  }
+  return false;
+}
+
+function toCandidate(cursor: SourceCursor, label?: string, kind?: OutlineSymbolKind): AmbiguousCandidate {
   let file = cursor.uri;
   try {
     file = canonicalRoot(fileURLToPath(cursor.uri));
@@ -521,6 +629,7 @@ function toCandidate(cursor: SourceCursor, label?: string): AmbiguousCandidate {
     line: cursor.line + 1,
     character: cursor.character,
     ...(label !== undefined && label.length > 0 ? { label } : {}),
+    ...(kind !== undefined ? { kind } : {}),
   };
 }
 
@@ -528,6 +637,7 @@ function collectExactRustMatches(
   raw: unknown,
   name: string,
   fileCache: Map<string, string[] | undefined>,
+  kindByKey?: Map<string, OutlineSymbolKind>,
 ): SourceCursor[] {
   if (!Array.isArray(raw)) {
     return [];
@@ -566,6 +676,12 @@ function collectExactRustMatches(
     if (!dedup.has(key)) {
       dedup.set(key, narrowed);
     }
+    if (kindByKey !== undefined) {
+      const mapped = lspTypeKindToOutlineKind(item.kind, "rust");
+      if (mapped !== undefined) {
+        kindByKey.set(canonicalCursorKey(narrowed), mapped);
+      }
+    }
   }
   return [...dedup.values()];
 }
@@ -580,15 +696,16 @@ export async function resolveRustTypeByName(
   targetFile?: string,
 ): Promise<TypeResolveResult> {
   const fileCache = new Map<string, string[] | undefined>();
+  const kindByKey = new Map<string, OutlineSymbolKind>();
   let all: SourceCursor[] = [];
   try {
-    all = collectExactRustMatches(await ex.workspaceSymbols(name), name, fileCache);
+    all = collectExactRustMatches(await ex.workspaceSymbols(name), name, fileCache, kindByKey);
   } catch {
     return { status: "not-found" };
   }
   if (all.length === 0 && !name.endsWith("*")) {
     try {
-      all = collectExactRustMatches(await ex.workspaceSymbols(`${name}*`), name, fileCache);
+      all = collectExactRustMatches(await ex.workspaceSymbols(`${name}*`), name, fileCache, kindByKey);
     } catch {
       return { status: "not-found" };
     }
@@ -648,6 +765,10 @@ export async function resolveRustTypeByName(
       const existing = byCanonical.get(key);
       if (existing === undefined || rank > existing.rank) {
         byCanonical.set(key, { cursor: representative, rank, resolvedViaDef });
+        const origKind = kindByKey.get(canonicalCursorKey(candidate));
+        if (origKind !== undefined) {
+          kindByKey.set(canonicalCursorKey(representative), origKind);
+        }
       }
     }
     let resolvedEntries = [...byCanonical.values()];
@@ -672,7 +793,7 @@ export async function resolveRustTypeByName(
     }
   }
 
-  return disambiguateCandidatesByFile(pool, targetFile);
+  return disambiguateCandidatesByFile(pool, targetFile, readTextSafe, kindByKey);
 }
 
 function canonicalFileForUri(uri: string): string {
@@ -762,6 +883,7 @@ export function disambiguateCandidatesByFile(
   cursors: readonly SourceCursor[],
   targetFile?: string,
   readFile: (p: string) => string | undefined = readTextSafe,
+  kindByKey?: ReadonlyMap<string, OutlineSymbolKind>,
 ): TypeResolveResult {
   const dedup = new Map<string, SourceCursor>();
   for (const c of cursors) {
@@ -798,7 +920,10 @@ export function disambiguateCandidatesByFile(
       }
     }
   }
-  return { status: "ambiguous", candidates: pool.map((c) => toCandidate(c)) };
+  return {
+    status: "ambiguous",
+    candidates: pool.map((c) => toCandidate(c, undefined, kindByKey?.get(canonicalCursorKey(c)))),
+  };
 }
 
 /** Split a Go type query into optional package qualifier + bare type name:
@@ -828,6 +953,7 @@ export function extractGoTypeCandidates(
   projectRoot?: string,
   readFile: (p: string) => string | undefined = readTextSafe,
   allowVendored = false,
+  kindByKey?: Map<string, OutlineSymbolKind>,
 ): SourceCursor[] {
   if (!Array.isArray(raw)) {
     return [];
@@ -899,6 +1025,12 @@ export function extractGoTypeCandidates(
     if (!dedup.has(key)) {
       dedup.set(key, { cursor, filePath });
     }
+    if (kindByKey !== undefined && !kindByKey.has(key) && typeof item.kind === "number") {
+      const outlineKind = lspTypeKindToOutlineKind(item.kind, "go");
+      if (outlineKind !== undefined) {
+        kindByKey.set(key, outlineKind);
+      }
+    }
   }
 
   const all = [...dedup.values()];
@@ -933,9 +1065,17 @@ export async function resolveGoTypeByName(
     projectRoot !== undefined &&
     projectRoot.length > 0 &&
     isGoVendoredPath(canonicalRoot(targetFile), canonicalRoot(projectRoot));
+  const kindByKey = new Map<string, OutlineSymbolKind>();
   let candidates: SourceCursor[] = [];
   try {
-    candidates = extractGoTypeCandidates(await ex.workspaceSymbols(name), name, projectRoot, readTextSafe, allowVendored);
+    candidates = extractGoTypeCandidates(
+      await ex.workspaceSymbols(name),
+      name,
+      projectRoot,
+      readTextSafe,
+      allowVendored,
+      kindByKey,
+    );
   } catch {
     return { status: "not-found" };
   }
@@ -947,12 +1087,13 @@ export async function resolveGoTypeByName(
         projectRoot,
         readTextSafe,
         allowVendored,
+        kindByKey,
       );
     } catch {
       return { status: "not-found" };
     }
   }
-  return disambiguateCandidatesByFile(candidates, targetFile);
+  return disambiguateCandidatesByFile(candidates, targetFile, undefined, kindByKey);
 }
 
 // ---------------------------------------------------------------------------
@@ -2493,6 +2634,7 @@ export async function resolveCSharpTypeByName(
     fullPrefix: string;
     label: string;
     inWorkspace: boolean;
+    outlineKind?: OutlineSymbolKind;
   }
 
   const textCache = new Map<string, string | undefined>();
@@ -2562,6 +2704,7 @@ export async function resolveCSharpTypeByName(
       fullPrefix,
       label,
       inWorkspace,
+      outlineKind: lspTypeKindToOutlineKind(item.kind, "csharp"),
     });
   }
 
@@ -2670,7 +2813,7 @@ export async function resolveCSharpTypeByName(
   );
   return {
     status: "ambiguous",
-    candidates: logical.map((h) => toCandidate(h.cursor, h.label)),
+    candidates: logical.map((h) => toCandidate(h.cursor, h.label, h.outlineKind)),
   };
 }
 
@@ -2806,7 +2949,7 @@ function hasStraySingleColon(raw: string): boolean {
     if (ch === "(") paren += 1;
     else if (ch === ")" && paren > 0) paren -= 1;
     else if (ch === "<") angle += 1;
-    else if (ch === ">" && angle > 0) angle -= 1;
+    else if (ch === ">" && angle > 0 && raw[i - 1] !== "-" && raw[i - 1] !== "=") angle -= 1;
     else if (ch === ":" && paren === 0 && angle === 0) {
       if (raw[i + 1] === ":") {
         i += 1;
@@ -2826,7 +2969,7 @@ function hasOuterWhitespace(raw: string): boolean {
     if (ch === "(") paren += 1;
     else if (ch === ")" && paren > 0) paren -= 1;
     else if (ch === "<") angle += 1;
-    else if (ch === ">" && angle > 0) angle -= 1;
+    else if (ch === ">" && angle > 0 && raw[i - 1] !== "-" && raw[i - 1] !== "=") angle -= 1;
     else if (/\s/.test(ch) && paren === 0 && angle === 0) {
       return true;
     }
@@ -2839,13 +2982,828 @@ export type TargetInputClassification =
   | { kind: "bare-symbol"; symbolSpec: string }
   | { kind: "invalid" };
 
+export interface ParsedRustImplSpec {
+  /** Normalized canonical display string (whitespace-normalized). */
+  raw: string;
+  /** Explicit leading module container chain (e.g. `["inner"]` for `inner::impl Tape`). */
+  moduleContainers: string[];
+  /** True when the spec included an explicit `impl` keyword. */
+  hasImplKeyword: boolean;
+  /** True iff `Trait for Target` at angle/paren/bracket depth 0. */
+  isTraitImpl: boolean;
+  /** Trait expression preserving generic args, when `isTraitImpl`. */
+  traitWithGenerics?: string;
+  /** Trait path with balanced `<...>` stripped, when `isTraitImpl`. */
+  traitPath?: string;
+  /** Tail `::` segment of `traitPath`, when `isTraitImpl`. */
+  traitTail?: string;
+  /** Target type expression preserving generic args. */
+  targetWithGenerics: string;
+  /** Target type path with balanced `<...>` stripped. */
+  targetPath: string;
+  /** Tail `::` segment of `targetPath`. */
+  targetTail: string;
+  /** True if the query included `<...>` on trait or target type. */
+  hasExplicitGenerics: boolean;
+}
+
+const RUST_NON_TYPE_KEYWORDS = new Set([
+  "let",
+  "fn",
+  "struct",
+  "enum",
+  "pub",
+  "use",
+  "mod",
+  "return",
+  "if",
+  "else",
+  "while",
+  "loop",
+  "match",
+  "type",
+  "static",
+  "trait",
+  "where",
+  "impl",
+  "for",
+  "in",
+  "as",
+]);
+
+const RUST_NO_GENERIC_COLLAPSE_KEYWORDS = new Set([
+  ...Array.from(RUST_NON_TYPE_KEYWORDS).filter((kw) => kw !== "impl"),
+  "mut",
+  "const",
+  "dyn",
+  "unsafe",
+  "default",
+  "extern",
+  "async",
+  "move",
+  "ref",
+]);
+
+function skipRustRawString(text: string, start: number): number {
+  let j = start;
+  if (text[j] === "b") {
+    j += 1;
+  }
+  if (text[j] !== "r") {
+    return start;
+  }
+  j += 1;
+  let hashes = 0;
+  while (j < text.length && text[j] === "#") {
+    hashes += 1;
+    j += 1;
+  }
+  if (text[j] !== '"') {
+    return start;
+  }
+  j += 1;
+  while (j < text.length) {
+    if (text[j] === '"') {
+      let k = j + 1;
+      let matched = 0;
+      while (matched < hashes && k < text.length && text[k] === "#") {
+        matched += 1;
+        k += 1;
+      }
+      if (matched === hashes) {
+        return k;
+      }
+    }
+    j += 1;
+  }
+  return text.length;
+}
+
+function skipRustBlockComment(text: string, start: number): number {
+  let depth = 1;
+  let i = start + 2;
+  while (i < text.length && depth > 0) {
+    if (text[i] === "/" && text[i + 1] === "*") {
+      depth += 1;
+      i += 2;
+    } else if (text[i] === "*" && text[i + 1] === "/") {
+      depth -= 1;
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return i;
+}
+
+function skipRustCharLiteral(text: string, start: number): number {
+  if (text[start] !== "'") {
+    return start;
+  }
+  const next = text[start + 1];
+  if (next === undefined || next === "'") {
+    return start;
+  }
+  if (next === "\\") {
+    let i = start + 2;
+    while (i < text.length && i < start + 14) {
+      if (text[i] === "'") {
+        return i + 1;
+      }
+      if (text[i] === "\n") {
+        return start;
+      }
+      i += 1;
+    }
+    return start;
+  }
+  if (text[start + 2] === "'") {
+    return start + 3;
+  }
+  return start;
+}
+
+function stripRustCommentsForImpl(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      if (nl < 0) {
+        break;
+      }
+      out += " ";
+      i = nl + 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      out += " ";
+      i = skipRustBlockComment(text, i);
+      continue;
+    }
+    if (ch === '"' || (ch === "b" && text[i + 1] === '"')) {
+      const start = i;
+      i += ch === "b" ? 2 : 1;
+      while (i < text.length) {
+        if (text[i] === "\\") {
+          i += 2;
+        } else if (text[i] === '"') {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      out += text.slice(start, i);
+      continue;
+    }
+    if (ch === "r" || (ch === "b" && text[i + 1] === "r")) {
+      const end = skipRustRawString(text, i);
+      if (end > i) {
+        out += text.slice(i, end);
+        i = end;
+        continue;
+      }
+    }
+    if (ch === "'") {
+      const end = skipRustCharLiteral(text, i);
+      if (end > i) {
+        out += text.slice(i, end);
+        i = end;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function findBalancedRustAngleEnd(text: string, openIdx: number): number {
+  if (text[openIdx] !== "<") {
+    return -1;
+  }
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(") {
+      paren += 1;
+    } else if (ch === ")" && paren > 0) {
+      paren -= 1;
+    } else if (ch === "[") {
+      bracket += 1;
+    } else if (ch === "]" && bracket > 0) {
+      bracket -= 1;
+    } else if (ch === "<") {
+      angle += 1;
+    } else if (ch === ">" && text[i - 1] !== "-" && text[i - 1] !== "=") {
+      angle -= 1;
+      if (angle === 0 && paren === 0 && bracket === 0) {
+        return i + 1;
+      }
+      if (angle < 0) {
+        return -1;
+      }
+    }
+  }
+  return -1;
+}
+
+function stripTrailingRustWhereAndBrace(text: string): string {
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(") {
+      paren += 1;
+    } else if (ch === ")" && paren > 0) {
+      paren -= 1;
+    } else if (ch === "[") {
+      bracket += 1;
+    } else if (ch === "]" && bracket > 0) {
+      bracket -= 1;
+    } else if (ch === "<") {
+      angle += 1;
+    } else if (ch === ">" && angle > 0 && text[i - 1] !== "-" && text[i - 1] !== "=") {
+      angle -= 1;
+    } else if (paren === 0 && bracket === 0 && angle === 0) {
+      if (ch === "{" || ch === ";") {
+        return text.slice(0, i).trim();
+      }
+      if (
+        text.startsWith("where", i) &&
+        (i === 0 || !/[A-Za-z0-9_]/.test(text[i - 1])) &&
+        (i + 5 >= text.length || !/[A-Za-z0-9_]/.test(text[i + 5]))
+      ) {
+        return text.slice(0, i).trim();
+      }
+    }
+  }
+  return text.trim();
+}
+
+function findTopLevelRustFor(text: string): number {
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(") {
+      paren += 1;
+    } else if (ch === ")" && paren > 0) {
+      paren -= 1;
+    } else if (ch === "[") {
+      bracket += 1;
+    } else if (ch === "]" && bracket > 0) {
+      bracket -= 1;
+    } else if (ch === "<") {
+      angle += 1;
+    } else if (ch === ">" && angle > 0 && text[i - 1] !== "-" && text[i - 1] !== "=") {
+      angle -= 1;
+    } else if (
+      paren === 0 &&
+      bracket === 0 &&
+      angle === 0 &&
+      text.startsWith("for", i) &&
+      i > 0 &&
+      /[\s>\])]/.test(text[i - 1]) &&
+      !(i >= 2 && text[i - 1] === ":" && text[i - 2] === ":") &&
+      i + 3 < text.length &&
+      /\s/.test(text[i + 3])
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function normalizeRustTypeExpr(raw: string): string {
+  return raw
+    .replace(/\s*::\s*/g, "::")
+    .replace(/<\s+/g, "<")
+    .replace(/\s+>/g, ">")
+    .replace(/\(\s+/g, "(")
+    .replace(/\s+\)/g, ")")
+    .replace(/\[\s+/g, "[")
+    .replace(/\s+\]/g, "]")
+    .replace(/\s*,\s*/g, ", ")
+    .replace(/\s*\+\s*/g, " + ")
+    .replace(/\s+/g, " ")
+    .replace(/&\s+('[A-Za-z_][A-Za-z0-9_]*)(?!')/g, "&$1")
+    .replace(/(^|[^'A-Za-z0-9_])for\s+(?=<')/g, "$1for")
+    .replace(/(^|[^'A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\s+(?=<)/g, (m, prefix: string, ident: string) =>
+      RUST_NO_GENERIC_COLLAPSE_KEYWORDS.has(ident) ? m : `${prefix}${ident}`,
+    )
+    .trim();
+}
+
+function stripRustGenericsFromExpr(expr: string): string {
+  let out = "";
+  let i = 0;
+  while (i < expr.length) {
+    if (expr[i] === "<") {
+      const end = findBalancedRustAngleEnd(expr, i);
+      if (end > i) {
+        i = end;
+        continue;
+      }
+    }
+    out += expr[i];
+    i += 1;
+  }
+  // Drop reference lifetime prefixes and normalize reference/pointer/polarity
+  // spacing: `&'a mut T` / `& mut T` -> `&mut T`, `&'a T` / `& T` -> `&T`.
+  const normalized = out
+    .replace(/&\s*'[A-Za-z_][A-Za-z0-9_]*(?:\s+|(?=[[(]))/g, "&")
+    .replace(/&\s+/g, "&")
+    .replace(/\*\s+(const|mut)\b/g, "*$1")
+    .replace(/^!\s+/, "!");
+  return normalizeRustTypeExpr(normalized);
+}
+
+function splitDepthZeroRustSegments(expr: string): string[] {
+  const parts: string[] = [];
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (ch === "<") angle += 1;
+    else if (ch === ">" && angle > 0 && expr[i - 1] !== "-" && expr[i - 1] !== "=") angle -= 1;
+    else if (paren === 0 && bracket === 0 && angle === 0 && ch === ":" && expr[i + 1] === ":") {
+      parts.push(expr.slice(start, i).trim());
+      start = i + 2;
+      i += 1;
+    }
+  }
+  parts.push(expr.slice(start).trim());
+  return parts.filter((p) => p.length > 0);
+}
+
+function stripRustLeadingTypeModifiers(expr: string): string {
+  let rest = expr.trim();
+  while (rest.length > 0) {
+    if (rest.startsWith("!")) {
+      rest = rest.slice(1).trimStart();
+      continue;
+    }
+    const refMut = /^&\s*mut\b\s*/.exec(rest);
+    if (refMut !== null) {
+      rest = rest.slice(refMut[0].length);
+      continue;
+    }
+    const refShared = /^&\s*/.exec(rest);
+    if (refShared !== null) {
+      rest = rest.slice(refShared[0].length);
+      continue;
+    }
+    const rawPtr = /^\*\s*(?:const|mut)\b\s*/.exec(rest);
+    if (rawPtr !== null) {
+      rest = rest.slice(rawPtr[0].length);
+      continue;
+    }
+    const modKw = /^(?:const|unsafe|dyn)\b\s+/.exec(rest);
+    if (modKw !== null) {
+      rest = rest.slice(modKw[0].length);
+      continue;
+    }
+    break;
+  }
+  return rest;
+}
+
+function rustTypePathTail(erasedPath: string): string {
+  let rest = erasedPath.trim();
+  let prefix = "";
+  while (rest.length > 0) {
+    if (rest.startsWith("!")) {
+      prefix += "!";
+      rest = rest.slice(1).trimStart();
+      continue;
+    }
+    const refMut = /^&\s*mut\b\s*/.exec(rest);
+    if (refMut !== null) {
+      prefix += "&mut ";
+      rest = rest.slice(refMut[0].length);
+      continue;
+    }
+    const refShared = /^&\s*/.exec(rest);
+    if (refShared !== null) {
+      prefix += "&";
+      rest = rest.slice(refShared[0].length);
+      continue;
+    }
+    const rawPtr = /^\*\s*(const|mut)\b\s*/.exec(rest);
+    if (rawPtr !== null) {
+      prefix += `*${rawPtr[1]} `;
+      rest = rest.slice(rawPtr[0].length);
+      continue;
+    }
+    const modKw = /^(?:const|unsafe|dyn)\b\s+/.exec(rest);
+    if (modKw !== null) {
+      rest = rest.slice(modKw[0].length);
+      continue;
+    }
+    break;
+  }
+  const segs = splitDepthZeroRustSegments(rest);
+  const tail = segs.length > 0 ? segs[segs.length - 1] : rest;
+  return `${prefix}${tail}`;
+}
+
+/** Extract the bare Rust identifier from a type/trait path or tail by stripping
+ *  leading polarity, reference, pointer, and keyword modifiers (`!`, `&`,
+ *  `&mut`, `*const`, `*mut`, `dyn`, `const`, `unsafe`), taking the final `::`
+ *  segment, and removing any `r#` raw-ident prefix. */
+export function extractRustBaseIdent(tailOrPath: string): string {
+  const withoutModifiers = stripRustLeadingTypeModifiers(stripRustGenericsFromExpr(tailOrPath));
+  const segs = splitDepthZeroRustSegments(withoutModifiers);
+  const last = (segs.length > 0 ? segs[segs.length - 1] : withoutModifiers).trim();
+  return stripRawIdentPrefix(last, "rust");
+}
+
+function isValidRustTypeOrTraitExpr(expr: string): boolean {
+  const trimmed = expr.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.endsWith("::") ||
+    trimmed.includes(":::")
+  ) {
+    return false;
+  }
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  const tokens: string[] = [];
+  let tokStart = -1;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (paren === 0 && bracket === 0 && angle === 0 && /\s/.test(ch)) {
+      if (tokStart >= 0) {
+        tokens.push(trimmed.slice(tokStart, i));
+        tokStart = -1;
+      }
+      continue;
+    }
+    if (tokStart < 0) {
+      tokStart = i;
+    }
+    if (ch === "(") {
+      paren += 1;
+    } else if (ch === ")") {
+      if (paren === 0) return false;
+      paren -= 1;
+    } else if (ch === "[") {
+      bracket += 1;
+    } else if (ch === "]") {
+      if (bracket === 0) return false;
+      bracket -= 1;
+    } else if (ch === "<") {
+      angle += 1;
+    } else if (ch === ">" && trimmed[i - 1] !== "-" && trimmed[i - 1] !== "=") {
+      if (angle === 0) return false;
+      angle -= 1;
+    } else if (ch === ":" && paren === 0 && bracket === 0 && angle === 0) {
+      if (trimmed[i + 1] === ":") {
+        i += 1;
+      } else {
+        return false;
+      }
+    }
+  }
+  if (paren !== 0 || bracket !== 0 || angle !== 0) {
+    return false;
+  }
+  if (tokStart >= 0) {
+    tokens.push(trimmed.slice(tokStart));
+  }
+  if (tokens.length === 0) {
+    return false;
+  }
+  const firstBase = tokens[0].replace(/^!/, "");
+  if (RUST_NON_TYPE_KEYWORDS.has(firstBase)) {
+    return false;
+  }
+  const isModifierToken = (tok: string): boolean =>
+    tok === "&" ||
+    tok === "&mut" ||
+    tok === "*" ||
+    tok === "*const" ||
+    tok === "*mut" ||
+    tok === "mut" ||
+    tok === "const" ||
+    tok === "dyn" ||
+    tok === "unsafe" ||
+    tok === "!" ||
+    tok === "+" ||
+    tok === "->" ||
+    /^&'[A-Za-z_][A-Za-z0-9_]*$/.test(tok) ||
+    /^for<.+>$/.test(tok);
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const cur = tokens[i];
+    const nxt = tokens[i + 1];
+    const curOk = isModifierToken(cur) || /[+&*!,]$/.test(cur) || cur.endsWith("::");
+    const nxtOk = nxt === "+" || nxt === "->" || /^[+,]/.test(nxt) || nxt.startsWith("::");
+    if (!curOk && !nxtOk) {
+      return false;
+    }
+  }
+  const last = tokens[tokens.length - 1];
+  if (isModifierToken(last)) {
+    return false;
+  }
+  return /[A-Za-z0-9_\])]/.test(last);
+}
+
+/** Parse a Rust `impl` block query or disk header into canonical normalized fields.
+ *  Recognizes both explicit `impl` forms (with optional `<mod>::...::` prefix,
+ *  `unsafe`, impl-level `<...>` generics/bounds, and `where` clause) AND trait
+ *  shorthand without leading `impl` (`Drop for Run`, `AsyncWrite for TcpStream<B>`,
+ *  `fmt::Display for Item`, `inner::Drop for Run`). Returns `undefined` for
+ *  non-`impl` targets or malformed expressions. */
+export function parseRustImplSpec(rawSpec: string): ParsedRustImplSpec | undefined {
+  const cleaned = stripRustCommentsForImpl(rawSpec).trim();
+  if (cleaned.length === 0 || cleaned.includes("/") || cleaned.includes("\\")) {
+    return undefined;
+  }
+
+  const implMatch = /^((?:[A-Za-z_][A-Za-z0-9_]*::)+)?(?:(?:default|unsafe)\s+)*impl(?=\s|<|$)([\s\S]*)$/.exec(
+    cleaned,
+  );
+  if (implMatch !== null) {
+    const modPrefix = implMatch[1] ?? "";
+    const moduleContainers = modPrefix.length > 0 ? modPrefix.slice(0, -2).split("::") : [];
+    let rest = (implMatch[2] ?? "").trim();
+    if (rest.startsWith("<")) {
+      const end = findBalancedRustAngleEnd(rest, 0);
+      if (end < 0) {
+        return undefined;
+      }
+      rest = rest.slice(end).trim();
+    }
+    rest = stripTrailingRustWhereAndBrace(rest);
+    if (rest.length === 0) {
+      return undefined;
+    }
+    const forIdx = findTopLevelRustFor(rest);
+    if (forIdx >= 0) {
+      const rawTrait = rest.slice(0, forIdx).trim();
+      const rawTarget = rest.slice(forIdx + 3).trim();
+      const traitWithGenerics = normalizeRustTypeExpr(rawTrait);
+      const targetWithGenerics = normalizeRustTypeExpr(rawTarget);
+      if (!isValidRustTypeOrTraitExpr(traitWithGenerics) || !isValidRustTypeOrTraitExpr(targetWithGenerics)) {
+        return undefined;
+      }
+      const traitPath = stripRustGenericsFromExpr(traitWithGenerics);
+      const targetPath = stripRustGenericsFromExpr(targetWithGenerics);
+      return {
+        raw: normalizeRustTypeExpr(stripTrailingRustWhereAndBrace(cleaned)),
+        moduleContainers,
+        hasImplKeyword: true,
+        isTraitImpl: true,
+        traitWithGenerics,
+        traitPath,
+        traitTail: rustTypePathTail(traitPath),
+        targetWithGenerics,
+        targetPath,
+        targetTail: rustTypePathTail(targetPath),
+        hasExplicitGenerics: traitWithGenerics.includes("<") || targetWithGenerics.includes("<"),
+      };
+    }
+    const targetWithGenerics = normalizeRustTypeExpr(rest);
+    if (!isValidRustTypeOrTraitExpr(targetWithGenerics)) {
+      return undefined;
+    }
+    const targetPath = stripRustGenericsFromExpr(targetWithGenerics);
+    return {
+      raw: normalizeRustTypeExpr(stripTrailingRustWhereAndBrace(cleaned)),
+      moduleContainers,
+      hasImplKeyword: true,
+      isTraitImpl: false,
+      targetWithGenerics,
+      targetPath,
+      targetTail: rustTypePathTail(targetPath),
+      hasExplicitGenerics: targetWithGenerics.includes("<"),
+    };
+  }
+
+  // Trait-`for`-Type shorthand without leading `impl ` (e.g. `Drop for Run`,
+  // `AsyncWrite for TcpStream<B>`, `fmt::Display for Item`, `inner::Drop for Run`).
+  const body = stripTrailingRustWhereAndBrace(cleaned);
+  const forIdx = findTopLevelRustFor(body);
+  if (forIdx < 0) {
+    return undefined;
+  }
+  const rawTrait = body.slice(0, forIdx).trim();
+  const rawTarget = body.slice(forIdx + 3).trim();
+  const traitWithGenerics = normalizeRustTypeExpr(rawTrait);
+  const targetWithGenerics = normalizeRustTypeExpr(rawTarget);
+  if (!isValidRustTypeOrTraitExpr(traitWithGenerics) || !isValidRustTypeOrTraitExpr(targetWithGenerics)) {
+    return undefined;
+  }
+  const traitPath = stripRustGenericsFromExpr(traitWithGenerics);
+  const targetPath = stripRustGenericsFromExpr(targetWithGenerics);
+  return {
+    raw: normalizeRustTypeExpr(body),
+    moduleContainers: [],
+    hasImplKeyword: false,
+    isTraitImpl: true,
+    traitWithGenerics,
+    traitPath,
+    traitTail: rustTypePathTail(traitPath),
+    targetWithGenerics,
+    targetPath,
+    targetTail: rustTypePathTail(targetPath),
+    hasExplicitGenerics: traitWithGenerics.includes("<") || targetWithGenerics.includes("<"),
+  };
+}
+
+/** True when two Rust `impl` headers refer to the same `impl` block (matching
+ *  inherent vs trait kind, target type/generics, and trait type/generics).
+ *  Used for LSP-wins deduplication so distinct `impl` blocks on the same type
+ *  never collide under overlapping macro-expansion spans. */
+export function rustImplHeadersMatch(rawA: string, rawB: string): boolean {
+  const a = parseRustImplSpec(rawA);
+  const b = parseRustImplSpec(rawB);
+  if (a === undefined || b === undefined) {
+    return rawA.trim() === rawB.trim();
+  }
+  if (a.isTraitImpl !== b.isTraitImpl) {
+    return false;
+  }
+  const targetMatches =
+    a.targetTail === b.targetTail &&
+    (a.targetPath === b.targetPath || a.targetTail === b.targetPath || b.targetTail === a.targetPath);
+  if (!targetMatches) {
+    return false;
+  }
+  if (
+    a.targetWithGenerics.includes("<") &&
+    b.targetWithGenerics.includes("<") &&
+    a.targetWithGenerics !== b.targetWithGenerics
+  ) {
+    return false;
+  }
+  if (a.isTraitImpl) {
+    if (
+      a.traitTail === undefined ||
+      b.traitTail === undefined ||
+      a.traitPath === undefined ||
+      b.traitPath === undefined
+    ) {
+      return false;
+    }
+    const traitMatches =
+      a.traitTail === b.traitTail &&
+      (a.traitPath === b.traitPath || a.traitTail === b.traitPath || b.traitTail === a.traitPath);
+    if (!traitMatches) {
+      return false;
+    }
+    if (
+      a.traitWithGenerics !== undefined &&
+      b.traitWithGenerics !== undefined &&
+      a.traitWithGenerics.includes("<") &&
+      b.traitWithGenerics.includes("<") &&
+      a.traitWithGenerics !== b.traitWithGenerics
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function skipRustAttributeBracket(text: string, start: number): number {
+  if (text[start] !== "#") {
+    return start;
+  }
+  let i = start + 1;
+  if (text[i] === "!") {
+    i += 1;
+  }
+  while (i < text.length && /\s/.test(text[i])) {
+    i += 1;
+  }
+  if (text[i] !== "[") {
+    return start;
+  }
+  let depth = 0;
+  for (; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"' || (ch === "b" && text[i + 1] === '"')) {
+      i += ch === "b" ? 2 : 1;
+      while (i < text.length) {
+        if (text[i] === "\\") i += 2;
+        else if (text[i] === '"') break;
+        else i += 1;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+  }
+  return text.length;
+}
+
+/** Extract the normalized disk header of a Rust `impl` block starting at
+ *  `defLine0` (falling back to `effStartLine0`), stripping leading attributes,
+ *  comments, `where` clauses, and `{ ... }` bodies. */
+export function extractRustImplDiskHeader(
+  lines: readonly string[],
+  defLine0: number,
+  effStartLine0: number,
+  effEndLine0: number,
+): string | undefined {
+  if (lines.length === 0) {
+    return undefined;
+  }
+  const tryFrom = (start0: number): string | undefined => {
+    const clampedStart = Math.max(0, Math.min(lines.length - 1, start0));
+    const clampedEnd = Math.min(lines.length - 1, Math.max(clampedStart, effEndLine0), clampedStart + 30);
+    const chunk = lines.slice(clampedStart, clampedEnd + 1).join("\n");
+    let i = 0;
+    while (i < chunk.length) {
+      if (/\s/.test(chunk[i])) {
+        i += 1;
+        continue;
+      }
+      if (chunk[i] === "/" && chunk[i + 1] === "/") {
+        const nl = chunk.indexOf("\n", i + 2);
+        if (nl < 0) return undefined;
+        i = nl + 1;
+        continue;
+      }
+      if (chunk[i] === "/" && chunk[i + 1] === "*") {
+        i = skipRustBlockComment(chunk, i);
+        continue;
+      }
+      if (chunk[i] === "#") {
+        const attrEnd = skipRustAttributeBracket(chunk, i);
+        if (attrEnd > i) {
+          i = attrEnd;
+          continue;
+        }
+      }
+      break;
+    }
+    const cleaned = stripRustCommentsForImpl(chunk.slice(i)).trimStart();
+    if (!/^(?:(?:default|unsafe)\s+)*impl(?=\s|<)/.test(cleaned)) {
+      return undefined;
+    }
+    const header = stripTrailingRustWhereAndBrace(cleaned);
+    if (header.length === 0) {
+      return undefined;
+    }
+    return normalizeRustTypeExpr(header);
+  };
+  return tryFrom(defLine0) ?? (effStartLine0 < defLine0 ? tryFrom(effStartLine0) : undefined);
+}
+
+function normalizeRustImplExactForm(raw: string): string {
+  const cleaned = stripRustCommentsForImpl(raw).trim();
+  const stripped = stripTrailingRustWhereAndBrace(cleaned).replace(/^(?:(?:default|unsafe)\s+)+/, "");
+  return normalizeRustTypeExpr(stripped);
+}
+
+function stripRustTrailingGenericArgs(queryName: string): string | undefined {
+  const trimmed = queryName.trim();
+  const lt = trimmed.indexOf("<");
+  if (lt <= 0 || !trimmed.endsWith(">")) {
+    return undefined;
+  }
+  const end = findBalancedRustAngleEnd(trimmed, lt);
+  if (end !== trimmed.length) {
+    return undefined;
+  }
+  const base = trimmed.slice(0, lt).trim();
+  return base.length > 0 && !base.includes("<") && !base.includes(" ") ? base : undefined;
+}
+
+const RUST_GENERIC_TYPE_KINDS = new Set<OutlineSymbolKind>(["struct", "enum", "trait", "type"]);
+
 /** Classify a CLI target token for `body`, `callers`, and `refs` into an
  *  explicit `<file>::<sym>` / `<file>:<line>` target, a workspace bare-symbol
  *  target (`collectUsageWindows`, `ShardCore::admit_writes`, `Table.Size`,
- *  `Options::BloomFalsePositive`), or invalid syntax. Missing file-path
- *  targets (containing `/`, `\`, or a recognized file extension before `::`/`:`)
- *  always classify as `"file"` so they never silently fall back to bare-symbol
- *  search. */
+ *  `Options::BloomFalsePositive`, or Rust `impl` targets like `impl Tape` /
+ *  `Drop for Run`), or invalid syntax. Missing file-path targets (containing
+ *  `/`, `\`, or a recognized file extension before `::`/`:`) always classify as
+ *  `"file"` so they never silently fall back to bare-symbol search. */
 export function classifyTargetInput(
   raw: string,
   fileExists: (filePath: string) => boolean,
@@ -2865,12 +3823,36 @@ export function classifyTargetInput(
     if (
       trimmed.startsWith("::") ||
       trimmed.endsWith("::") ||
-      trimmed.includes(":::") ||
-      hasStraySingleColon(trimmed) ||
-      hasOuterWhitespace(trimmed)
+      trimmed.includes(":::")
     ) {
       return { kind: "invalid" };
     }
+    if (hasOuterWhitespace(trimmed)) {
+      if (
+        !trimmed.includes("/") &&
+        !trimmed.includes("\\") &&
+        !hasStraySingleColon(stripTrailingRustWhereAndBrace(trimmed)) &&
+        parseRustImplSpec(trimmed) !== undefined
+      ) {
+        return { kind: "bare-symbol", symbolSpec: trimmed };
+      }
+      return { kind: "invalid" };
+    }
+    if (hasStraySingleColon(trimmed)) {
+      return { kind: "invalid" };
+    }
+    return { kind: "bare-symbol", symbolSpec: trimmed };
+  }
+  if (
+    !trimmed.includes("/") &&
+    !trimmed.includes("\\") &&
+    !trimmed.startsWith("::") &&
+    !trimmed.endsWith("::") &&
+    !trimmed.includes(":::") &&
+    !fileExists(trimmed) &&
+    !hasStraySingleColon(stripTrailingRustWhereAndBrace(trimmed)) &&
+    parseRustImplSpec(trimmed) !== undefined
+  ) {
     return { kind: "bare-symbol", symbolSpec: trimmed };
   }
   if (
@@ -2919,14 +3901,15 @@ function stripTypeParams(raw: string): string {
   let out = "";
   let angle = 0;
   let bracket = 0;
-  for (const ch of raw) {
-    if (ch === "<") {
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "<" && bracket === 0) {
       angle += 1;
-    } else if (ch === ">" && angle > 0) {
+    } else if (ch === ">" && bracket === 0 && angle > 0 && raw[i - 1] !== "-" && raw[i - 1] !== "=") {
       angle -= 1;
-    } else if (ch === "[") {
+    } else if (ch === "[" && angle === 0 && (bracket > 0 || (i > 0 && /[A-Za-z0-9_$]/.test(raw[i - 1])))) {
       bracket += 1;
-    } else if (ch === "]" && bracket > 0) {
+    } else if (ch === "]" && angle === 0 && bracket > 0) {
       bracket -= 1;
     } else if (angle === 0 && bracket === 0) {
       out += ch;
@@ -2945,21 +3928,27 @@ export function containerAliasesFor(rawName: string): { primary: string; aliases
     aliases.add(trimmed);
   }
   const addTypeForms = (expr: string): string => {
-    const clean = stripTypeParams(expr).replace(/^\(+|\)+$/g, "").replace(/^\*+/, "").trim();
+    const stripped = stripTypeParams(expr).trim();
+    const unwrapped = /^\(\s*\*?\s*[\p{L}_][\p{L}\p{Nd}_.:$]*\s*\)$/u.test(stripped)
+      ? stripped.slice(1, -1).trim()
+      : stripped;
+    const clean = unwrapped.replace(/^\*+/, "").trim();
     if (clean.length > 0) {
       aliases.add(clean);
-      const tail = clean.split(/::|\./).pop();
-      if (tail !== undefined && tail.length > 0) {
-        aliases.add(tail);
-        return tail;
+      if (!/[\[\]()]/.test(clean)) {
+        const tail = clean.split(/::|\./).pop();
+        if (tail !== undefined && tail.length > 0) {
+          aliases.add(tail);
+          return tail;
+        }
       }
       return clean;
     }
     return trimmed;
   };
 
-  if (/^impl\b/.test(trimmed)) {
-    const rest = trimmed.replace(/^impl\b/, "").trim();
+  if (/^(?:(?:default|unsafe)\s+)*impl\b/.test(trimmed)) {
+    const rest = trimmed.replace(/^(?:(?:default|unsafe)\s+)*impl\b/, "").trim();
     const cleaned = stripTypeParams(rest);
     const forMatch = /^(.+?)\s+for\s+(.+)$/.exec(cleaned);
     if (forMatch !== null) {
@@ -3751,6 +4740,9 @@ export async function resolveCallableTarget(
   }
 
   const callables = flattenCallables(rawSymbols, callableKindsFor(kindScheme, languageId), kindScheme, languageId, lines);
+  if (languageId === "rust") {
+    appendRustWrapperMacroCallables(callables, lines, kindScheme);
+  }
   const isJsFunctionEntry = (entry: FlattenedCallable): boolean => {
     const startIdx = entry.selectionRange?.start.line ?? entry.range.start.line;
     return looksLikeJsFunctionBinding(
@@ -3796,7 +4788,7 @@ export async function resolveCallableTarget(
       if (exactLine.length > 1) {
         return {
           status: "ambiguous",
-          candidates: exactLine.map((t) => toCandidate(t.resolved.cursor, t.label)),
+          candidates: exactLine.map((t) => toCandidate(t.resolved.cursor, t.label, t.resolved.kind)),
           message: `multiple callable symbols defined on ${filePath}:${spec.line}`,
         };
       }
@@ -3935,6 +4927,7 @@ export async function resolveCallableTarget(
     }
   }
   const unique = uniquePairs.map((p) => ({
+    entry: p.entry,
     resolved: p.resolved,
     label: languageId === "csharp" ? p.entry.signatureLabel : undefined,
   }));
@@ -3947,10 +4940,19 @@ export async function resolveCallableTarget(
   if (unique.length === 1) {
     return { status: "ok", target: unique[0].resolved };
   }
+  const candidates = unique.map((t) => toCandidate(t.resolved.cursor, t.label, t.resolved.kind));
+  const collisionCandidates = unique.map((t, idx) => ({
+    ...candidates[idx],
+    label: languageId === "csharp" ? formatCSharpQualifiedTargetLabel(t.entry) : t.resolved.symbol,
+  }));
+  const baseMessage = `multiple callable declarations match '${spec.symbolSpec}' in ${filePath}`;
+  const message = hasSameFileAndLabelCollision(collisionCandidates)
+    ? `${baseMessage}; re-run with <file>:<line>`
+    : baseMessage;
   return {
     status: "ambiguous",
-    candidates: unique.map((t) => toCandidate(t.resolved.cursor, t.label)),
-    message: `multiple callable declarations match '${spec.symbolSpec}' in ${filePath}`,
+    candidates,
+    message,
   };
 }
 
@@ -3978,6 +4980,12 @@ export type OutlineSymbolKind =
   | "macro"
   | "other";
 
+export interface RelatedImplRef {
+  name: string;
+  startLine: number;
+  endLine: number;
+}
+
 export interface ResolvedSymbolTarget {
   symbol: string;
   kind: OutlineSymbolKind;
@@ -3990,6 +4998,10 @@ export interface ResolvedSymbolTarget {
   rangeEndLine: number;
   /** True when the resolved symbol is a callable (`function`, `method`, `constructor`). */
   isCallable: boolean;
+  /** Same-file Rust `impl` blocks targeting this `struct`/`enum`, when present. */
+  relatedImpls?: RelatedImplRef[];
+  /** True when synthesized from a Rust brace-delimited item-wrapper macro. */
+  fromWrapperMacro?: boolean;
 }
 
 export interface EnclosingRustBlock {
@@ -5999,6 +7011,7 @@ interface FlattenedAnySymbol {
   cursor: SourceCursor;
   defLine0: number;
   enclosingRustBlocks: EnclosingRustBlock[];
+  fromWrapperMacro?: boolean;
 }
 
 const LOCAL_ONLY_KINDS = new Set<OutlineSymbolKind>(["variable", "constant", "field", "other"]);
@@ -6230,9 +7243,25 @@ function flattenAnySymbols(
   return out;
 }
 
-function formatAnySymbolDisplayName(entry: FlattenedAnySymbol, languageId: string | undefined): string {
+function formatRustImplDisplayName(entry: FlattenedAnySymbol, lines?: readonly string[]): string {
+  const diskHeader =
+    lines !== undefined
+      ? extractRustImplDiskHeader(lines, entry.defLine0, entry.effStartLine0, entry.effEndLine0)
+      : undefined;
+  const base = diskHeader ?? entry.rawName.trim();
+  if (entry.primaryContainers.length > 0) {
+    return `${entry.primaryContainers.join("::")}::${base}`;
+  }
+  return base;
+}
+
+function formatAnySymbolDisplayName(
+  entry: FlattenedAnySymbol,
+  languageId: string | undefined,
+  lines?: readonly string[],
+): string {
   if (entry.outlineKind === "impl") {
-    return entry.rawName.trim();
+    return languageId === "rust" ? formatRustImplDisplayName(entry, lines) : entry.rawName.trim();
   }
   if (entry.primaryContainers.length === 0) {
     return entry.bareName;
@@ -6244,20 +7273,570 @@ function formatAnySymbolDisplayName(entry: FlattenedAnySymbol, languageId: strin
 /** Emit a copy-pasteable C# qualified target (`<Containers>.<Name><TypeParams><ParamList>`)
  *  without trailing ` : <ReturnType>` so ambiguous candidate labels round-trip
  *  directly into `c80 body`/`callers`/`refs`. */
-function formatCSharpQualifiedTargetLabel(entry: FlattenedAnySymbol): string {
+function formatCSharpQualifiedTargetLabel(
+  entry: Pick<FlattenedAnySymbol, "primaryContainers" | "bareName" | "typeParams" | "paramList">,
+): string {
   const prefix = entry.primaryContainers.length > 0 ? `${entry.primaryContainers.join(".")}.` : "";
   return `${prefix}${entry.bareName}${entry.typeParams ?? ""}${entry.paramList ?? ""}`;
 }
 
-function toResolvedSymbolTarget(entry: FlattenedAnySymbol, languageId: string | undefined): ResolvedSymbolTarget {
+function toResolvedSymbolTarget(
+  entry: FlattenedAnySymbol,
+  languageId: string | undefined,
+  lines?: readonly string[],
+): ResolvedSymbolTarget {
   return {
-    symbol: formatAnySymbolDisplayName(entry, languageId),
+    symbol: formatAnySymbolDisplayName(entry, languageId, lines),
     kind: entry.outlineKind,
     cursor: entry.cursor,
     defLine: entry.defLine0 + 1,
     rangeStartLine: entry.effStartLine0 + 1,
     rangeEndLine: entry.effEndLine0 + 1,
     isCallable: entry.isCallable,
+    ...(entry.fromWrapperMacro === true ? { fromWrapperMacro: true } : {}),
+  };
+}
+
+function outlineKindToLspSymbolKind(kind: OutlineSymbolKind): number {
+  switch (kind) {
+    case "module":
+      return 2;
+    case "struct":
+      return 23;
+    case "enum":
+      return 10;
+    case "trait":
+      return 11;
+    case "type":
+      return 26;
+    case "function":
+      return 12;
+    case "method":
+      return 6;
+    case "constant":
+      return 14;
+    case "impl":
+      return 19;
+    default:
+      return 13;
+  }
+}
+
+/** Merge synthesized Rust wrapper-macro functions and methods into `callables`
+ *  with strict LSP-wins deduplication so `c80 callers` resolves callables
+ *  inside `cfg_net! { ... }` / `cfg_not_wasip1! { ... }` directly and through
+ *  `pub use` barrels without duplicating LSP-expanded nodes. */
+function appendRustWrapperMacroCallables(
+  callables: FlattenedCallable[],
+  lines: readonly string[],
+  kindScheme: KindScheme,
+): void {
+  const macroItems = scanRustWrapperMacros(lines);
+  if (macroItems.length === 0) {
+    return;
+  }
+
+  const alreadyPresent = (
+    item: RustWrapperMacroItem,
+    primaryContainers: readonly string[],
+  ): boolean =>
+    callables.some((existing) => {
+      if (existing.bareName !== item.name) {
+        return false;
+      }
+      const existingDefLine0 = existing.selectionRange?.start.line ?? existing.range.start.line;
+      if (existingDefLine0 === item.defLine0) {
+        return true;
+      }
+      const existingStartLine0 = existing.range.start.line;
+      const existingEndLine0 = existing.range.end.line;
+      if (existingStartLine0 <= item.endLine0 && item.startLine0 <= existingEndLine0) {
+        return (
+          existing.primaryContainers.length === primaryContainers.length &&
+          existing.primaryContainers.every((c, idx) => c === primaryContainers[idx])
+        );
+      }
+      return false;
+    });
+
+  const walk = (
+    item: RustWrapperMacroItem,
+    ancestorPrimary: readonly string[],
+    ancestorAliases: readonly (readonly string[])[],
+    parentKind: OutlineSymbolKind | undefined,
+  ): void => {
+    if ((item.kind === "function" || item.kind === "method") && !alreadyPresent(item, ancestorPrimary)) {
+      const lspKind = item.kind === "method" ? 6 : 12;
+      const kind = kindScheme === "lsp" ? lspKind : lspKind - 1;
+      callables.push({
+        rawName: item.rawName,
+        bareName: item.name,
+        primaryContainers: [...ancestorPrimary],
+        containerAliasLayers: ancestorAliases.map((layer) => [...layer]),
+        range: {
+          start: { line: item.startLine0, character: item.startChar0 },
+          end: { line: item.endLine0, character: item.endChar0 },
+        },
+        selectionRange: {
+          start: { line: item.defLine0, character: item.defChar0 },
+          end: { line: item.defLine0, character: item.defChar0 + Math.max(1, item.name.length) },
+        },
+        kind,
+        ...(parentKind !== undefined ? { parentKind } : {}),
+      });
+    }
+
+    if (item.children.length > 0) {
+      const parsed = containerAliasesFor(item.rawName);
+      const nextPrimary = [...ancestorPrimary, parsed.primary];
+      const nextAliases = [...ancestorAliases, parsed.aliases];
+      const nextParentKind: OutlineSymbolKind | undefined =
+        item.kind === "impl" || item.kind === "module" ? item.kind : parentKind;
+      for (const child of item.children) {
+        walk(child, nextPrimary, nextAliases, nextParentKind);
+      }
+    }
+  };
+
+  for (const item of macroItems) {
+    const ownPrimary: string[] = [];
+    const ownAliases: string[][] = [];
+    let ownParentKind: OutlineSymbolKind | undefined;
+    for (const h of item.hostContainers) {
+      const parsed = containerAliasesFor(h.rawName);
+      ownPrimary.push(parsed.primary);
+      ownAliases.push(parsed.aliases);
+      ownParentKind = h.kind;
+    }
+    walk(item, ownPrimary, ownAliases, ownParentKind);
+  }
+}
+
+/** Merge synthesized Rust wrapper-macro symbols into `allSymbols` with strict
+ *  LSP-wins deduplication so `c80 body` and `c80 refs` resolve items inside
+ *  `cfg_net! { ... }` / `cfg_not_wasip1! { ... }` without duplicating LSP nodes. */
+function appendRustWrapperMacroSymbols(
+  allSymbols: FlattenedAnySymbol[],
+  uri: string,
+  lines: readonly string[],
+): void {
+  const macroItems = scanRustWrapperMacros(lines);
+  if (macroItems.length === 0) {
+    return;
+  }
+
+  const overlapsExisting = (
+    item: RustWrapperMacroItem,
+    primaryContainers: readonly string[],
+  ): FlattenedAnySymbol | undefined =>
+    allSymbols.find((existing) => {
+      if (item.kind === "impl" && existing.outlineKind === "impl") {
+        if (
+          existing.defLine0 === item.defLine0 ||
+          (existing.effStartLine0 <= item.endLine0 && item.startLine0 <= existing.effEndLine0)
+        ) {
+          return rustImplHeadersMatch(existing.rawName, item.rawName);
+        }
+        return false;
+      }
+      if (existing.bareName !== item.name) {
+        return false;
+      }
+      if (existing.defLine0 === item.defLine0) {
+        return true;
+      }
+      if (existing.effStartLine0 <= item.endLine0 && item.startLine0 <= existing.effEndLine0) {
+        return (
+          existing.primaryContainers.length === primaryContainers.length &&
+          existing.primaryContainers.every((c, idx) => c === primaryContainers[idx])
+        );
+      }
+      return false;
+    });
+
+  const addItem = (
+    item: RustWrapperMacroItem,
+    depth: number,
+    ancestorPrimary: readonly string[],
+    ancestorAliases: readonly (readonly string[])[],
+    ancestorRustBlocks: readonly EnclosingRustBlock[],
+  ): void => {
+    const existing = overlapsExisting(item, ancestorPrimary);
+    if (existing === undefined) {
+      const endLineLen = (lines[item.endLine0] ?? "").length;
+      const isCallable = isCallableOutlineKind(item.kind);
+      allSymbols.push({
+        rawName: item.rawName,
+        bareName: item.name,
+        primaryContainers: [...ancestorPrimary],
+        containerAliasLayers: ancestorAliases.map((layer) => [...layer]),
+        range: {
+          start: { line: item.startLine0, character: item.startChar0 },
+          end: { line: item.endLine0, character: endLineLen },
+        },
+        effStartLine0: item.startLine0,
+        effEndLine0: item.endLine0,
+        selectionRange: {
+          start: { line: item.defLine0, character: item.defChar0 },
+          end: { line: item.defLine0, character: item.defChar0 + Math.max(1, item.name.length) },
+        },
+        lspKind: outlineKindToLspSymbolKind(item.kind),
+        outlineKind: item.kind,
+        isCallable,
+        insideCallable: false,
+        depth,
+        cursor: { uri, line: item.defLine0, character: item.defChar0 },
+        defLine0: item.defLine0,
+        enclosingRustBlocks: [...ancestorRustBlocks],
+        fromWrapperMacro: true,
+      });
+    }
+
+    if (item.children.length > 0) {
+      const parsed = containerAliasesFor(item.rawName);
+      const nextPrimary = [...ancestorPrimary, parsed.primary];
+      const nextAliases = [...ancestorAliases, parsed.aliases];
+      const nextBlocks: EnclosingRustBlock[] =
+        item.kind === "impl" || item.kind === "module"
+          ? [
+              ...ancestorRustBlocks,
+              {
+                kind: item.kind,
+                defLine0: item.defLine0,
+                effStartLine0: item.startLine0,
+                effEndLine0: item.endLine0,
+                rawName: item.rawName.trim(),
+              },
+            ]
+          : [...ancestorRustBlocks];
+      for (const child of item.children) {
+        addItem(child, depth + 1, nextPrimary, nextAliases, nextBlocks);
+      }
+    }
+  };
+
+  for (const item of macroItems) {
+    const ownPrimary: string[] = [];
+    const ownAliases: string[][] = [];
+    const ownBlocks: EnclosingRustBlock[] = [];
+    for (const h of item.hostContainers) {
+      const parsed = containerAliasesFor(h.rawName);
+      ownPrimary.push(parsed.primary);
+      ownAliases.push(parsed.aliases);
+      ownBlocks.push({
+        kind: h.kind,
+        defLine0: h.defLine0,
+        effStartLine0: h.startLine0,
+        effEndLine0: h.endLine0,
+        rawName: h.rawName.trim(),
+      });
+    }
+    addItem(item, item.hostContainers.length, ownPrimary, ownAliases, ownBlocks);
+  }
+}
+
+function attachRustRelatedImpls(
+  target: ResolvedSymbolTarget,
+  winnerEntry: FlattenedAnySymbol,
+  allSymbols: readonly FlattenedAnySymbol[],
+  lines: readonly string[],
+  languageId: string | undefined,
+): ResolvedSymbolTarget {
+  if (languageId !== "rust" || (target.kind !== "struct" && target.kind !== "enum")) {
+    return target;
+  }
+  const typeName = stripRawIdentPrefix(winnerEntry.bareName, "rust");
+  const ownerMods = winnerEntry.primaryContainers;
+  const related: RelatedImplRef[] = [];
+  for (const sym of allSymbols) {
+    if (sym.outlineKind !== "impl") {
+      continue;
+    }
+    if (
+      sym.primaryContainers.length !== ownerMods.length ||
+      !sym.primaryContainers.every((c, idx) => c === ownerMods[idx])
+    ) {
+      continue;
+    }
+    const diskHeader = extractRustImplDiskHeader(lines, sym.defLine0, sym.effStartLine0, sym.effEndLine0);
+    const parsed = parseRustImplSpec(diskHeader ?? sym.rawName.trim());
+    if (parsed === undefined) {
+      continue;
+    }
+    const withoutModifiers = stripRustLeadingTypeModifiers(parsed.targetPath);
+    const normalizedTarget = withoutModifiers.startsWith("self::")
+      ? withoutModifiers.slice("self::".length)
+      : withoutModifiers;
+    if (normalizedTarget.includes("::")) {
+      continue;
+    }
+    if (stripRawIdentPrefix(normalizedTarget, "rust") !== typeName) {
+      continue;
+    }
+    related.push({
+      name: formatRustImplDisplayName(sym, lines),
+      startLine: sym.effStartLine0 + 1,
+      endLine: sym.effEndLine0 + 1,
+    });
+  }
+  if (related.length === 0) {
+    return target;
+  }
+  related.sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+  return { ...target, relatedImpls: related };
+}
+
+function resolveRustImplEntries(
+  allSymbols: readonly FlattenedAnySymbol[],
+  lines: readonly string[],
+  filePath: string,
+  rawSpec: string,
+  parsedQuery: ParsedRustImplSpec,
+): SymbolResolveResult {
+  interface IndexedRustImpl {
+    entry: FlattenedAnySymbol;
+    resolved: ResolvedSymbolTarget;
+    diskHeader?: string;
+    parsed: ParsedRustImplSpec;
+    rawExact: string;
+    diskExact?: string;
+    displayLabel: string;
+  }
+
+  const indexed: IndexedRustImpl[] = [];
+  for (const entry of allSymbols) {
+    if (entry.outlineKind !== "impl") {
+      continue;
+    }
+    const diskHeader = extractRustImplDiskHeader(lines, entry.defLine0, entry.effStartLine0, entry.effEndLine0);
+    const parsed =
+      (diskHeader !== undefined ? parseRustImplSpec(diskHeader) : undefined) ??
+      parseRustImplSpec(entry.rawName.trim());
+    if (parsed === undefined) {
+      continue;
+    }
+    const resolved = toResolvedSymbolTarget(entry, "rust", lines);
+    const displayLabel = resolved.symbol;
+    indexed.push({
+      entry,
+      resolved,
+      ...(diskHeader !== undefined ? { diskHeader } : {}),
+      parsed,
+      rawExact: normalizeRustImplExactForm(entry.rawName.trim()),
+      ...(diskHeader !== undefined ? { diskExact: normalizeRustImplExactForm(diskHeader) } : {}),
+      displayLabel,
+    });
+  }
+
+  if (indexed.length === 0) {
+    return {
+      status: "not-found",
+      message: `no symbol named '${rawSpec}' found in ${filePath}`,
+    };
+  }
+
+  const trimmedSpec = rawSpec.trim();
+  const buildSpecWithoutMod = (spec: string, modContainers: readonly string[]): string => {
+    if (modContainers.length === 0) {
+      return spec;
+    }
+    const prefix = `${modContainers.join("::")}::`;
+    return spec.startsWith(prefix) ? spec.slice(prefix.length).trim() : spec;
+  };
+
+  // For shorthand `a::b for Target` without `impl`, try BOTH trait path `a::b`
+  // (e.g. `fmt::Display for Item`) AND module-scoped splits (`inner::Drop for Run`).
+  const queryVariants: ParsedRustImplSpec[] = [parsedQuery];
+  if (
+    !parsedQuery.hasImplKeyword &&
+    parsedQuery.isTraitImpl &&
+    parsedQuery.moduleContainers.length === 0 &&
+    parsedQuery.traitWithGenerics !== undefined &&
+    parsedQuery.traitWithGenerics.includes("::")
+  ) {
+    const segs = splitDepthZeroRustSegments(parsedQuery.traitWithGenerics);
+    for (let split = 1; split < segs.length; split++) {
+      const modPart = segs.slice(0, split);
+      if (!modPart.every((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s))) {
+        break;
+      }
+      const traitExpr = segs.slice(split).join("::");
+      const traitPath = stripRustGenericsFromExpr(traitExpr);
+      queryVariants.push({
+        ...parsedQuery,
+        moduleContainers: modPart,
+        traitWithGenerics: traitExpr,
+        traitPath,
+        traitTail: rustTypePathTail(traitPath),
+      });
+    }
+  }
+
+  const matchesModules = (
+    entryMods: readonly string[],
+    queryMods: readonly string[],
+    requireTopLevel: boolean,
+  ): boolean => {
+    if (queryMods.length > 0) {
+      if (entryMods.length < queryMods.length) {
+        return false;
+      }
+      const offset = entryMods.length - queryMods.length;
+      for (let i = 0; i < queryMods.length; i++) {
+        if (entryMods[offset + i] !== queryMods[i]) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return requireTopLevel ? entryMods.length === 0 : true;
+  };
+
+  const matchWithVariant = (
+    q: ParsedRustImplSpec,
+    requireTopLevel: boolean,
+  ): { matches: IndexedRustImpl[]; tier: number } => {
+    const basePool = indexed.filter(
+      (item) =>
+        item.parsed.isTraitImpl === q.isTraitImpl &&
+        matchesModules(item.entry.primaryContainers, q.moduleContainers, requireTopLevel),
+    );
+    if (basePool.length === 0) {
+      return { matches: [], tier: 0 };
+    }
+    const specNoMod = buildSpecWithoutMod(trimmedSpec, q.moduleContainers);
+    const queryExact = normalizeRustImplExactForm(specNoMod);
+
+    // Tier 1: Exact rawName or exact normalized disk header match.
+    const tier1 = basePool.filter(
+      (item) =>
+        (q.moduleContainers.length === 0 && item.entry.rawName.trim() === trimmedSpec) ||
+        item.rawExact === queryExact ||
+        (item.diskExact !== undefined && item.diskExact === queryExact),
+    );
+    if (tier1.length > 0) {
+      return { matches: tier1, tier: 1 };
+    }
+
+    // Tier 2: Generic-preserving (trait?, target) match.
+    const tier2 = basePool.filter(
+      (item) =>
+        item.parsed.targetWithGenerics === q.targetWithGenerics &&
+        (!q.isTraitImpl || item.parsed.traitWithGenerics === q.traitWithGenerics),
+    );
+    if (tier2.length > 0) {
+      return { matches: tier2, tier: 2 };
+    }
+
+    // Tier 3: Generic-erased exact path (traitPath?, targetPath) match.
+    const tier3 = basePool.filter(
+      (item) =>
+        item.parsed.targetPath === q.targetPath &&
+        (!q.isTraitImpl || item.parsed.traitPath === q.traitPath),
+    );
+    if (tier3.length > 0) {
+      return { matches: tier3, tier: 3 };
+    }
+
+    // Tier 4: Generic-erased tail segment (traitTail?, targetTail) match.
+    const tier4 = basePool.filter(
+      (item) =>
+        item.parsed.targetTail === q.targetTail &&
+        (!q.isTraitImpl || item.parsed.traitTail === q.traitTail),
+    );
+    if (tier4.length > 0) {
+      return { matches: tier4, tier: 4 };
+    }
+
+    return { matches: [], tier: 0 };
+  };
+
+  let surviving: IndexedRustImpl[] = [];
+  let winningQuery: ParsedRustImplSpec = parsedQuery;
+
+  // Prefer top-level impls when no module container was specified, while letting
+  // explicit module-split trait interpretations (`inner::Drop for Run` at Tier 2)
+  // beat a tail-only top-level fallback (Tier 4). Fall back to nested-module
+  // impls only if neither top-level nor module-split passes matched.
+  if (parsedQuery.moduleContainers.length === 0) {
+    const primaryPasses: Array<{ q: ParsedRustImplSpec; requireTopLevel: boolean }> = [
+      { q: parsedQuery, requireTopLevel: true },
+      ...queryVariants.slice(1).map((q) => ({ q, requireTopLevel: false })),
+    ];
+    let bestTier = Infinity;
+    for (const pass of primaryPasses) {
+      const res = matchWithVariant(pass.q, pass.requireTopLevel);
+      if (res.matches.length > 0 && res.tier < bestTier) {
+        bestTier = res.tier;
+        surviving = res.matches;
+        winningQuery = pass.q;
+      }
+    }
+    if (surviving.length === 0) {
+      const fallback = matchWithVariant(parsedQuery, false);
+      if (fallback.matches.length > 0) {
+        surviving = fallback.matches;
+        winningQuery = parsedQuery;
+      }
+    }
+  } else {
+    const res = matchWithVariant(parsedQuery, false);
+    if (res.matches.length > 0) {
+      surviving = res.matches;
+      winningQuery = parsedQuery;
+    }
+  }
+
+  // Deduplicate by canonical cursor key.
+  const dedup = new Map<string, IndexedRustImpl>();
+  for (const item of surviving) {
+    const key = canonicalCursorKey(item.resolved.cursor);
+    if (!dedup.has(key)) {
+      dedup.set(key, item);
+    }
+  }
+  surviving = [...dedup.values()];
+
+  if (surviving.length > 1) {
+    const nonLocal = surviving.filter((item) => !item.entry.insideCallable);
+    if (nonLocal.length > 0 && nonLocal.length < surviving.length) {
+      surviving = nonLocal;
+    }
+  }
+  if (surviving.length > 1 && winningQuery.moduleContainers.length > 0) {
+    const exactModLen = surviving.filter(
+      (item) => item.entry.primaryContainers.length === winningQuery.moduleContainers.length,
+    );
+    if (exactModLen.length > 0 && exactModLen.length < surviving.length) {
+      surviving = exactModLen;
+    }
+  }
+
+  if (surviving.length === 0) {
+    return {
+      status: "not-found",
+      message: `no symbol named '${rawSpec}' found in ${filePath}`,
+    };
+  }
+  if (surviving.length === 1) {
+    return { status: "ok", target: surviving[0].resolved };
+  }
+
+  const candidates = surviving.map((item) => toCandidate(item.resolved.cursor, item.displayLabel, "impl"));
+  const baseMessage = `multiple declarations match '${rawSpec}' in ${filePath}`;
+  const message = hasSameFileAndLabelCollision(candidates)
+    ? `${baseMessage}; re-run with <file>:<line>`
+    : baseMessage;
+  return {
+    status: "ambiguous",
+    candidates,
+    message,
+    resolvedTargets: surviving.map((item) => ({
+      target: item.resolved,
+      ...(item.entry.enclosingRustBlocks.length > 0
+        ? { enclosingRustBlocks: item.entry.enclosingRustBlocks }
+        : {}),
+    })),
   };
 }
 
@@ -6366,6 +7945,9 @@ export async function resolveAnySymbolTarget(
   }
 
   const allSymbols = flattenAnySymbols(rawSymbols, uri, lines, kindScheme, languageId);
+  if (languageId === "rust") {
+    appendRustWrapperMacroSymbols(allSymbols, uri, lines);
+  }
 
   if (spec.kind === "line") {
     if (spec.line < 1 || spec.line > lines.length) {
@@ -6374,7 +7956,7 @@ export async function resolveAnySymbolTarget(
         message: `line ${spec.line} is out of range for ${filePath} (${lines.length} lines)`,
       };
     }
-    const pairedAll = allSymbols.map((entry) => ({ entry, resolved: toResolvedSymbolTarget(entry, languageId) }));
+    const pairedAll = allSymbols.map((entry) => ({ entry, resolved: toResolvedSymbolTarget(entry, languageId, lines) }));
     const exactPairs = pairedAll.filter((p) => p.resolved.defLine === spec.line);
     let exact =
       isTsLikeLanguage(languageId) && exactPairs.length > 1
@@ -6403,7 +7985,10 @@ export async function resolveAnySymbolTarget(
       }
     }
     if (exact.length === 1) {
-      return { status: "ok", target: exact[0].resolved };
+      return {
+        status: "ok",
+        target: attachRustRelatedImpls(exact[0].resolved, exact[0].entry, allSymbols, lines, languageId),
+      };
     }
     if (exact.length > 1) {
       return {
@@ -6415,9 +8000,12 @@ export async function resolveAnySymbolTarget(
               ? options?.includeQualifiedLabels === true
                 ? formatCSharpQualifiedTargetLabel(p.entry)
                 : p.entry.signatureLabel
-              : options?.includeQualifiedLabels === true
+              : p.entry.outlineKind === "impl"
                 ? p.resolved.symbol
-                : undefined,
+                : options?.includeQualifiedLabels === true
+                  ? p.resolved.symbol
+                  : undefined,
+            p.resolved.kind,
           ),
         ),
         message: `multiple symbols defined on ${filePath}:${spec.line}`,
@@ -6447,7 +8035,16 @@ export async function resolveAnySymbolTarget(
       lineComments,
     );
     if (attachedIdx >= 0) {
-      return { status: "ok", target: attachPool[attachedIdx].resolved };
+      return {
+        status: "ok",
+        target: attachRustRelatedImpls(
+          attachPool[attachedIdx].resolved,
+          attachPool[attachedIdx].entry,
+          allSymbols,
+          lines,
+          languageId,
+        ),
+      };
     }
     const enclosing = pairedAll
       .filter((p) => p.resolved.rangeStartLine <= spec.line && spec.line <= p.resolved.rangeEndLine)
@@ -6480,7 +8077,10 @@ export async function resolveAnySymbolTarget(
       }
     }
     if (enclosing.length > 0) {
-      return { status: "ok", target: enclosing[0].resolved };
+      return {
+        status: "ok",
+        target: attachRustRelatedImpls(enclosing[0].resolved, enclosing[0].entry, allSymbols, lines, languageId),
+      };
     }
     return {
       status: "not-found",
@@ -6489,11 +8089,17 @@ export async function resolveAnySymbolTarget(
   }
 
   const trimmedSpec = spec.symbolSpec.trim();
+  const parsedRustImpl = languageId === "rust" ? parseRustImplSpec(trimmedSpec) : undefined;
+  if (parsedRustImpl !== undefined) {
+    return resolveRustImplEntries(allSymbols, lines, filePath, spec.symbolSpec, parsedRustImpl);
+  }
   const isExplicitImpl = /^impl\b/.test(trimmedSpec);
   const parsed = splitQualifiedCallableSpec(trimmedSpec);
   const csQuery = languageId === "csharp" ? parseCSharpDocSymbolName(parsed.name) : undefined;
+  const rustGenericBaseName =
+    languageId === "rust" ? stripRustTrailingGenericArgs(parsed.name) : undefined;
 
-  const matched = allSymbols.filter((entry) => {
+  const matchesNonImpl = (entry: FlattenedAnySymbol, allowRustGenericStrip: boolean): boolean => {
     if (languageId === "csharp" ? entry.signatureLabel === trimmedSpec : entry.rawName.trim() === trimmedSpec) {
       return true;
     }
@@ -6521,18 +8127,29 @@ export async function resolveAnySymbolTarget(
       }
       return matchesContainerSuffix(entry.containerAliasLayers, parsed.containers);
     }
-    if (parsed.containers.length === 0) {
-      return symbolBareMatches(entry.bareName, parsed.name, languageId);
+    const bareMatched =
+      symbolBareMatches(entry.bareName, parsed.name, languageId) ||
+      (allowRustGenericStrip &&
+        rustGenericBaseName !== undefined &&
+        RUST_GENERIC_TYPE_KINDS.has(entry.outlineKind) &&
+        symbolBareMatches(entry.bareName, rustGenericBaseName, languageId));
+    if (!bareMatched) {
+      return false;
     }
-    return (
-      symbolBareMatches(entry.bareName, parsed.name, languageId) &&
-      matchesContainerSuffix(entry.containerAliasLayers, parsed.containers)
-    );
-  });
+    if (parsed.containers.length === 0) {
+      return true;
+    }
+    return matchesContainerSuffix(entry.containerAliasLayers, parsed.containers);
+  };
+
+  let matched = allSymbols.filter((entry) => matchesNonImpl(entry, false));
+  if (matched.length === 0 && rustGenericBaseName !== undefined) {
+    matched = allSymbols.filter((entry) => matchesNonImpl(entry, true));
+  }
 
   const dedup = new Map<string, { entry: FlattenedAnySymbol; resolved: ResolvedSymbolTarget }>();
   for (const entry of matched) {
-    const resolved = toResolvedSymbolTarget(entry, languageId);
+    const resolved = toResolvedSymbolTarget(entry, languageId, lines);
     const key = canonicalCursorKey(resolved.cursor);
     if (!dedup.has(key)) {
       dedup.set(key, { entry, resolved });
@@ -6642,23 +8259,38 @@ export async function resolveAnySymbolTarget(
     };
   }
   if (surviving.length === 1) {
-    return { status: "ok", target: surviving[0].resolved };
+    return {
+      status: "ok",
+      target: attachRustRelatedImpls(surviving[0].resolved, surviving[0].entry, allSymbols, lines, languageId),
+    };
   }
-  return {
-    status: "ambiguous",
-    candidates: surviving.map((p) =>
-      toCandidate(
-        p.resolved.cursor,
-        languageId === "csharp"
-          ? options?.includeQualifiedLabels === true
-            ? formatCSharpQualifiedTargetLabel(p.entry)
-            : p.entry.signatureLabel
+  const candidates = surviving.map((p) =>
+    toCandidate(
+      p.resolved.cursor,
+      languageId === "csharp"
+        ? options?.includeQualifiedLabels === true
+          ? formatCSharpQualifiedTargetLabel(p.entry)
+          : p.entry.signatureLabel
+        : p.entry.outlineKind === "impl"
+          ? p.resolved.symbol
           : options?.includeQualifiedLabels === true
             ? p.resolved.symbol
             : undefined,
-      ),
+      p.resolved.kind,
     ),
-    message: `multiple declarations match '${spec.symbolSpec}' in ${filePath}`,
+  );
+  const collisionCandidates = surviving.map((p, idx) => ({
+    ...candidates[idx],
+    label: languageId === "csharp" ? formatCSharpQualifiedTargetLabel(p.entry) : p.resolved.symbol,
+  }));
+  const baseMessage = `multiple declarations match '${spec.symbolSpec}' in ${filePath}`;
+  const message = hasSameFileAndLabelCollision(collisionCandidates)
+    ? `${baseMessage}; re-run with <file>:<line>`
+    : baseMessage;
+  return {
+    status: "ambiguous",
+    candidates,
+    message,
     ...(languageId === "rust"
       ? {
           resolvedTargets: surviving.map((p) => ({

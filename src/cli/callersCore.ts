@@ -45,6 +45,7 @@ import {
   scanInactiveRustFeatureCandidates,
   type InactiveCfgCandidate,
 } from "./rustFeatures";
+import { resolveRustPublicReexportHop, type RustReexportOrigin } from "./rustReexports";
 
 export type { InactiveCfgCandidate, ReachEntry };
 
@@ -95,6 +96,8 @@ export interface CallersResult {
   inactiveCfgCandidates?: InactiveCfgCandidate[];
   usages?: UsageWindowEntry[];
   reach?: ReachEntry[];
+  /** Populated ONLY when a Rust callable was resolved through a barrel `pub use` re-export. */
+  reexportedFrom?: RustReexportOrigin;
 }
 
 export interface CallersParams {
@@ -117,6 +120,8 @@ export interface CallersParams {
   /** Optional pre-computed C# NuGet restore health (reused from workspace
    *  discovery when available). */
   restoreHealth?: CSharpRestoreHealth;
+  /** Optional hook to open/sync a resolved sibling target file before querying LSP. */
+  ensureOpen?: (filePath: string) => Promise<void>;
 }
 
 export type CallersOutcomeData =
@@ -2368,12 +2373,71 @@ function applyRustInactiveFeatureHonesty(
   };
 }
 
+async function resolveCallersViaRustReexport(
+  extractor: CallersExtractor,
+  params: CallersParams,
+  file: string,
+  symbolSpec: string,
+  hopDepth: number,
+  visitedReexports: Set<string>,
+  entryOrigin?: RustReexportOrigin,
+): Promise<CallersOutcomeData | undefined> {
+  let rawText: string | undefined;
+  try {
+    rawText = fs.readFileSync(file, "utf8");
+  } catch {
+    return undefined;
+  }
+  const reexportHop = await resolveRustPublicReexportHop<CallersResult>({
+    barrelFile: file,
+    displayFile: params.file,
+    rawText,
+    symbolSpec,
+    hopDepth,
+    visited: visitedReexports,
+    entryOrigin,
+    extractor,
+    ensureOpenFile: params.ensureOpen,
+    resolveInFile: async (targetFile, target, nextHopDepth, visited, origin) => {
+      const inner = await callersWithExtractor(
+        extractor,
+        { ...params, file: targetFile, target },
+        { hopDepth: nextHopDepth, visited, entryOrigin: origin },
+      );
+      if (inner.status === "ok") {
+        return {
+          status: "ok",
+          value: inner.result,
+          symbol: inner.result.symbol,
+          coversDefLine: (defFile, defLine1) => inner.result.file !== defFile || inner.result.line === defLine1,
+        };
+      }
+      return inner;
+    },
+  });
+  if (reexportHop.status === "ambiguous") {
+    return {
+      status: "ambiguous",
+      candidates: reexportHop.candidates,
+      message: reexportHop.message,
+    };
+  }
+  if (reexportHop.status === "ok") {
+    return {
+      status: "ok",
+      result: { ...reexportHop.value, reexportedFrom: reexportHop.origin },
+    };
+  }
+  return undefined;
+}
+
 /** Execute the full `c80 callers` pipeline against a ready extractor. Callers
  *  in `c80d` must hold the per-extractor shared RW-lock across this entire call
  *  so `diskSync` cannot invalidate `CallHierarchyItem` handles mid-walk. */
 export async function callersWithExtractor(
   extractor: CallersExtractor,
   params: CallersParams,
+  reexportState?: { hopDepth: number; visited: Set<string>; entryOrigin?: RustReexportOrigin },
 ): Promise<CallersOutcomeData> {
   const file = canonicalRoot(params.file);
   const workspaceRoot = canonicalRoot(params.workspaceRoot);
@@ -2381,6 +2445,20 @@ export async function callersWithExtractor(
 
   const resolved = await resolveCallableTarget(extractor, file, params.target, "lsp", params.languageId);
   if (resolved.status !== "ok") {
+    if (resolved.status === "not-found" && params.languageId === "rust" && params.target.kind === "symbol") {
+      const hopped = await resolveCallersViaRustReexport(
+        extractor,
+        params,
+        file,
+        params.target.symbolSpec,
+        reexportState?.hopDepth ?? 0,
+        reexportState?.visited ?? new Set<string>(),
+        reexportState?.entryOrigin,
+      );
+      if (hopped !== undefined) {
+        return hopped;
+      }
+    }
     return resolved;
   }
 
@@ -2460,6 +2538,7 @@ export async function callersWithExtractor(
     ...(honesty.inactiveCfgCandidates !== undefined ? { inactiveCfgCandidates: honesty.inactiveCfgCandidates } : {}),
     ...(usages !== undefined ? { usages } : {}),
     ...(reach !== undefined ? { reach } : {}),
+    ...(reexportState?.entryOrigin !== undefined ? { reexportedFrom: reexportState.entryOrigin } : {}),
   };
 
   return { status: "ok", result };

@@ -7,6 +7,7 @@ import * as fs from "fs";
 import * as path from "path";
 import {
   AMBIGUOUS_BATCH_SHELL_SAFE_BYTES,
+  MIXED_BATCH_AMBIGUOUS_SUMMARY_MAX_BYTES,
   ambiguousSummaryMaxBytes,
   classifyTargetInput,
   formatCandidateSummary,
@@ -17,7 +18,9 @@ import {
 import {
   DEFAULT_BODY_BUDGET,
   DEFAULT_BODY_MAX_LINES,
+  MIXED_BATCH_FAILED_MAX_FRACTION,
   applyBatchBodyBudget,
+  applyBodyBudget,
   deduplicateBatchBodyImports,
   formatBodyText,
   type BodyOutcomeData,
@@ -559,6 +562,7 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
         languageId?: string;
       };
   const daemonPayloads: BatchBodyPayload[] = [];
+  const anchorLineByIndex = new Map<number, number>();
 
   let firstExistingFile: string | undefined;
   for (const rawTarget of opts.targets) {
@@ -637,6 +641,9 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       parsed.kind === "symbol"
         ? { kind: "symbol", symbolSpec: parsed.symbolSpec }
         : { kind: "line", line: parsed.line };
+    if (parsed.kind === "line") {
+      anchorLineByIndex.set(i, parsed.line);
+    }
     daemonPayloads.push({
       index: i,
       targetRaw: rawTarget,
@@ -647,20 +654,33 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
     });
   }
 
+  const BATCH_SEPARATOR_BYTES = Buffer.byteLength("\n---\n", "utf8");
+  const BATCH_FOOTER_RESERVE_BYTES = 64;
+  const measureBatchItemBytes = (item: BatchBodyItem): number => {
+    const rendered =
+      item.ok && item.result !== undefined
+        ? formatBodyText(item.result, workspaceRoot, { raw })
+        : `${item.target}: ${item.error?.code ?? "internal"}: ${item.error?.message ?? "body failed"}`;
+    return Buffer.byteLength(rendered, "utf8");
+  };
+
+  const effectiveAnchorLineFor = (idx: number, item: BatchBodyItem): number | undefined =>
+    anchorLineByIndex.get(idx) ??
+    (item.ok && item.result?.macroGenerated !== undefined ? item.result.defLine : undefined);
+
   const capBatchBodySlots = (batchItems: readonly BatchBodyItem[]) =>
     budget > 0
       ? applyBatchBodyBudget(batchItems, budget, {
-          measureItemChars: (item) => {
-            const rendered =
-              item.ok && item.result !== undefined
-                ? formatBodyText(item.result, workspaceRoot, { raw })
-                : `${item.target}: ${item.error?.code ?? "internal"}: ${item.error?.message ?? "body failed"}`;
-            return Buffer.byteLength(rendered, "utf8");
-          },
-          separatorChars: Buffer.byteLength("\n---\n", "utf8"),
-          footerReserveChars: 64,
+          measureItemChars: measureBatchItemBytes,
+          separatorChars: BATCH_SEPARATOR_BYTES,
+          footerReserveChars: BATCH_FOOTER_RESERVE_BYTES,
           raw,
           headerPathFor: (file) => displayPath(file, workspaceRoot),
+          anchorLineFor: (item) => {
+            const idx = batchItems.indexOf(item);
+            return idx >= 0 ? effectiveAnchorLineFor(idx, item) : undefined;
+          },
+          anchorContext: context,
         })
       : { items: [...batchItems], truncated: false, omittedCount: 0 };
 
@@ -715,12 +735,11 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       targetRaw: string;
       itemReply: Extract<DaemonBodyBatchItem, { status: "ambiguous" }>;
     }> = [];
-    let okCount = 0;
-    let overheadBytes = Math.max(0, slots.length - 1) * 5 + 1;
+    let nonOkErrorBytes = 0;
     for (const preSlot of slots) {
       if (preSlot !== undefined && !preSlot.ok) {
         const err = preSlot.error ?? { code: "internal", message: "body failed" };
-        overheadBytes += Buffer.byteLength(`${preSlot.target}: ${err.code}: ${err.message}`, "utf8");
+        nonOkErrorBytes += Buffer.byteLength(`${preSlot.target}: ${err.code}: ${err.message}`, "utf8");
       }
     }
     for (let j = 0; j < daemonPayloads.length; j++) {
@@ -733,37 +752,113 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
           error: { code: "daemon-error", message: "missing body batch item response" },
         };
         slots[payload.index] = mapped;
-        overheadBytes += Buffer.byteLength(`${mapped.target}: ${mapped.error!.code}: ${mapped.error!.message}`, "utf8");
+        nonOkErrorBytes += Buffer.byteLength(
+          `${mapped.target}: ${mapped.error!.code}: ${mapped.error!.message}`,
+          "utf8",
+        );
       } else if (itemReply.status === "ambiguous") {
         const target = itemReply.target || payload.targetRaw;
-        overheadBytes += Buffer.byteLength(`${target}: ambiguous-symbol: ${itemReply.message} ()`, "utf8");
+        nonOkErrorBytes += Buffer.byteLength(`${target}: ambiguous-symbol: ${itemReply.message} ()`, "utf8");
         ambiguousEntries.push({ index: payload.index, targetRaw: payload.targetRaw, itemReply });
       } else {
         const mapped = mapDaemonBodyItem(itemReply, payload.targetRaw);
         slots[payload.index] = mapped;
-        if (mapped.ok) {
-          okCount += 1;
-        } else {
+        if (!mapped.ok) {
           const err = mapped.error ?? { code: "internal", message: "body failed" };
-          overheadBytes += Buffer.byteLength(`${mapped.target}: ${err.code}: ${err.message}`, "utf8");
+          nonOkErrorBytes += Buffer.byteLength(`${mapped.target}: ${err.code}: ${err.message}`, "utf8");
         }
       }
     }
+
+    // Deduplicate per-file `--with-imports` BEFORE sizing ambiguous summaries
+    // so mixed-batch headroom reflects exact post-dedup resolved bytes.
+    const preparedSlots = withImports ? deduplicateBatchBodyImports(slots) : slots;
     if (ambiguousEntries.length > 0) {
-      const maxTotalBytes =
+      const okIndices: number[] = [];
+      for (let i = 0; i < preparedSlots.length; i++) {
+        const slot = preparedSlots[i];
+        if (slot !== undefined && slot.ok && slot.result !== undefined) {
+          okIndices.push(i);
+        }
+      }
+
+      // Simulate `applyBatchBodyBudget`'s `okIndices` admission so mixed batches
+      // reserve exact admitted `ok` bytes (without starving ambiguous summaries
+      // on un-admitted trailing `ok` items, and without over-sizing past real
+      // remaining headroom).
+      const nonOkCount = preparedSlots.length - okIndices.length;
+      let admittedOkBytes = 0;
+      let admittedOkCount = 0;
+      let cappedFirstOk = false;
+      if (budget > 0 && okIndices.length > 0) {
+        const maxChars = budget * 4;
+        const maxFailedShare = Math.floor(maxChars * MIXED_BATCH_FAILED_MAX_FRACTION);
+        const desiredFailedBytes =
+          nonOkCount > 0
+            ? nonOkCount * BATCH_SEPARATOR_BYTES +
+              nonOkErrorBytes +
+              (ambiguousEntries.length > 0 ? MIXED_BATCH_AMBIGUOUS_SUMMARY_MAX_BYTES : 0)
+            : 0;
+        for (const idx of okIndices) {
+          const item = preparedSlots[idx]!;
+          const cost = measureBatchItemBytes(item);
+          const sepCost = admittedOkCount > 0 ? BATCH_SEPARATOR_BYTES : 0;
+          const reserve = admittedOkCount + 1 < preparedSlots.length ? BATCH_FOOTER_RESERVE_BYTES : 0;
+          if (admittedOkBytes + sepCost + cost + reserve <= maxChars) {
+            admittedOkBytes += sepCost + cost;
+            admittedOkCount += 1;
+            continue;
+          }
+          if (admittedOkCount === 0) {
+            cappedFirstOk = true;
+            const simFailedReserve = Math.min(maxFailedShare, desiredFailedBytes);
+            const willOmitAny = okIndices.length > 1 || desiredFailedBytes > maxFailedShare;
+            const okFooterReserve = willOmitAny ? BATCH_FOOTER_RESERVE_BYTES : 0;
+            const availBytes = Math.max(4, maxChars - admittedOkBytes - sepCost - simFailedReserve - okFooterReserve);
+            const availTokens = Math.max(1, Math.floor(availBytes / 4));
+            const res = item.result!;
+            const capped = applyBodyBudget(res, availTokens, {
+              raw,
+              headerPath: displayPath(res.file, workspaceRoot),
+              reexportPath: res.reexportedFrom ? displayPath(res.reexportedFrom.file, workspaceRoot) : undefined,
+              anchorLine: effectiveAnchorLineFor(idx, item),
+              anchorContext: context,
+            });
+            admittedOkBytes += sepCost + measureBatchItemBytes({ ...item, result: capped });
+            admittedOkCount += 1;
+          }
+          break;
+        }
+      } else {
+        admittedOkCount = okIndices.length;
+      }
+
+      const nonOkSepBytes =
+        admittedOkCount > 0
+          ? nonOkCount * BATCH_SEPARATOR_BYTES
+          : Math.max(0, nonOkCount - 1) * BATCH_SEPARATOR_BYTES;
+      const omittedOkFooterBytes =
+        budget > 0 && admittedOkCount < okIndices.length ? BATCH_FOOTER_RESERVE_BYTES : 0;
+      const overheadBytes = admittedOkBytes + nonOkSepBytes + omittedOkFooterBytes + nonOkErrorBytes + 1;
+
+      let maxTotalBytes =
         budget > 0
           ? budget <= DEFAULT_BODY_BUDGET
             ? Math.min(budget * 4, AMBIGUOUS_BATCH_SHELL_SAFE_BYTES)
             : budget * 4
           : undefined;
+      if (budget > 0 && cappedFirstOk && maxTotalBytes !== undefined) {
+        const maxFailedShare = Math.floor(budget * 4 * MIXED_BATCH_FAILED_MAX_FRACTION);
+        maxTotalBytes = Math.min(maxTotalBytes, admittedOkBytes + maxFailedShare + omittedOkFooterBytes + 1);
+      }
       const perItemSummaryMaxBytes = ambiguousSummaryMaxBytes(budget, ambiguousEntries.length, {
-        okCount,
-        totalItems: slots.length,
+        okCount: admittedOkCount,
+        totalItems: preparedSlots.length,
         overheadBytes,
         ...(maxTotalBytes !== undefined ? { maxTotalBytes } : {}),
       });
       for (const entry of ambiguousEntries) {
-        slots[entry.index] = mapDaemonBodyItem(entry.itemReply, entry.targetRaw, perItemSummaryMaxBytes);
+        preparedSlots[entry.index] = mapDaemonBodyItem(entry.itemReply, entry.targetRaw, perItemSummaryMaxBytes);
       }
     }
 
@@ -781,7 +876,7 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
           warningSet.add(w);
         }
       } else {
-        const slot = slots[payload.index];
+        const slot = preparedSlots[payload.index];
         if (slot?.ok && slot.result !== undefined) {
           const pRoot = canonicalRoot(
             projectRootForFile(slot.result.file, slot.result.languageId) ?? workspaceRoot,
@@ -793,7 +888,6 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       }
     }
 
-    const preparedSlots = withImports ? deduplicateBatchBodyImports(slots) : slots;
     const capped = capBatchBodySlots(preparedSlots);
 
     return buildBatchBodyOutcome({

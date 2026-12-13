@@ -55,7 +55,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const ts = require("typescript");
 
-const EXPECTED_VERSION = "0.6.0";
+const EXPECTED_VERSION = "0.7.0";
 const SHELL_CAP_BYTES = 10_240;
 
 const REPO_ROOT = fs.realpathSync(path.resolve(__dirname, ".."));

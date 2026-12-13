@@ -46,10 +46,14 @@ import { shapeWithExtractor } from "./shapeCore";
 import { callersWithExtractor, type CallersOutcomeData, type CallersParams } from "./callersCore";
 import { refsWithExtractor, type RefsExtractor, type RefsOutcomeData, type RefsParams } from "./refsCore";
 import {
+  canonicalCursorKey,
   disambiguateCandidatesByFile,
+  findDocumentSymbolTypeKind,
+  lspTypeKindToOutlineKind,
   resolveCSharpTypeByName,
   resolveGoTypeByName,
   resolveRustTypeByName,
+  type OutlineSymbolKind,
   type WorkspaceSymbolCapable,
 } from "./addressing";
 import { remediateWithExtractor, type RemediateParams, type RemediateReply } from "./remediateCore";
@@ -325,8 +329,100 @@ class StdioHandle implements WarmExtractor {
       customResolve = (name: string) =>
         resolveCSharpTypeByName(this.ex as WorkspaceSymbolCapable, name, params.targetFile, effectiveProjectRoot);
     } else if (this.languageId === "python" && typeof this.ex.resolveTypeCandidatesByName === "function") {
-      customResolve = async (name: string) =>
-        disambiguateCandidatesByFile(await this.ex.resolveTypeCandidatesByName!(name), params.targetFile);
+      customResolve = async (name: string) => {
+        const candidates = await this.ex.resolveTypeCandidatesByName!(name);
+        const first = disambiguateCandidatesByFile(candidates, params.targetFile);
+        if (first.status !== "ambiguous") {
+          return first;
+        }
+        const kindByKey = new Map<string, OutlineSymbolKind>();
+        const candidateKeys = new Set<string>();
+        const byFileAndLine = new Map<string, string[]>();
+        for (const c of candidates) {
+          const key = canonicalCursorKey(c);
+          candidateKeys.add(key);
+          let filePath = c.uri;
+          try {
+            filePath = canonicalRoot(fileURLToPath(c.uri));
+          } catch {
+            // keep raw URI
+          }
+          const flKey = `${filePath}\u0000${c.line}`;
+          const list = byFileAndLine.get(flKey);
+          if (list !== undefined) list.push(key);
+          else byFileAndLine.set(flKey, [key]);
+        }
+        if (typeof this.ex.workspaceSymbols === "function") {
+          try {
+            const raw = await this.ex.workspaceSymbols(name);
+            if (Array.isArray(raw)) {
+              for (const item of raw as Array<{
+                name?: unknown;
+                kind?: unknown;
+                location?: { uri?: unknown; range?: { start?: { line?: unknown; character?: unknown } } };
+              }>) {
+                if (typeof item?.kind !== "number") {
+                  continue;
+                }
+                const outlineKind = lspTypeKindToOutlineKind(item.kind, "python");
+                if (outlineKind === undefined) {
+                  continue;
+                }
+                const uri = item.location?.uri;
+                const line = item.location?.range?.start?.line;
+                const character = item.location?.range?.start?.character;
+                if (typeof uri !== "string" || typeof line !== "number" || typeof character !== "number") {
+                  continue;
+                }
+                const key = canonicalCursorKey({ uri, line, character });
+                if (candidateKeys.has(key) && !kindByKey.has(key)) {
+                  kindByKey.set(key, outlineKind);
+                } else if (item.name === name) {
+                  let filePath = uri;
+                  try {
+                    filePath = canonicalRoot(fileURLToPath(uri));
+                  } catch {
+                    // keep raw URI
+                  }
+                  const keysAtLine = byFileAndLine.get(`${filePath}\u0000${line}`);
+                  if (keysAtLine !== undefined) {
+                    for (const k of keysAtLine) {
+                      if (!kindByKey.has(k)) {
+                        kindByKey.set(k, outlineKind);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          } catch {
+            // fall through to documentSymbols fallback
+          }
+        }
+        if (typeof this.ex.documentSymbols === "function") {
+          const docCache = new Map<string, unknown>();
+          for (const c of candidates) {
+            const key = canonicalCursorKey(c);
+            if (kindByKey.has(key)) {
+              continue;
+            }
+            let rawSyms = docCache.get(c.uri);
+            if (rawSyms === undefined && !docCache.has(c.uri)) {
+              try {
+                rawSyms = await this.ex.documentSymbols(c.uri);
+              } catch {
+                rawSyms = null;
+              }
+              docCache.set(c.uri, rawSyms);
+            }
+            const foundKind = findDocumentSymbolTypeKind(rawSyms, c, name, "python");
+            if (foundKind !== undefined) {
+              kindByKey.set(key, foundKind);
+            }
+          }
+        }
+        return disambiguateCandidatesByFile(candidates, params.targetFile, undefined, kindByKey);
+      };
     }
     let extractorForShape: SurfaceExtractor & { documentSymbols?(uri: string): Promise<unknown> } = this.ex;
     if (this.languageId === "csharp" && onUnopenedWorkspaceUri !== undefined) {
@@ -451,6 +547,8 @@ class StdioHandle implements WarmExtractor {
       typeof raw.request === "function"
         ? {
             documentSymbols: (uri) => this.ex.documentSymbols(uri),
+            ensureOpen: (uri, text) => this.ex.ensureOpen(uri, text),
+            definition: (cursor) => this.ex.definition(cursor),
             isAlive: () => this.ex.isAlive(),
             references: async (cursor, query) => {
               if (this.languageId === "python" && typeof raw.ready === "function") {
@@ -681,7 +779,7 @@ export function projectRootForLanguage(startDir: string, languageId: string): st
   }
 }
 
-const SKIP_DIRS = new Set([
+export const SKIP_DIRS = new Set([
   "node_modules",
   "target",
   ".venv",
@@ -759,7 +857,7 @@ export function languagesAtRoot(repoRoot: string): Array<{ projectRoot: string; 
       if (out.length >= 12) {
         return;
       }
-      if (!entry.isDirectory() || SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) {
+      if (!entry.isDirectory() || SKIP_DIRS.has(entry.name.toLowerCase()) || entry.name.startsWith(".")) {
         continue;
       }
       const child = path.join(dir, entry.name);
@@ -874,7 +972,7 @@ export function discoverWorkspaceLanguages(
       if (byKey.size >= 16) {
         return;
       }
-      if (!entry.isDirectory() || SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) {
+      if (!entry.isDirectory() || SKIP_DIRS.has(entry.name.toLowerCase()) || entry.name.startsWith(".")) {
         continue;
       }
       scanPackageJson(path.join(dir, entry.name), depth + 1);

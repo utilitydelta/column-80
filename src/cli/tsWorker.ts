@@ -24,7 +24,14 @@ import { refsWithExtractor } from "./refsCore";
 import type { RefsExtractor, RefsOutcomeData, RefsParams } from "./refsCore";
 import { DEFAULT_SHAPE_BUDGET, shapeWithExtractor } from "./shapeCore";
 import type { ShapeOutcomeData, ShapeParams } from "./shapeCore";
-import { disambiguateCandidatesByFile, preferWorkspaceTsCandidates } from "./addressing";
+import {
+  canonicalCursorKey,
+  disambiguateCandidatesByFile,
+  findDocumentSymbolTypeKind,
+  lspTypeKindToOutlineKind,
+  preferWorkspaceTsCandidates,
+  type OutlineSymbolKind,
+} from "./addressing";
 import { remediateWithExtractor } from "./remediateCore";
 import type { RemediateParams, RemediateReply } from "./remediateCore";
 import { tsProjectSpecsFor } from "./tsConfigRefs";
@@ -736,6 +743,126 @@ class TsHost {
     return out;
   }
 
+  private async collectShapeCandidateKinds(
+    cursors: readonly SourceCursor[],
+    ownerByCursor: ReadonlyMap<SourceCursor, number>,
+    typeName: string,
+  ): Promise<Map<string, OutlineSymbolKind>> {
+    const kindByKey = new Map<string, OutlineSymbolKind>();
+    const docCache = new Map<string, unknown>();
+    const missing: Array<{ cursor: SourceCursor; key: string; ownerIdx: number }> = [];
+
+    for (const cursor of cursors) {
+      const key = canonicalCursorKey(cursor);
+      if (kindByKey.has(key)) {
+        continue;
+      }
+      const ownerIdx = ownerByCursor.get(cursor) ?? 0;
+      const cacheKey = `${ownerIdx}\u0000${cursor.uri}`;
+      let rawSyms = docCache.get(cacheKey);
+      if (rawSyms === undefined && !docCache.has(cacheKey)) {
+        try {
+          rawSyms = await this.entries[ownerIdx]?.documentSymbols(cursor.uri);
+        } catch {
+          rawSyms = null;
+        }
+        docCache.set(cacheKey, rawSyms);
+      }
+      const foundKind = findDocumentSymbolTypeKind(rawSyms, cursor, typeName, "typescript");
+      if (foundKind !== undefined) {
+        kindByKey.set(key, foundKind);
+      } else {
+        missing.push({ cursor, key, ownerIdx });
+      }
+    }
+
+    if (missing.length > 0) {
+      const navByOwner = new Map<number, readonly TsNavigateToItem[]>();
+      const textCache = new Map<string, string | undefined>();
+      const missingByFileLine = new Map<string, string[]>();
+      const missingKeys = new Set<string>();
+      for (const m of missing) {
+        missingKeys.add(m.key);
+        let filePath = m.cursor.uri;
+        try {
+          filePath = canonicalRoot(fileURLToPath(m.cursor.uri));
+        } catch {
+          // keep raw URI
+        }
+        const flKey = `${filePath}\u0000${m.cursor.line}`;
+        const list = missingByFileLine.get(flKey);
+        if (list !== undefined) list.push(m.key);
+        else missingByFileLine.set(flKey, [m.key]);
+      }
+
+      for (const m of missing) {
+        if (kindByKey.has(m.key)) {
+          continue;
+        }
+        const entry = this.entries[m.ownerIdx];
+        const internal = entry as unknown as InternalTsEntry | undefined;
+        if (internal === undefined || internal.disposed === true || typeof internal.service?.getNavigateToItems !== "function") {
+          continue;
+        }
+        let hits = navByOwner.get(m.ownerIdx);
+        if (hits === undefined) {
+          try {
+            hits = internal.service.getNavigateToItems(typeName, 2048);
+          } catch {
+            hits = [];
+          }
+          navByOwner.set(m.ownerIdx, hits);
+        }
+        for (const hit of hits) {
+          if (typeof hit.name !== "string" || typeof hit.fileName !== "string") {
+            continue;
+          }
+          const lspKind = TS_NAV_TO_LSP_KIND[hit.kind];
+          if (lspKind === undefined) {
+            continue;
+          }
+          const outlineKind = lspTypeKindToOutlineKind(lspKind, "typescript");
+          if (outlineKind === undefined) {
+            continue;
+          }
+          const file = canonicalRoot(hit.fileName);
+          let text = textCache.get(file);
+          if (text === undefined && !textCache.has(file)) {
+            text = internal.fileText?.(file) ?? internal.fileText?.(hit.fileName);
+            if (text === undefined) {
+              try {
+                text = fs.readFileSync(file, "utf8");
+              } catch {
+                text = undefined;
+              }
+            }
+            textCache.set(file, text);
+          }
+          if (text === undefined) {
+            continue;
+          }
+          const start = positionAtOffset(text, hit.textSpan?.start ?? 0);
+          const uri = pathToFileURL(file).href;
+          const hitKey = canonicalCursorKey({ uri, line: start.line, character: start.character });
+          if (missingKeys.has(hitKey) && !kindByKey.has(hitKey)) {
+            kindByKey.set(hitKey, outlineKind);
+          } else if (hit.name === typeName) {
+            const keysAtLine = missingByFileLine.get(`${file}\u0000${start.line}`);
+            if (keysAtLine !== undefined) {
+              for (const k of keysAtLine) {
+                if (!kindByKey.has(k)) {
+                  kindByKey.set(k, outlineKind);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return kindByKey;
+  }
+
   async shape(params: ShapeParams): Promise<ShapeOutcomeData> {
     const effectiveLang = params.languageId ?? "typescript";
     const ownerByCursor = new Map<SourceCursor, number>();
@@ -748,7 +875,11 @@ class TsHost {
       }
     }
     const preferred = preferWorkspaceTsCandidates(allCursors, params.targetFile);
-    const resolved = disambiguateCandidatesByFile(preferred, params.targetFile);
+    let resolved = disambiguateCandidatesByFile(preferred, params.targetFile);
+    if (resolved.status === "ambiguous") {
+      const kindByKey = await this.collectShapeCandidateKinds(preferred, ownerByCursor, params.typeName);
+      resolved = disambiguateCandidatesByFile(preferred, params.targetFile, undefined, kindByKey);
+    }
     if (resolved.status !== "ok") {
       return resolved;
     }

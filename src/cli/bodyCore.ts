@@ -9,13 +9,13 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { fileURLToPath, pathToFileURL } from "url";
 import { criticizeLangFor } from "../core/criticizeLang";
 import { sliceFunction } from "../core/criticizeSlice";
 import type { DefinitionLocation, SourceCursor } from "../core/extraction";
 import { attachRunStart, declarationHeadLine } from "../core/symbols";
 import type { KindScheme } from "../core/tightenRatify";
 import {
+  extractRustImplDiskHeader,
   resolveAnySymbolTarget,
   splitQualifiedCallableSpec,
   type AmbiguousCandidate,
@@ -23,10 +23,34 @@ import {
   type CallableSpec,
   type DocumentSymbolCapable,
   type OutlineSymbolKind,
+  type RelatedImplRef,
 } from "./addressing";
 import { extractFileImports, extractFileImportStatements, type ImportsSlice } from "./importsSlice";
 import { canonicalRoot } from "./paths";
+import {
+  extractRustMacroDeclaredPrimaryName,
+  findRustFnInMacroRulesBody,
+  findRustMacroInvocationAtLine,
+  findRustMacroRulesDefinitions,
+  isRustBraceWrapperMacroAtLine,
+} from "./rustMacros";
+import {
+  MAX_REEXPORT_HOPS,
+  parseRustPublicReexports,
+  resolveRustPublicReexportHop,
+  resolveRustSiblingModuleFiles,
+  type RustPublicReexportEntry,
+  type RustReexportOrigin,
+} from "./rustReexports";
 import { MAX_CONTEXT_LINES, MIN_CONTEXT_LINES, splitNormalizedLines } from "./verbatimWindows";
+
+export {
+  MAX_REEXPORT_HOPS,
+  parseRustPublicReexports,
+  resolveRustSiblingModuleFiles,
+  type RustPublicReexportEntry,
+  type RustReexportOrigin,
+};
 
 export type BodyTruncationCause = "max-lines" | "budget";
 
@@ -47,10 +71,14 @@ export interface BodyVariant {
   body: string;
 }
 
-export interface BodyReexportOrigin {
-  file: string;
-  /** 1-based line in the re-exporting barrel file. */
-  line: number;
+export type BodyReexportOrigin = RustReexportOrigin;
+
+export interface BodyMacroGeneratedOrigin {
+  macroName: string;
+  /** 1-based start line of the declaring macro invocation. */
+  invocationStartLine: number;
+  /** 1-based inclusive end line of the declaring macro invocation. */
+  invocationEndLine: number;
 }
 
 export interface BodyResult {
@@ -78,6 +106,9 @@ export interface BodyResult {
   /** True on subsequent targets from the same canonical file in a batched
    *  `c80 body --with-imports` call whose file imports were already emitted above. */
   importsDeduped?: boolean;
+  /** 1-based requested `:line` when line-centered slicing omitted lines above
+   *  `startLine` to keep the requested line inside the truncated window. */
+  anchoredLine?: number;
   /** Raw disk text (unnumbered) for lines `startLine..endLine`. */
   body: string;
   /** Top-of-file imports slice when `--with-imports` is requested and the file has imports. */
@@ -88,6 +119,11 @@ export interface BodyResult {
   totalVariants?: number;
   /** Populated ONLY when a Rust symbol was resolved through a barrel `pub use` re-export. */
   reexportedFrom?: BodyReexportOrigin;
+  /** Populated ONLY when a Rust `Type::method` was resolved to a same-file
+   *  `macro_rules!` definition generating that method. */
+  macroGenerated?: BodyMacroGeneratedOrigin;
+  /** Same-file Rust `impl` blocks targeting this `struct`/`enum`, when present. */
+  relatedImpls?: RelatedImplRef[];
 }
 
 export interface BodyParams {
@@ -197,6 +233,7 @@ function auditPureLeadingTrivia(
   start0: number,
   head0: number,
   languageId: string,
+  allowAttributeCloseOnHead = false,
 ): number {
   const isRust = languageId === "rust";
   const isCSharp = languageId === "csharp";
@@ -552,27 +589,227 @@ function auditPureLeadingTrivia(
     }
   }
 
-  return blockCommentDepth === 0 &&
+  if (
+    blockCommentDepth === 0 &&
     attrKind === null &&
     rawHashes < 0 &&
     !csVerbatimString &&
     csRawQuotes === 0 &&
     literal === undefined
-    ? head0
-    : start0;
+  ) {
+    return head0;
+  }
+
+  if (allowAttributeCloseOnHead && attrKind !== null && head0 < lines.length) {
+    const headLine = lines[head0] ?? "";
+    let i = 0;
+    while (i < headLine.length) {
+      const ch = headLine[i];
+      if (blockCommentDepth > 0) {
+        if (isRust && ch === "/" && headLine[i + 1] === "*") {
+          blockCommentDepth += 1;
+          i += 2;
+          continue;
+        }
+        if (ch === "*" && headLine[i + 1] === "/") {
+          blockCommentDepth -= 1;
+          i += 2;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (rawHashes >= 0) {
+        if (ch === '"') {
+          let matched = true;
+          for (let h = 1; h <= rawHashes; h++) {
+            if (headLine[i + h] !== "#") {
+              matched = false;
+              break;
+            }
+          }
+          if (matched) {
+            i += rawHashes + 1;
+            rawHashes = -1;
+            continue;
+          }
+        }
+        i += 1;
+        continue;
+      }
+      if (csRawQuotes > 0) {
+        if (ch === '"') {
+          let q = 0;
+          while (i + q < headLine.length && headLine[i + q] === '"') {
+            q += 1;
+          }
+          if (q >= csRawQuotes) {
+            i += csRawQuotes;
+            csRawQuotes = 0;
+            continue;
+          }
+          i += q;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (csVerbatimString) {
+        if (ch === '"') {
+          if (headLine[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          csVerbatimString = false;
+        }
+        i += 1;
+        continue;
+      }
+      if (literal !== undefined) {
+        if (literal.length === 3) {
+          if (ch === "\\") {
+            i += 2;
+            continue;
+          }
+          if (headLine.slice(i, i + 3) === literal) {
+            literal = undefined;
+            i += 3;
+            continue;
+          }
+          i += 1;
+          continue;
+        }
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === literal) {
+          literal = undefined;
+        }
+        i += 1;
+        continue;
+      }
+      if (!isPython && ch === "/" && headLine[i + 1] === "/") {
+        break;
+      }
+      if (isPython && ch === "#") {
+        break;
+      }
+      if (!isPython && ch === "/" && headLine[i + 1] === "*") {
+        blockCommentDepth = 1;
+        i += 2;
+        continue;
+      }
+      if (isRust && (ch === "r" || ch === "b" || ch === "c")) {
+        const prev = i > 0 ? headLine[i - 1] : "";
+        if (!/[A-Za-z0-9_]/.test(prev)) {
+          let rIdx = i;
+          if ((ch === "b" || ch === "c") && headLine[i + 1] === "r") {
+            rIdx = i + 1;
+          }
+          if (headLine[rIdx] === "r") {
+            let k = rIdx + 1;
+            while (k < headLine.length && headLine[k] === "#") {
+              k += 1;
+            }
+            if (headLine[k] === '"') {
+              rawHashes = k - (rIdx + 1);
+              i = k + 1;
+              continue;
+            }
+          }
+        }
+      }
+      if (isCSharp) {
+        if (ch === "@" && headLine[i + 1] === '"') {
+          csVerbatimString = true;
+          i += 2;
+          continue;
+        }
+        if (
+          ((ch === "$" && headLine[i + 1] === "@") || (ch === "@" && headLine[i + 1] === "$")) &&
+          headLine[i + 2] === '"'
+        ) {
+          csVerbatimString = true;
+          i += 3;
+          continue;
+        }
+        if (ch === '"' && headLine[i + 1] === '"' && headLine[i + 2] === '"') {
+          let q = 3;
+          while (i + q < headLine.length && headLine[i + q] === '"') {
+            q += 1;
+          }
+          csRawQuotes = q;
+          i += q;
+          continue;
+        }
+      }
+      if (isPython && (headLine.slice(i, i + 3) === '"""' || headLine.slice(i, i + 3) === "'''")) {
+        literal = headLine.slice(i, i + 3);
+        i += 3;
+        continue;
+      }
+      if (ch === '"') {
+        literal = '"';
+        i += 1;
+        continue;
+      }
+      if (ch === "`" && isTsLikeBodyLanguage(languageId)) {
+        literal = "`";
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        if (isRust) {
+          const m = RUST_CHAR_LITERAL_RE.exec(headLine.slice(i, i + 16));
+          if (m !== null) {
+            i += m[0].length;
+            continue;
+          }
+        } else {
+          literal = "'";
+          i += 1;
+          continue;
+        }
+      }
+      if (attrKind === "bracket") {
+        if (ch === "[") {
+          attrDepth += 1;
+        } else if (ch === "]") {
+          attrDepth -= 1;
+          if (attrDepth <= 0) {
+            return head0;
+          }
+        }
+      } else {
+        if (ch === "(" || ch === "[" || ch === "{") {
+          attrDepth += 1;
+        } else if (ch === ")" || ch === "]" || ch === "}") {
+          attrDepth -= 1;
+          if (attrDepth <= 0) {
+            return head0;
+          }
+        }
+      }
+      i += 1;
+    }
+  }
+
+  return start0;
 }
 
 /** Return the earliest 0-based line in `[candidateStart0, head0]` whose entire
  *  suffix up to `head0 - 1` is pure leading trivia (never sibling code). */
-function findStrictLeadingTriviaStart(
+export function findStrictLeadingTriviaStart(
   lines: readonly string[],
   candidateStart0: number,
   head0: number,
   languageId: string,
+  allowAttributeCloseOnHead = false,
 ): number {
   let start = Math.max(0, Math.min(candidateStart0, head0));
   while (start < head0) {
-    const badLine = auditPureLeadingTrivia(lines, start, head0, languageId);
+    const badLine = auditPureLeadingTrivia(lines, start, head0, languageId, allowAttributeCloseOnHead);
     if (badLine === head0) {
       return start;
     }
@@ -589,6 +826,7 @@ export interface SymbolBodySlice {
   defLine: number;
   totalSymbolLines: number;
   truncated: boolean;
+  anchoredLine?: number;
   body: string;
 }
 
@@ -609,6 +847,7 @@ export function computeSymbolBodySpan(
     noDoc: boolean;
     maxLines: number;
     context?: number;
+    anchorLine?: number;
   },
 ): SymbolBodySlice {
   const totalFileLines = lines.length;
@@ -620,11 +859,13 @@ export function computeSymbolBodySpan(
   const getLine = (idx: number): string => (idx >= 0 && idx < lines.length ? lines[idx] : "");
   const lineComments = opts.languageId === "python" ? ["#"] : [];
   const head0 = declarationHeadLine(getLine, Math.min(rangeStart0, defLine0), defLine0, lineComments);
+  const allowAttrCloseOnHead = opts.languageId !== "python";
   let withDocStart0 = findStrictLeadingTriviaStart(
     lines,
     attachRunStart(getLine, head0, lineComments),
     head0,
     opts.languageId,
+    allowAttrCloseOnHead,
   );
   let fullEnd0 = rangeEnd0;
 
@@ -641,7 +882,13 @@ export function computeSymbolBodySpan(
       if (fn !== undefined) {
         const slicedStart0 = Math.max(0, fn.startLine - 1);
         const slicedEnd0 = Math.min(maxIdx, slicedStart0 + fn.lines.length - 1);
-        const strictSlicedStart0 = findStrictLeadingTriviaStart(lines, slicedStart0, head0, opts.languageId);
+        const strictSlicedStart0 = findStrictLeadingTriviaStart(
+          lines,
+          slicedStart0,
+          head0,
+          opts.languageId,
+          allowAttrCloseOnHead,
+        );
         if (
           opts.languageId !== "python" &&
           strictSlicedStart0 < withDocStart0 &&
@@ -668,6 +915,51 @@ export function computeSymbolBodySpan(
   const baseEndLine = truncated ? baseStartLine + maxLines - 1 : fullEndLine;
   const context =
     opts.context !== undefined && Number.isInteger(opts.context) && opts.context > 0 ? opts.context : 0;
+  const anchorLine =
+    opts.anchorLine !== undefined && Number.isInteger(opts.anchorLine) ? opts.anchorLine : undefined;
+
+  // Line-centered `--max-lines` slicing for `<file>:<line>` when top-down
+  // truncation would drop `anchorLine`.
+  if (
+    truncated &&
+    anchorLine !== undefined &&
+    anchorLine >= baseStartLine &&
+    anchorLine <= fullEndLine &&
+    anchorLine > baseEndLine
+  ) {
+    const winLen = maxLines;
+    let before: number;
+    if (context > 0) {
+      before =
+        2 * context + 1 <= winLen
+          ? Math.max(context, Math.min(winLen - 1 - context, Math.floor((winLen - 1) * 0.4)))
+          : Math.floor((winLen - 1) / 2);
+    } else {
+      before = Math.floor((winLen - 1) * 0.4);
+    }
+    let sliceStart = anchorLine - before;
+    let sliceEnd = sliceStart + winLen - 1;
+    if (sliceEnd > fullEndLine) {
+      sliceEnd = fullEndLine;
+      sliceStart = Math.max(baseStartLine, sliceEnd - winLen + 1);
+    }
+    if (sliceStart < baseStartLine) {
+      sliceStart = baseStartLine;
+      sliceEnd = Math.min(fullEndLine, sliceStart + winLen - 1);
+    }
+    const body = lines.slice(sliceStart - 1, sliceEnd).join("\n");
+    const anchored = sliceStart > baseStartLine ? anchorLine : undefined;
+    return {
+      startLine: sliceStart,
+      endLine: sliceEnd,
+      ...(context > 0 ? { symbolStartLine: sliceStart, symbolEndLine: sliceEnd } : {}),
+      defLine: defLine0 + 1,
+      totalSymbolLines,
+      truncated: true,
+      ...(anchored !== undefined ? { anchoredLine: anchored } : {}),
+      body,
+    };
+  }
 
   if (context > 0 && totalFileLines > 0) {
     const startLine = Math.max(1, baseStartLine - context);
@@ -1216,7 +1508,7 @@ export function extractRustLeadingCfgAttributes(
 }
 
 interface ScannedRustBlock {
-  kind: "impl" | "module";
+  kind: "impl" | "module" | "macro";
   header: string;
   depth: number;
   openLine0: number;
@@ -1307,9 +1599,82 @@ function normalizeRustContainerHeader(kind: "impl" | "module", raw: string): str
   return normalized.length > 0 ? `impl ${normalized}` : "impl";
 }
 
-/** Brace-balanced scanner returning all enclosing `impl ... { ... }` and
- *  `mod ... { ... }` blocks (with their headers and `#[cfg(...)]` attributes)
- *  active at `(targetLine0, targetCol0?)`. */
+/** Match a Rust brace-delimited macro invocation head `[::]<ident>(::<ident>)*! {`
+ *  starting at `startIdx` (excluding `macro_rules!`). Returns the index of `{`
+ *  when matched, or `undefined` otherwise. */
+function matchRustBraceMacroHead(text: string, startIdx: number): number | undefined {
+  const skipTrivia = (pos: number): number => {
+    let p = pos;
+    while (p < text.length) {
+      const ch = text[p];
+      if (/\s/.test(ch)) {
+        p += 1;
+        continue;
+      }
+      if (ch === "/" && text[p + 1] === "/") {
+        const nl = text.indexOf("\n", p + 2);
+        if (nl < 0) {
+          return text.length;
+        }
+        p = nl + 1;
+        continue;
+      }
+      if (ch === "/" && text[p + 1] === "*") {
+        p = skipRustBlockComment(text, p);
+        continue;
+      }
+      break;
+    }
+    return p;
+  };
+
+  const readSeg = (pos: number): { seg: string; end: number } | undefined => {
+    if (pos >= text.length || !/[A-Za-z_]/.test(text[pos])) {
+      return undefined;
+    }
+    let end = pos + 1;
+    while (end < text.length && /[A-Za-z0-9_]/.test(text[end])) {
+      end += 1;
+    }
+    return { seg: text.slice(pos, end), end };
+  };
+
+  let p = startIdx;
+  if (text[p] === ":" && text[p + 1] === ":") {
+    p = skipTrivia(p + 2);
+  }
+  const first = readSeg(p);
+  if (first === undefined) {
+    return undefined;
+  }
+  let segCount = 1;
+  let lastSeg = first.seg;
+  p = skipTrivia(first.end);
+
+  while (p + 1 < text.length && text[p] === ":" && text[p + 1] === ":") {
+    p = skipTrivia(p + 2);
+    const next = readSeg(p);
+    if (next === undefined) {
+      return undefined;
+    }
+    segCount += 1;
+    lastSeg = next.seg;
+    p = skipTrivia(next.end);
+  }
+
+  if (segCount === 1 && lastSeg === "macro_rules") {
+    return undefined;
+  }
+  if (p >= text.length || text[p] !== "!") {
+    return undefined;
+  }
+  p = skipTrivia(p + 1);
+  return p < text.length && text[p] === "{" ? p : undefined;
+}
+
+/** Brace-balanced scanner returning all enclosing `impl ... { ... }`,
+ *  `mod ... { ... }`, and brace-delimited wrapper-macro blocks (with their
+ *  headers and `#[cfg(...)]` attributes) active at `(targetLine0, targetCol0?)`. */
 function findEnclosingRustBlocks(
   lines: readonly string[],
   targetLine0: number,
@@ -1326,7 +1691,7 @@ function findEnclosingRustBlocks(
   const pendingCfgsByDepth = new Map<number, string[]>();
   const atItemStartByDepth = new Map<number, boolean>();
   let allowPubVis = false;
-  let awaitingBlock: { kind: "impl" | "module"; depth: number; cfgs: string[]; headerStart: number } | undefined;
+  let awaitingBlock: { kind: "impl" | "module" | "macro"; depth: number; cfgs: string[]; headerStart: number } | undefined;
   const activeBlocks: ScannedRustBlock[] = [];
 
   const isAtItemStart = (): boolean => atItemStartByDepth.get(braceDepth) ?? true;
@@ -1447,6 +1812,28 @@ function findEnclosingRustBlocks(
       i = end;
       continue;
     }
+    if (
+      awaitingBlock === undefined &&
+      isAtItemStart() &&
+      ((ch === ":" && text[i + 1] === ":") || /[A-Za-z_]/.test(ch))
+    ) {
+      const macroBraceIdx = matchRustBraceMacroHead(text, i);
+      if (macroBraceIdx !== undefined) {
+        allowPubVis = false;
+        const pending = pendingCfgsByDepth.get(braceDepth) ?? [];
+        pendingCfgsByDepth.delete(braceDepth);
+        awaitingBlock = {
+          kind: "macro",
+          depth: braceDepth,
+          cfgs: pending,
+          headerStart: i,
+        };
+        atItemStartByDepth.set(braceDepth, false);
+        advancePos(i, macroBraceIdx);
+        i = macroBraceIdx;
+        continue;
+      }
+    }
     if (/[A-Za-z_]/.test(ch)) {
       let j = i + 1;
       while (j < text.length && /[A-Za-z0-9_]/.test(text[j])) {
@@ -1566,23 +1953,30 @@ export function findEnclosingRustBlockCfgs(
   return findEnclosingRustBlocks(lines, targetLine0, targetCol0).flatMap((b) => b.cfgs);
 }
 
-function resolveRustCfgVariants(
+function collectRustCfgVariantArms(
   lines: readonly string[],
-  canonFile: string,
   resolvedTargets: readonly AmbiguousResolvedTarget[],
-  noDoc: boolean,
-  maxLines: number,
-  context: number,
-  imports: ImportsSlice | undefined,
-): BodyResult | undefined {
+): Array<{ target: AmbiguousResolvedTarget["target"]; cfgs: string[] }> | undefined {
   if (resolvedTargets.length < 2) {
     return undefined;
   }
   const sharedSymbol = resolvedTargets[0].target.symbol;
   const sharedKind = resolvedTargets[0].target.kind;
+  const implIdentityFor = (entry: AmbiguousResolvedTarget): string => {
+    const diskHeader = extractRustImplDiskHeader(
+      lines,
+      entry.target.defLine - 1,
+      entry.target.rangeStartLine - 1,
+      entry.target.rangeEndLine - 1,
+    );
+    return normalizeRustContainerHeader("impl", diskHeader ?? entry.target.symbol);
+  };
+  const sharedImplIdentity = sharedKind === "impl" ? implIdentityFor(resolvedTargets[0]) : undefined;
   if (
-    !resolvedTargets.every(
-      (entry) => entry.target.symbol === sharedSymbol && entry.target.kind === sharedKind,
+    !resolvedTargets.every((entry) =>
+      sharedKind === "impl"
+        ? entry.target.kind === "impl" && implIdentityFor(entry) === sharedImplIdentity
+        : entry.target.symbol === sharedSymbol && entry.target.kind === sharedKind,
     )
   ) {
     return undefined;
@@ -1590,11 +1984,15 @@ function resolveRustCfgVariants(
 
   let sharedLspIdentity: string | undefined;
   let sharedSourceIdentity: string | undefined;
-  const built: Array<{ kind: OutlineSymbolKind; variant: BodyVariant }> = [];
+  const arms: Array<{ target: AmbiguousResolvedTarget["target"]; cfgs: string[] }> = [];
   for (const entry of resolvedTargets) {
     const target = entry.target;
     const lspBlocks = entry.enclosingRustBlocks ?? [];
     const sourceBlocks = findEnclosingRustBlocks(lines, target.defLine - 1, target.cursor.character);
+    const sourceContainerBlocks = sourceBlocks.filter(
+      (blk): blk is ScannedRustBlock & { kind: "impl" | "module" } => blk.kind !== "macro",
+    );
+    const macroCfgs = sourceBlocks.filter((blk) => blk.kind === "macro").flatMap((blk) => blk.cfgs);
 
     // Every candidate must belong to the exact same canonical enclosing Rust
     // container/trait chain so distinct trait impls (`Display` vs `Debug`,
@@ -1602,7 +2000,7 @@ function resolveRustCfgVariants(
     const lspIdentity = lspBlocks
       .map((blk) => normalizeRustContainerHeader(blk.kind, blk.rawName ?? ""))
       .join("\u0000");
-    const sourceIdentity = sourceBlocks
+    const sourceIdentity = sourceContainerBlocks
       .map((blk) => normalizeRustContainerHeader(blk.kind, blk.header))
       .join("\u0000");
     if (sharedLspIdentity === undefined) {
@@ -1612,24 +2010,25 @@ function resolveRustCfgVariants(
       return undefined;
     }
 
-    const sourceCfgs = sourceBlocks.flatMap((b) => b.cfgs);
-    let enclosingCfgs: string[];
-    if (sourceBlocks.length >= lspBlocks.length && sourceBlocks.length > 0) {
+    const sourceContainerCfgs = sourceContainerBlocks.flatMap((b) => b.cfgs);
+    let containerCfgs: string[];
+    if (sourceContainerBlocks.length >= lspBlocks.length && sourceContainerBlocks.length > 0) {
       // Source-scanned blocks preserve exact column boundaries for same-line
       // nested containers (`mod m { #[cfg(...)] impl Foo { ... } }`), where
       // line-based attribute lookback on `lspBlocks` would re-read outer cfgs.
-      enclosingCfgs = sourceCfgs;
+      containerCfgs = sourceContainerCfgs;
     } else if (lspBlocks.length > 0) {
-      enclosingCfgs = [];
+      containerCfgs = [];
       for (const blk of lspBlocks) {
-        enclosingCfgs.push(...extractRustLeadingCfgAttributes(lines, blk.defLine0, blk.effStartLine0));
+        containerCfgs.push(...extractRustLeadingCfgAttributes(lines, blk.defLine0, blk.effStartLine0));
       }
-      if (enclosingCfgs.length === 0) {
-        enclosingCfgs = sourceCfgs;
+      if (containerCfgs.length === 0) {
+        containerCfgs = sourceContainerCfgs;
       }
     } else {
-      enclosingCfgs = sourceCfgs;
+      containerCfgs = sourceContainerCfgs;
     }
+    const enclosingCfgs = [...new Set([...containerCfgs, ...macroCfgs])];
 
     const defLine0 = target.defLine - 1;
     const innermost = sourceBlocks.length > 0 ? sourceBlocks[sourceBlocks.length - 1] : undefined;
@@ -1641,11 +2040,41 @@ function resolveRustCfgVariants(
             0,
           )
         : extractRustLeadingCfgAttributes(lines, defLine0, target.rangeStartLine - 1);
-    const cfgs = [...enclosingCfgs, ...ownCfgs];
+    const cfgs = [...new Set([...enclosingCfgs, ...ownCfgs])];
     if (cfgs.length === 0) {
       return undefined;
     }
+    arms.push({ target, cfgs });
+  }
+  return arms;
+}
 
+/** Return `true` when `resolvedTargets` in a single Rust file are valid
+ *  `#[cfg(...)]`-gated variants of the same symbol or normalized `impl` block
+ *  that `bodyWithExtractor` merges into `variants[]`. */
+export function canMergeRustCfgTargets(
+  lines: readonly string[],
+  resolvedTargets: readonly AmbiguousResolvedTarget[],
+): boolean {
+  return collectRustCfgVariantArms(lines, resolvedTargets) !== undefined;
+}
+
+function resolveRustCfgVariants(
+  lines: readonly string[],
+  canonFile: string,
+  resolvedTargets: readonly AmbiguousResolvedTarget[],
+  noDoc: boolean,
+  maxLines: number,
+  context: number,
+  imports: ImportsSlice | undefined,
+): BodyResult | undefined {
+  const arms = collectRustCfgVariantArms(lines, resolvedTargets);
+  if (arms === undefined) {
+    return undefined;
+  }
+  const sharedSymbol = resolvedTargets[0].target.symbol;
+  const built: Array<{ kind: OutlineSymbolKind; variant: BodyVariant }> = [];
+  for (const { target, cfgs } of arms) {
     const sliced = computeSymbolBodySpan(lines, {
       symbol: target.symbol,
       defLine: target.defLine,
@@ -1668,6 +2097,7 @@ function resolveRustCfgVariants(
         defLine: sliced.defLine,
         totalSymbolLines: sliced.totalSymbolLines,
         truncated: sliced.truncated,
+        ...(sliced.truncated ? { truncatedBy: "max-lines" as const } : {}),
         body: sliced.body,
       },
     });
@@ -1681,6 +2111,7 @@ function resolveRustCfgVariants(
   );
   const variants = built.map((b) => b.variant);
   const first = variants[0];
+  const anyTruncated = variants.some((v) => v.truncated);
   return {
     symbol: sharedSymbol,
     kind: built[0].kind,
@@ -1692,7 +2123,8 @@ function resolveRustCfgVariants(
     ...(first.symbolEndLine !== undefined ? { symbolEndLine: first.symbolEndLine } : {}),
     defLine: first.defLine,
     totalSymbolLines: variants.reduce((sum, v) => sum + v.totalSymbolLines, 0),
-    truncated: variants.some((v) => v.truncated),
+    truncated: anyTruncated,
+    ...(anyTruncated ? { truncatedBy: "max-lines" as const } : {}),
     body: first.body,
     ...(imports !== undefined ? { imports } : {}),
     variants,
@@ -1700,23 +2132,8 @@ function resolveRustCfgVariants(
 }
 
 // ---------------------------------------------------------------------------
-// Rust `pub use` re-export parsing & macro-declared symbol fallback
+// Rust macro-declared symbol fallback (`pub use` parsing lives in rustReexports.ts)
 // ---------------------------------------------------------------------------
-
-export interface RustPublicReexportEntry {
-  /** Publicly exported symbol name (alias if `as Alias`, else leaf ident). */
-  exportedName: string;
-  /** Original symbol name in the target module (before any `as Alias`). */
-  origName: string;
-  /** Full path segments including `origName`, e.g. `["crate", "inner", "Engine"]`. */
-  pathSegments: string[];
-  /** 0-based line where `pub ... use` starts. */
-  stmtStartLine0: number;
-  /** 0-based line of the `origName` identifier token inside the `pub use` statement. */
-  tokenLine0: number;
-  /** 0-based UTF-16 column of the `origName` identifier token. */
-  tokenChar0: number;
-}
 
 export interface RustMacroDeclaredSpan {
   macroName: string;
@@ -1794,378 +2211,6 @@ function readRustBodyIdent(text: string, pos: number): { ident: string; start: n
     end += 1;
   }
   return { ident: text.slice(i, end), start: i, end };
-}
-
-function scanRustBodyUseSemi(text: string, start: number): number {
-  let braceDepth = 0;
-  let i = start;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === "/" && text[i + 1] === "/") {
-      const nl = text.indexOf("\n", i + 2);
-      i = nl < 0 ? text.length : nl + 1;
-      continue;
-    }
-    if (ch === "/" && text[i + 1] === "*") {
-      i = skipRustBlockComment(text, i);
-      continue;
-    }
-    if (ch === "r" || ch === "b" || ch === "c") {
-      const end = skipRustRawString(text, i);
-      if (end >= 0) {
-        i = end;
-        continue;
-      }
-    }
-    if (ch === '"') {
-      i = skipRustString(text, i);
-      continue;
-    }
-    if (ch === "'") {
-      const m = RUST_CHAR_LITERAL_RE.exec(text.slice(i, i + 16));
-      if (m !== null) {
-        i += m[0].length;
-        continue;
-      }
-    }
-    if (ch === "{") {
-      braceDepth += 1;
-    } else if (ch === "}") {
-      if (braceDepth === 0) {
-        return -1;
-      }
-      braceDepth -= 1;
-    } else if (ch === ";" && braceDepth === 0) {
-      return i;
-    }
-    i += 1;
-  }
-  return -1;
-}
-
-function parseRustUseTreeEntries(
-  text: string,
-  startPos: number,
-  endPos: number,
-  prefix: readonly string[],
-  stmtStartLine0: number,
-  lineStarts: readonly number[],
-  out: RustPublicReexportEntry[],
-): number {
-  let pos = skipRustBodyTrivia(text, startPos);
-  if (pos >= endPos) {
-    return pos;
-  }
-  if (text[pos] === ":" && text[pos + 1] === ":") {
-    pos = skipRustBodyTrivia(text, pos + 2);
-  }
-  if (text[pos] === "*") {
-    return pos + 1;
-  }
-  if (text[pos] === "{") {
-    pos += 1;
-    while (pos < endPos) {
-      pos = skipRustBodyTrivia(text, pos);
-      if (pos >= endPos || text[pos] === "}") {
-        return pos < endPos ? pos + 1 : endPos;
-      }
-      pos = parseRustUseTreeEntries(text, pos, endPos, prefix, stmtStartLine0, lineStarts, out);
-      pos = skipRustBodyTrivia(text, pos);
-      if (text[pos] === ",") {
-        pos += 1;
-      } else if (text[pos] === "}") {
-        return pos + 1;
-      } else {
-        break;
-      }
-    }
-    return pos;
-  }
-
-  const segs: Array<{ ident: string; start: number }> = [];
-  while (pos < endPos) {
-    pos = skipRustBodyTrivia(text, pos);
-    const id = readRustBodyIdent(text, pos);
-    if (id === undefined) {
-      break;
-    }
-    segs.push({ ident: id.ident, start: id.start });
-    pos = skipRustBodyTrivia(text, id.end);
-    if (text[pos] === ":" && text[pos + 1] === ":") {
-      pos = skipRustBodyTrivia(text, pos + 2);
-      if (text[pos] === "{" || text[pos] === "*") {
-        const nextPrefix = [...prefix, ...segs.map((s) => s.ident)];
-        return parseRustUseTreeEntries(text, pos, endPos, nextPrefix, stmtStartLine0, lineStarts, out);
-      }
-      continue;
-    }
-    break;
-  }
-
-  if (segs.length === 0) {
-    return pos;
-  }
-
-  const lastSeg = segs[segs.length - 1];
-  let origName = lastSeg.ident;
-  let tokenOffset = lastSeg.start;
-  let fullPath = [...prefix, ...segs.map((s) => s.ident)];
-  if (origName === "self") {
-    if (fullPath.length < 2) {
-      return pos;
-    }
-    fullPath = fullPath.slice(0, -1);
-    origName = fullPath[fullPath.length - 1];
-    tokenOffset = segs.length >= 2 ? segs[segs.length - 2].start : lastSeg.start;
-  }
-
-  let exportedName = origName;
-  const maybeAs = readRustBodyIdent(text, pos);
-  if (maybeAs !== undefined && maybeAs.ident === "as") {
-    const afterAs = skipRustBodyTrivia(text, maybeAs.end);
-    const alias = readRustBodyIdent(text, afterAs);
-    if (alias !== undefined) {
-      pos = alias.end;
-      if (alias.ident === "_") {
-        return pos;
-      }
-      exportedName = alias.ident;
-    }
-  }
-
-  const tokenLine0 = bodyLineIndexAt(lineStarts, tokenOffset);
-  const tokenChar0 = tokenOffset - lineStarts[tokenLine0];
-  out.push({
-    exportedName,
-    origName,
-    pathSegments: fullPath,
-    stmtStartLine0,
-    tokenLine0,
-    tokenChar0,
-  });
-  return pos;
-}
-
-/** Parse top-level Rust public re-exports (`pub use`, `pub(crate) use`,
- *  `pub(super) use`, `pub(in ...) use`, including grouped/nested trees and
- *  `as Alias`), strictly ignoring private `use` statements. */
-export function parseRustPublicReexports(rawText: string): RustPublicReexportEntry[] {
-  const lines = splitNormalizedLines(rawText);
-  if (lines.length === 0) {
-    return [];
-  }
-  const text = lines.join("\n");
-  const lineStarts = buildBodyLineStarts(lines);
-  const out: RustPublicReexportEntry[] = [];
-  let braceDepth = 0;
-  let atItemStart = true;
-  let i = 0;
-
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") {
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && text[i + 1] === "/") {
-      const nl = text.indexOf("\n", i + 2);
-      i = nl < 0 ? text.length : nl + 1;
-      continue;
-    }
-    if (ch === "/" && text[i + 1] === "*") {
-      i = skipRustBlockComment(text, i);
-      continue;
-    }
-    if (ch === "r" || ch === "b" || ch === "c") {
-      const end = skipRustRawString(text, i);
-      if (end >= 0) {
-        if (braceDepth === 0) atItemStart = false;
-        i = end;
-        continue;
-      }
-    }
-    if (ch === '"') {
-      if (braceDepth === 0) atItemStart = false;
-      i = skipRustString(text, i);
-      continue;
-    }
-    if (ch === "'") {
-      const m = RUST_CHAR_LITERAL_RE.exec(text.slice(i, i + 16));
-      if (m !== null) {
-        if (braceDepth === 0) atItemStart = false;
-        i += m[0].length;
-        continue;
-      }
-    }
-    if (ch === "#") {
-      const outerEnd = skipRustOuterAttribute(text, i);
-      if (outerEnd > i) {
-        i = outerEnd;
-        continue;
-      }
-      const innerEnd = skipRustInnerAttribute(text, i);
-      if (innerEnd > i) {
-        i = innerEnd;
-        continue;
-      }
-    }
-    if (ch === "{") {
-      braceDepth += 1;
-      atItemStart = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "}") {
-      braceDepth = Math.max(0, braceDepth - 1);
-      if (braceDepth === 0) atItemStart = true;
-      i += 1;
-      continue;
-    }
-    if (ch === ";") {
-      if (braceDepth === 0) atItemStart = true;
-      i += 1;
-      continue;
-    }
-    const id = readRustBodyIdent(text, i);
-    if (id !== undefined) {
-      if (braceDepth === 0 && atItemStart && id.ident === "pub") {
-        let cur = skipRustBodyTrivia(text, id.end);
-        if (text[cur] === "(") {
-          const visEnd = skipRustDelimited(text, cur, "(", ")");
-          cur = skipRustBodyTrivia(text, visEnd);
-        }
-        const nextTok = readRustBodyIdent(text, cur);
-        if (nextTok !== undefined && nextTok.ident === "use") {
-          const semi = scanRustBodyUseSemi(text, nextTok.end);
-          if (semi >= 0) {
-            const stmtStartLine0 = bodyLineIndexAt(lineStarts, i);
-            parseRustUseTreeEntries(text, nextTok.end, semi, [], stmtStartLine0, lineStarts, out);
-            i = semi + 1;
-            atItemStart = true;
-            continue;
-          }
-        }
-      }
-      if (braceDepth === 0) atItemStart = false;
-      i = id.end;
-      continue;
-    }
-    if (braceDepth === 0) atItemStart = false;
-    i += 1;
-  }
-
-  return out;
-}
-
-function findNearestRustCrateRoot(filePath: string): string | undefined {
-  let dir = path.dirname(canonicalRoot(filePath));
-  for (;;) {
-    if (fs.existsSync(path.join(dir, "Cargo.toml"))) {
-      return dir;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      return undefined;
-    }
-    dir = parent;
-  }
-}
-
-function isFileInsideDir(candidateFile: string, dir: string): boolean {
-  const rel = path.relative(dir, candidateFile);
-  return rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
-/** Resolve same-crate sibling `.rs` candidate files for a Rust `pub use` path
- *  as a fallback when `definition()` is absent or points back to the barrel. */
-function resolveRustSiblingModuleFiles(
-  barrelFile: string,
-  pathSegments: readonly string[],
-  opts?: { treatLeafAsModule?: boolean },
-): string[] {
-  const treatLeafAsModule = opts?.treatLeafAsModule === true;
-  if (pathSegments.length < (treatLeafAsModule ? 1 : 2)) {
-    return [];
-  }
-  const crateRoot = findNearestRustCrateRoot(barrelFile);
-  if (crateRoot === undefined) {
-    return [];
-  }
-  const srcRoot = path.join(crateRoot, "src");
-  const baseName = path.basename(barrelFile);
-  const barrelDir = path.dirname(barrelFile);
-  const moduleDir =
-    baseName === "mod.rs" || baseName === "lib.rs" || baseName === "main.rs"
-      ? barrelDir
-      : path.join(barrelDir, path.basename(barrelFile, ".rs"));
-
-  const modSegs = treatLeafAsModule ? [...pathSegments] : pathSegments.slice(0, -1);
-  const rootsAndRels: Array<{ base: string; segs: string[] }> = [];
-  if (modSegs[0] === "crate") {
-    rootsAndRels.push({ base: srcRoot, segs: modSegs.slice(1) });
-  } else if (modSegs[0] === "self") {
-    rootsAndRels.push({ base: moduleDir, segs: modSegs.slice(1) });
-  } else if (modSegs[0] === "super") {
-    // Start at `moduleDir` (not `barrelDir`) so `super::` in a non-`mod.rs`
-    // submodule such as `src/shard/barrel.rs` climbs once to `src/shard/`.
-    let cur = moduleDir;
-    let idx = 0;
-    while (idx < modSegs.length && modSegs[idx] === "super") {
-      const parent = path.dirname(cur);
-      if (parent === cur) {
-        break;
-      }
-      cur = parent;
-      idx += 1;
-    }
-    rootsAndRels.push({ base: cur, segs: modSegs.slice(idx) });
-  } else {
-    rootsAndRels.push({ base: moduleDir, segs: [...modSegs] });
-    if (moduleDir !== srcRoot) {
-      rootsAndRels.push({ base: srcRoot, segs: [...modSegs] });
-    }
-  }
-
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const tryPush = (candidate: string): void => {
-    try {
-      if (!fs.statSync(candidate).isFile()) {
-        return;
-      }
-      const canon = canonicalRoot(candidate);
-      if (canon === barrelFile || !isFileInsideDir(canon, crateRoot) || seen.has(canon)) {
-        return;
-      }
-      seen.add(canon);
-      out.push(canon);
-    } catch {
-      // missing candidate
-    }
-  };
-
-  for (const { base, segs } of rootsAndRels) {
-    if (segs.length === 0) {
-      // Include `${base}.rs` for Rust 2018+ parent modules (`src/shard.rs`).
-      tryPush(`${base}.rs`);
-      tryPush(path.join(base, "lib.rs"));
-      tryPush(path.join(base, "main.rs"));
-      tryPush(path.join(base, "mod.rs"));
-      continue;
-    }
-    if (segs.some((s) => s.length === 0 || s === "." || s === ".." || s.includes("/") || s.includes("\\"))) {
-      continue;
-    }
-    const target = path.join(base, ...segs);
-    tryPush(`${target}.rs`);
-    tryPush(path.join(target, "mod.rs"));
-    if (!treatLeafAsModule && segs.length >= 2) {
-      const parentTarget = path.join(base, ...segs.slice(0, -1));
-      tryPush(`${parentTarget}.rs`);
-      tryPush(path.join(parentTarget, "mod.rs"));
-    }
-  }
-  return out;
 }
 
 function escapeRegExpBody(text: string): string {
@@ -2434,6 +2479,16 @@ export interface ApplyBodyBudgetOptions {
   headerPath?: string;
   /** Display path for `reexportedFrom.file` (defaults to `path.basename(reexportedFrom.file)`). */
   reexportPath?: string;
+  /** Optional 1-based requested `:line` for line-centered budget slicing. */
+  anchorLine?: number;
+  /** Optional `--context` radius to prioritize around `anchorLine` when budget-centering. */
+  anchorContext?: number;
+}
+
+/** 1-line preamble emitted above numbered/raw code lines when line-centered
+ *  slicing omitted lines above `startLine` to center on `anchoredLine`. */
+export function formatCenteredPreamble(anchoredLine: number, defLine: number): string {
+  return `... (lines omitted above; centered on L${anchoredLine}, defined at L${defLine})`;
 }
 
 function relativeDisplayPath(absPath: string, workspaceRoot?: string): string {
@@ -2527,6 +2582,79 @@ function sliceLinesToMaxBytes(
     body: kept.join("\n"),
     endLine: startLine + Math.max(0, kept.length - 1),
     usedBytes: used,
+  };
+}
+
+function sliceLinesCenteredToMaxBytes(
+  srcLines: readonly string[],
+  startLine: number,
+  anchorLine: number,
+  maxBytes: number,
+  raw: boolean,
+  anchorContext = 0,
+): { startLine: number; body: string; endLine: number; usedBytes: number } {
+  const fullEndLine = startLine + Math.max(0, srcLines.length - 1);
+  const width = String(fullEndLine).length;
+  const anchorIdx = Math.max(0, Math.min(srcLines.length - 1, anchorLine - startLine));
+  let lo = anchorIdx;
+  let hi = anchorIdx;
+  // Always keep the full verbatim anchor line intact (even under tiny budgets)
+  // so `startLine <= anchorLine <= endLine` and `--raw` stays verbatim disk text.
+  let usedBytes = formattedLineBytes(srcLines[anchorIdx] ?? "", width, raw);
+  let aboveCount = 0;
+  let belowCount = 0;
+
+  const tryUp = (): boolean => {
+    if (lo <= 0) {
+      return false;
+    }
+    const cost = 1 + formattedLineBytes(srcLines[lo - 1], width, raw);
+    if (usedBytes + cost > maxBytes) {
+      return false;
+    }
+    lo -= 1;
+    usedBytes += cost;
+    aboveCount += 1;
+    return true;
+  };
+  const tryDown = (): boolean => {
+    if (hi >= srcLines.length - 1) {
+      return false;
+    }
+    const cost = 1 + formattedLineBytes(srcLines[hi + 1], width, raw);
+    if (usedBytes + cost > maxBytes) {
+      return false;
+    }
+    hi += 1;
+    usedBytes += cost;
+    belowCount += 1;
+    return true;
+  };
+
+  for (;;) {
+    const canUp = lo > 0;
+    const canDown = hi < srcLines.length - 1;
+    if (!canUp && !canDown) {
+      break;
+    }
+    let preferUp: boolean;
+    if (anchorContext > 0 && (aboveCount < anchorContext || belowCount < anchorContext)) {
+      preferUp = aboveCount < anchorContext && (belowCount >= anchorContext || aboveCount <= belowCount);
+    } else {
+      // ~40% above / ~60% below bias matching reading flow (2:3 ratio).
+      preferUp = aboveCount * 3 < belowCount * 2;
+    }
+    const grew = preferUp ? tryUp() || tryDown() : tryDown() || tryUp();
+    if (!grew) {
+      break;
+    }
+  }
+
+  return {
+    startLine: startLine + lo,
+    body: srcLines.slice(lo, hi + 1).join("\n"),
+    endLine: startLine + hi,
+    usedBytes,
   };
 }
 
@@ -2647,6 +2775,26 @@ function budgetImportsSlice(
   };
 }
 
+/** Upper-bound UTF-8 byte cost of the budget-truncation footer line(s) emitted
+ *  by `formatBodyText` (including leading newline). Reserved only once an item
+ *  overflows `maxBytes` so untruncated outputs never lose budget. */
+function budgetTruncationFooterReserveBytes(shownPath: string, totalLines: number, maxVariants?: number): number {
+  const maxDigits = Math.max(totalLines, 1);
+  const bodyFooterA = `... (truncated by --budget: showing ${maxDigits} of ${maxDigits} lines; re-run with --budget 0 for full body or c80 outline ${shownPath} --match <re>)`;
+  const bodyFooterB = "... (imports truncated by --budget; re-run with --budget 0 for full output)";
+  const bodyFooterC = `... (truncated by --budget; re-run with --budget 0 for full body) [or c80 outline ${shownPath} --match <re>]`;
+  let maxFooterBytes = Math.max(
+    Buffer.byteLength(bodyFooterA, "utf8"),
+    Buffer.byteLength(bodyFooterB, "utf8"),
+    Buffer.byteLength(bodyFooterC, "utf8"),
+  );
+  if (maxVariants !== undefined && maxVariants > 1) {
+    const omittedVariantsFooter = `... (+${maxVariants} more #[cfg] variants omitted by --budget)`;
+    maxFooterBytes += 1 + Buffer.byteLength(omittedVariantsFooter, "utf8");
+  }
+  return 1 + maxFooterBytes;
+}
+
 /** Cap a single `BodyResult` cleanly within `budgetTokens` (~4 UTF-8 bytes/token),
  *  accounting for header, line-number prefixes, and `--with-imports` payloads.
  *  `budgetTokens <= 0` returns `result` untouched. */
@@ -2665,13 +2813,49 @@ export function applyBodyBudget(
     result.reexportedFrom !== undefined
       ? ` (re-exported from ${opts?.reexportPath ?? path.basename(result.reexportedFrom.file)}:${result.reexportedFrom.line})`
       : "";
+  const macroGenSuffix =
+    result.macroGenerated !== undefined
+      ? ` (generated via ${result.macroGenerated.macroName}! at L${result.macroGenerated.invocationStartLine}-L${result.macroGenerated.invocationEndLine})`
+      : "";
+  const dedupedNoteBytes =
+    result.imports === undefined && result.importsDeduped === true
+      ? 1 + Buffer.byteLength(`// imports for ${shownPath} shown above`, "utf8")
+      : 0;
 
   if (result.variants !== undefined && result.variants.length > 1) {
     const origVariantCount = result.totalVariants ?? result.variants.length;
     const header = `${result.symbol} (${result.kind}, ${result.languageId}, ${origVariantCount} #[cfg] variants) in ${shownPath}${reexportSuffix}`;
     const headerBytes = Buffer.byteLength(header, "utf8") + 1;
+
+    // Untruncated fit check without subtracting any truncation-footer reserve.
+    let fullVariantsBytes = headerBytes + dedupedNoteBytes;
+    let maxVariantTotalLines = result.totalSymbolLines;
+    for (let i = 0; i < result.variants.length; i++) {
+      const v = result.variants[i];
+      const subHeader = `--- ${v.cfg} (${shownPath}:${v.startLine}-${v.endLine}) ---`;
+      fullVariantsBytes += (i > 0 ? 1 : 0) + Buffer.byteLength(subHeader, "utf8") + 1;
+      fullVariantsBytes += formattedTextBytes(v.body, v.endLine, raw);
+      maxVariantTotalLines = Math.max(maxVariantTotalLines, v.totalSymbolLines, v.endLine - v.startLine + 1);
+    }
+    if (fullVariantsBytes <= maxBytes) {
+      if (result.imports === undefined) {
+        return result;
+      }
+      const fullImpCheck = budgetImportsSlice(result.imports, shownPath, Math.max(0, maxBytes - fullVariantsBytes), raw);
+      if (!fullImpCheck.didTruncate) {
+        return result;
+      }
+    }
+
+    const truncFooterReserveBytes = budgetTruncationFooterReserveBytes(
+      shownPath,
+      maxVariantTotalLines,
+      origVariantCount,
+    );
+    const rawVariantsAvailWithFooter = maxBytes - headerBytes - dedupedNoteBytes - truncFooterReserveBytes;
+    const effectiveFooterReserve = rawVariantsAvailWithFooter > 0 ? truncFooterReserveBytes : 0;
     const keptVariants: BodyVariant[] = [];
-    let remaining = maxBytes - headerBytes;
+    let remaining = maxBytes - headerBytes - dedupedNoteBytes - effectiveFooterReserve;
     let anyBudgetTruncated = false;
 
     for (const v of result.variants) {
@@ -2771,22 +2955,153 @@ export function applyBodyBudget(
     return next;
   }
 
-  const header = `${result.symbol} (${result.kind}, ${result.languageId}) in ${shownPath}:${result.startLine}-${result.endLine}${reexportSuffix}`;
+  const header = `${result.symbol} (${result.kind}, ${result.languageId}) in ${shownPath}:${result.startLine}-${result.endLine}${reexportSuffix}${macroGenSuffix}`;
   const headerBytes = Buffer.byteLength(header, "utf8") + 1;
-  const dedupedNoteBytes =
-    result.imports === undefined && result.importsDeduped === true
-      ? 1 + Buffer.byteLength(`// imports for ${shownPath} shown above`, "utf8")
+  const existingPreambleBytes =
+    result.anchoredLine !== undefined
+      ? Buffer.byteLength(formatCenteredPreamble(result.anchoredLine, result.defLine), "utf8") + 1
       : 0;
+  const srcLines = result.body.split("\n");
+  const fullEndLine = result.startLine + Math.max(0, srcLines.length - 1);
+  const effectiveAnchor =
+    opts?.anchorLine !== undefined && Number.isInteger(opts.anchorLine)
+      ? opts.anchorLine
+      : result.anchoredLine;
+
+  // Keep the untruncated fit check free of footer reserve so outputs that fit
+  // whole never lose budget.
+  const fullBodyMaxBytes = maxBytes - headerBytes - dedupedNoteBytes - existingPreambleBytes;
+  const fullBodyBytes = formattedTextBytes(result.body, fullEndLine, raw);
+  if (fullBodyBytes <= fullBodyMaxBytes) {
+    if (result.imports === undefined) {
+      return result;
+    }
+    const fullImpCheck = budgetImportsSlice(
+      result.imports,
+      shownPath,
+      Math.max(0, fullBodyMaxBytes - fullBodyBytes),
+      raw,
+    );
+    if (!fullImpCheck.didTruncate) {
+      return result;
+    }
+    // Body fits whole and only imports overflow: reserve the exact imports-only
+    // footer instead of the longer body-truncation footer so moderate budgets
+    // retain partial imports cleanly within `maxBytes`.
+    const importsFooterReserveBytes =
+      1 + Buffer.byteLength("... (imports truncated by --budget; re-run with --budget 0 for full output)", "utf8");
+    const impRemainingWithFooter = fullBodyMaxBytes - fullBodyBytes - importsFooterReserveBytes;
+    if (impRemainingWithFooter >= 0) {
+      const impBudgeted = budgetImportsSlice(result.imports, shownPath, impRemainingWithFooter, raw);
+      const next: BodyResult = {
+        ...result,
+        truncated: true,
+        truncatedBy: "budget",
+        importsTruncated: true,
+      };
+      if (impBudgeted.imports !== undefined) {
+        next.imports = impBudgeted.imports;
+      } else {
+        delete next.imports;
+      }
+      return next;
+    }
+  }
+
+  // Truncation is required: reserve the exact upper bound for the budget footer
+  // (and upper-bound header width in case `startLine` gains digits on centering)
+  // whenever `maxBytes` covers header + footer; on ultra-tiny budgets where
+  // header + footer alone exceed `maxBytes`, avoid driving body allowance <= 0.
+  const maxHeader = `${result.symbol} (${result.kind}, ${result.languageId}) in ${shownPath}:${fullEndLine}-${fullEndLine}${reexportSuffix}${macroGenSuffix}`;
+  const maxHeaderBytes = Math.max(headerBytes, Buffer.byteLength(maxHeader, "utf8") + 1);
+  const truncFooterReserveBytes = budgetTruncationFooterReserveBytes(
+    shownPath,
+    Math.max(result.totalSymbolLines, fullEndLine - result.startLine + 1),
+  );
+  const rawBodyAvailWithFooter =
+    maxBytes - maxHeaderBytes - dedupedNoteBytes - existingPreambleBytes - truncFooterReserveBytes;
+  const effectiveFooterReserve = rawBodyAvailWithFooter > 0 ? truncFooterReserveBytes : 0;
+  const bodyMaxBytes =
+    maxBytes - maxHeaderBytes - dedupedNoteBytes - existingPreambleBytes - effectiveFooterReserve;
   const cut = truncateTextLinesToBudget(
     result.body,
     result.startLine,
     result.symbolStartLine,
     result.symbolEndLine,
-    maxBytes - headerBytes - dedupedNoteBytes,
+    bodyMaxBytes,
     maxBytes,
     raw,
   );
-  const remainingAfterBody = maxBytes - headerBytes - dedupedNoteBytes - cut.usedBytes;
+
+  // Line-centered budget slicing when `body <file>:<line>` is truncated and
+  // top-down slicing would drop `effectiveAnchor` (above or below) or when already centered.
+  const shouldCenter =
+    cut.didTruncate &&
+    effectiveAnchor !== undefined &&
+    effectiveAnchor >= result.startLine &&
+    effectiveAnchor <= fullEndLine &&
+    (result.anchoredLine !== undefined || effectiveAnchor > cut.endLine || effectiveAnchor < cut.startLine);
+
+  if (shouldCenter && effectiveAnchor !== undefined) {
+    const preambleBytes = Buffer.byteLength(formatCenteredPreamble(effectiveAnchor, result.defLine), "utf8") + 1;
+    const centeredMaxBytes = maxBytes - maxHeaderBytes - dedupedNoteBytes - preambleBytes - truncFooterReserveBytes;
+    const centered = sliceLinesCenteredToMaxBytes(
+      srcLines,
+      result.startLine,
+      effectiveAnchor,
+      centeredMaxBytes,
+      raw,
+      opts?.anchorContext ?? 0,
+    );
+    const nextAnchoredLine =
+      result.anchoredLine !== undefined || centered.startLine > result.startLine ? effectiveAnchor : undefined;
+    const effectivePreambleBytes = nextAnchoredLine !== undefined ? preambleBytes : 0;
+    const remainingAfterBody =
+      maxBytes - maxHeaderBytes - dedupedNoteBytes - effectivePreambleBytes - truncFooterReserveBytes - centered.usedBytes;
+    const impBudgeted =
+      result.imports !== undefined
+        ? budgetImportsSlice(result.imports, shownPath, Math.max(0, remainingAfterBody), raw)
+        : { imports: undefined, didTruncate: false };
+
+    let nextSymStart: number | undefined;
+    let nextSymEnd: number | undefined;
+    if (result.symbolStartLine !== undefined && result.symbolEndLine !== undefined) {
+      if (centered.endLine >= result.symbolStartLine && centered.startLine <= result.symbolEndLine) {
+        nextSymStart = Math.max(centered.startLine, result.symbolStartLine);
+        nextSymEnd = Math.min(centered.endLine, result.symbolEndLine);
+      }
+    }
+    const next: BodyResult = {
+      ...result,
+      startLine: centered.startLine,
+      endLine: centered.endLine,
+      body: centered.body,
+      truncated: true,
+      truncatedBy: "budget",
+    };
+    if (nextAnchoredLine !== undefined) {
+      next.anchoredLine = nextAnchoredLine;
+    } else {
+      delete next.anchoredLine;
+    }
+    if (nextSymStart !== undefined && nextSymEnd !== undefined) {
+      next.symbolStartLine = nextSymStart;
+      next.symbolEndLine = nextSymEnd;
+    } else {
+      delete next.symbolStartLine;
+      delete next.symbolEndLine;
+    }
+    delete next.importsTruncated;
+    if (impBudgeted.imports !== undefined) {
+      next.imports = impBudgeted.imports;
+    } else {
+      delete next.imports;
+    }
+    return next;
+  }
+
+  const remainingAfterBody =
+    maxBytes - maxHeaderBytes - dedupedNoteBytes - existingPreambleBytes - effectiveFooterReserve - cut.usedBytes;
   const impBudgeted =
     result.imports !== undefined
       ? budgetImportsSlice(result.imports, shownPath, Math.max(0, remainingAfterBody), raw)
@@ -2843,6 +3158,10 @@ export interface BatchBodyBudgetOptions<T extends BatchBodyBudgetItem = BatchBod
   raw?: boolean;
   /** Optional display-path formatter for header accounting when capping the first symbol. */
   headerPathFor?: (file: string) => string;
+  /** Optional 1-based requested `:line` lookup for line-centered first-item capping. */
+  anchorLineFor?: (item: T) => number | undefined;
+  /** Optional `--context` radius to prioritize when line-centering the first capped item. */
+  anchorContext?: number;
 }
 
 function defaultMeasureBatchBodyItem(item: BatchBodyBudgetItem): number {
@@ -2857,6 +3176,10 @@ function defaultMeasureBatchBodyItem(item: BatchBodyBudgetItem): number {
   const importsBytes = res.imports !== undefined ? Buffer.byteLength(res.imports.text, "utf8") : 0;
   return bodyBytes + importsBytes;
 }
+
+/** Maximum share of a mixed batch's byte budget reserved for failed/ambiguous
+ *  items when capping an oversized first `ok` item (keeps `ok[0]` >= 72%). */
+export const MIXED_BATCH_FAILED_MAX_FRACTION = 0.28;
 
 /** Cap a multi-target `c80 body` batch within `budgetTokens` (~4 UTF-8
  *  bytes/token): preserves full order when everything fits; under overflow,
@@ -2925,13 +3248,34 @@ export function applyBatchBodyBudget<T extends BatchBodyBudgetItem>(
       continue;
     }
     if (emittedOkCount === 0) {
-      const availBytes = Math.max(4, maxChars - usedChars - sepCost - reserve);
+      let failedReserve = 0;
+      let totalFailedCost = 0;
+      if (failedIndices.length > 0) {
+        const maxFailedShare = Math.floor(maxChars * MIXED_BATCH_FAILED_MAX_FRACTION);
+        let acc = 0;
+        let stopped = false;
+        for (const fIdx of failedIndices) {
+          const fCost = separatorChars + itemCosts[fIdx];
+          totalFailedCost += fCost;
+          if (!stopped && acc + fCost <= maxFailedShare) {
+            acc += fCost;
+          } else {
+            stopped = true;
+          }
+        }
+        failedReserve = acc;
+      }
+      const willOmitAny = okIndices.length > 1 || failedReserve < totalFailedCost;
+      const okFooterReserve = willOmitAny ? footerReserveChars : 0;
+      const availBytes = Math.max(4, maxChars - usedChars - sepCost - failedReserve - okFooterReserve);
       const availTokens = Math.max(1, Math.floor(availBytes / 4));
       const res = items[idx].result!;
       const capped = applyBodyBudget(res, availTokens, {
         raw: opts?.raw,
         headerPath: opts?.headerPathFor?.(res.file),
         reexportPath: res.reexportedFrom ? opts?.headerPathFor?.(res.reexportedFrom.file) : undefined,
+        anchorLine: opts?.anchorLineFor?.(items[idx]),
+        anchorContext: opts?.anchorContext,
       });
       const replacedItem = { ...items[idx], result: capped };
       replacements.set(idx, replacedItem);
@@ -2973,7 +3317,7 @@ export function deduplicateBatchBodyImports<T extends BatchBodyBudgetItem>(items
   }
   const emittedImportFiles = new Set<string>();
   return items.map((item) => {
-    if (!item.ok || item.result === undefined) {
+    if (item === undefined || !item.ok || item.result === undefined) {
       return item;
     }
     const res = item.result;
@@ -3042,6 +3386,10 @@ export function formatBodyText(
     result.reexportedFrom !== undefined
       ? ` (re-exported from ${displayBodyPath(result.reexportedFrom.file, workspaceRoot)}:${result.reexportedFrom.line})`
       : "";
+  const macroGenSuffix =
+    result.macroGenerated !== undefined
+      ? ` (generated via ${result.macroGenerated.macroName}! at L${result.macroGenerated.invocationStartLine}-L${result.macroGenerated.invocationEndLine})`
+      : "";
   const hasMultiVariants =
     result.variants !== undefined &&
     (result.variants.length > 1 || (result.totalVariants !== undefined && result.totalVariants > 1));
@@ -3099,7 +3447,10 @@ export function formatBodyText(
   }
 
   const loc = `${shownPath}:${result.startLine}-${result.endLine}`;
-  const out = [`${result.symbol} (${result.kind}, ${result.languageId}) in ${loc}${reexportSuffix}`];
+  const out = [`${result.symbol} (${result.kind}, ${result.languageId}) in ${loc}${reexportSuffix}${macroGenSuffix}`];
+  if (result.anchoredLine !== undefined) {
+    out.push(formatCenteredPreamble(result.anchoredLine, result.defLine));
+  }
   appendFormattedCodeLines(out, result.body, result.startLine, result.endLine, raw);
   if (result.truncated) {
     const shown =
@@ -3245,14 +3596,13 @@ function resolveImportStatementAtLine(
   return undefined;
 }
 
-const MAX_REEXPORT_HOPS = 4;
-
 async function bodyWithExtractorInternal(
   extractor: BodyExtractor,
   params: BodyParams,
   kindScheme: KindScheme,
   hopDepth: number,
   visitedReexports: Set<string>,
+  entryOrigin?: RustReexportOrigin,
 ): Promise<BodyOutcomeData> {
   const canonFile = canonicalRoot(params.file);
   let rawText: string;
@@ -3275,19 +3625,25 @@ async function bodyWithExtractorInternal(
       ? params.budget
       : DEFAULT_BODY_BUDGET;
   const imports = params.withImports === true ? extractFileImports(rawText, params.languageId) : undefined;
-  const finishOk = (res: BodyResult): BodyOutcomeData => ({
-    status: "ok",
-    result:
-      budget > 0
-        ? applyBodyBudget(res, budget, {
-            raw: params.raw,
-            headerPath: relativeDisplayPath(res.file, params.workspaceRoot),
-            reexportPath: res.reexportedFrom
-              ? relativeDisplayPath(res.reexportedFrom.file, params.workspaceRoot)
-              : undefined,
-          })
-        : res,
-  });
+  const anchorLine = params.target.kind === "line" ? params.target.line : undefined;
+  const finishOk = (res: BodyResult, anchorOverride?: number): BodyOutcomeData => {
+    const effectiveAnchor = anchorOverride ?? anchorLine;
+    return {
+      status: "ok",
+      result:
+        budget > 0
+          ? applyBodyBudget(res, budget, {
+              raw: params.raw,
+              headerPath: relativeDisplayPath(res.file, params.workspaceRoot),
+              reexportPath: res.reexportedFrom
+                ? relativeDisplayPath(res.reexportedFrom.file, params.workspaceRoot)
+                : undefined,
+              ...(effectiveAnchor !== undefined ? { anchorLine: effectiveAnchor } : {}),
+              anchorContext: context,
+            })
+          : res,
+    };
+  };
 
   const resolved = await resolveAnySymbolTarget(extractor, canonFile, params.target, kindScheme, params.languageId);
 
@@ -3323,193 +3679,120 @@ async function bodyWithExtractorInternal(
     }
   }
 
+  // Rust `<file>:<line>` fallback onto item-level declarative macro invocations
+  // (e.g. `disk_start_pos! { MetablockDiskStartPos, ... }` or `define_id!(ExternalId);`),
+  // both at file top level (`resolved.status === "not-found"`) and inside an
+  // enclosing inline `mod { ... }` where `documentSymbols` only sees the `mod`.
+  if (params.languageId === "rust" && params.target.kind === "line") {
+    const buildRustMacroInvocationBody = (
+      inv: NonNullable<ReturnType<typeof findRustMacroInvocationAtLine>>,
+    ): BodyResult => {
+      const primaryName = extractRustMacroDeclaredPrimaryName(inv.rawArgs);
+      const baseName = primaryName ?? `${inv.macroName}!`;
+      const qualifiedSym = inv.containers.length > 0 ? `${inv.containers.join("::")}::${baseName}` : baseName;
+      const sliced = computeSymbolBodySpan(lines, {
+        symbol: qualifiedSym,
+        defLine: inv.startLine0 + 1,
+        rangeStartLine: inv.startLine0 + 1,
+        rangeEndLine: inv.endLine0 + 1,
+        isCallable: false,
+        languageId: "rust",
+        noDoc: params.noDoc,
+        maxLines: params.maxLines,
+        context,
+        ...(anchorLine !== undefined ? { anchorLine } : {}),
+      });
+      return {
+        symbol: qualifiedSym,
+        kind: "macro",
+        file: canonFile,
+        languageId: "rust",
+        startLine: sliced.startLine,
+        endLine: sliced.endLine,
+        ...(sliced.symbolStartLine !== undefined ? { symbolStartLine: sliced.symbolStartLine } : {}),
+        ...(sliced.symbolEndLine !== undefined ? { symbolEndLine: sliced.symbolEndLine } : {}),
+        defLine: sliced.defLine,
+        totalSymbolLines: sliced.totalSymbolLines,
+        truncated: sliced.truncated,
+        ...(sliced.truncated ? { truncatedBy: "max-lines" as const } : {}),
+        ...(sliced.anchoredLine !== undefined ? { anchoredLine: sliced.anchoredLine } : {}),
+        body: sliced.body,
+        ...(imports !== undefined ? { imports } : {}),
+      };
+    };
+
+    if (
+      resolved.status === "not-found" ||
+      (resolved.status === "ok" &&
+        resolved.target.kind === "module" &&
+        params.target.line > resolved.target.defLine)
+    ) {
+      const inv = findRustMacroInvocationAtLine(lines, params.target.line);
+      if (
+        inv !== undefined &&
+        (resolved.status === "not-found" ||
+          (inv.startLine0 + 1 > resolved.target.defLine && inv.endLine0 + 1 <= resolved.target.rangeEndLine))
+      ) {
+        return finishOk(buildRustMacroInvocationBody(inv));
+      }
+    }
+  }
+
   if (resolved.status === "not-found") {
+
     if (params.languageId === "rust" && params.target.kind === "symbol") {
       const parsedSpec = splitQualifiedCallableSpec(params.target.symbolSpec.trim());
 
-      // 1. Rust `pub use` re-export resolution (with bounded hop limit & cycle guard).
-      if (hopDepth < MAX_REEXPORT_HOPS) {
-        const reexportKey = parsedSpec.containers.length > 0 ? parsedSpec.containers[0] : parsedSpec.name;
-        const reexports = parseRustPublicReexports(rawText).filter((e) => e.exportedName === reexportKey);
-        if (reexports.length > 1) {
-          return {
-            status: "ambiguous",
-            candidates: reexports.map((r) => ({
-              file: canonFile,
-              line: r.tokenLine0 + 1,
-              character: r.tokenChar0 + 1,
-            })),
-            message: `multiple public re-exports match '${params.target.symbolSpec}' in ${params.file}`,
-          };
-        }
-        if (reexports.length === 1) {
-          const entry = reexports[0];
-          const visitKey = `${canonFile}\u0000${entry.exportedName}\u0000${params.target.symbolSpec}`;
-          if (!visitedReexports.has(visitKey)) {
-            visitedReexports.add(visitKey);
-            const barrelOrigin: BodyReexportOrigin = { file: canonFile, line: entry.tokenLine0 + 1 };
-            const targetSymbolSpec =
-              parsedSpec.containers.length > 0
-                ? [entry.origName, ...parsedSpec.containers.slice(1), parsedSpec.name].join("::")
-                : entry.origName;
-            const memberSpec =
-              parsedSpec.containers.length > 0
-                ? [...parsedSpec.containers.slice(1), parsedSpec.name].join("::")
-                : undefined;
-            const coversDefLine = (res: BodyResult, file: string, line1: number): boolean =>
-              res.file !== file ||
-              res.defLine === line1 ||
-              (line1 >= res.startLine && line1 <= res.endLine) ||
-              (res.variants?.some((v) => v.defLine === line1 || (line1 >= v.startLine && line1 <= v.endLine)) ??
-                false);
+      // 1. Rust `pub use` barrel re-export resolution (shared multi-hop resolver).
+      const coversDefLine = (res: BodyResult, file: string, line1: number): boolean =>
+        res.file !== file ||
+        res.defLine === line1 ||
+        (line1 >= res.startLine && line1 <= res.endLine) ||
+        (res.variants?.some((v) => v.defLine === line1 || (line1 >= v.startLine && line1 <= v.endLine)) ?? false);
 
-            // Step A: LSP `definition()` at the re-exported identifier token.
-            // Try `bySym` FIRST so multi-arm `#[cfg]` definitions preserve all
-            // sibling arms, falling back to `byLine` (and re-querying by the
-            // resolved symbol name to recover chained aliased `#[cfg]` arms) or
-            // re-exported module member lookup when `bySym` fails.
-            if (typeof extractor.definition === "function") {
-              try {
-                const def = await extractor.definition({
-                  uri: pathToFileURL(canonFile).href,
-                  line: entry.tokenLine0,
-                  character: entry.tokenChar0,
-                });
-                if (def !== undefined && def.uri.startsWith("file:")) {
-                  let defFile: string | undefined;
-                  try {
-                    defFile = canonicalRoot(fileURLToPath(def.uri));
-                  } catch {
-                    defFile = undefined;
-                  }
-                  if (
-                    defFile !== undefined &&
-                    !(defFile === canonFile && def.range.startLine === entry.tokenLine0)
-                  ) {
-                    const defLine1 = def.range.startLine + 1;
-                    const bySym = await bodyWithExtractorInternal(
-                      extractor,
-                      { ...params, budget: 0, file: defFile, target: { kind: "symbol", symbolSpec: targetSymbolSpec } },
-                      kindScheme,
-                      hopDepth + 1,
-                      visitedReexports,
-                    );
-                    if (bySym.status === "ok") {
-                      const matchesDefLine =
-                        parsedSpec.containers.length > 0 || coversDefLine(bySym.result, defFile, defLine1);
-                      if (matchesDefLine) {
-                        return finishOk({
-                          ...bySym.result,
-                          reexportedFrom: bySym.result.reexportedFrom ?? barrelOrigin,
-                        });
-                      }
-                    }
-                    if (parsedSpec.containers.length === 0) {
-                      const byLine = await bodyWithExtractorInternal(
-                        extractor,
-                        { ...params, budget: 0, file: defFile, target: { kind: "line", line: defLine1 } },
-                        kindScheme,
-                        hopDepth + 1,
-                        visitedReexports,
-                      );
-                      if (byLine.status === "ok" && byLine.result.kind !== "import") {
-                        if (byLine.result.symbol !== targetSymbolSpec) {
-                          const byResolvedSym = await bodyWithExtractorInternal(
-                            extractor,
-                            {
-                              ...params,
-                              budget: 0,
-                              file: defFile,
-                              target: { kind: "symbol", symbolSpec: byLine.result.symbol },
-                            },
-                            kindScheme,
-                            hopDepth + 1,
-                            visitedReexports,
-                          );
-                          if (
-                            byResolvedSym.status === "ok" &&
-                            coversDefLine(byResolvedSym.result, defFile, defLine1)
-                          ) {
-                            return finishOk({
-                              ...byResolvedSym.result,
-                              reexportedFrom: byResolvedSym.result.reexportedFrom ?? barrelOrigin,
-                            });
-                          }
-                        }
-                        return finishOk({
-                          ...byLine.result,
-                          reexportedFrom: byLine.result.reexportedFrom ?? barrelOrigin,
-                        });
-                      }
-                    } else if (memberSpec !== undefined) {
-                      const defIsReexportedModule =
-                        (def.range.startLine === 0 && def.range.startCharacter === 0) ||
-                        path.basename(defFile, ".rs") === entry.origName ||
-                        (path.basename(defFile) === "mod.rs" &&
-                          path.basename(path.dirname(defFile)) === entry.origName);
-                      if (defIsReexportedModule) {
-                        const byMember = await bodyWithExtractorInternal(
-                          extractor,
-                          { ...params, budget: 0, file: defFile, target: { kind: "symbol", symbolSpec: memberSpec } },
-                          kindScheme,
-                          hopDepth + 1,
-                          visitedReexports,
-                        );
-                        if (byMember.status === "ok") {
-                          return finishOk({
-                            ...byMember.result,
-                            reexportedFrom: byMember.result.reexportedFrom ?? barrelOrigin,
-                          });
-                        }
-                      }
-                    }
-                  }
-                }
-              } catch {
-                // Fall through to same-crate sibling module lookup.
-              }
-            }
-
-            // Step B: Same-crate sibling module fallback when `definition()` is
-            // absent, empty, or pointed back to the barrel line.
-            const siblingCandidates = resolveRustSiblingModuleFiles(canonFile, entry.pathSegments);
-            for (const candidateFile of siblingCandidates) {
-              const inner = await bodyWithExtractorInternal(
-                extractor,
-                { ...params, budget: 0, file: candidateFile, target: { kind: "symbol", symbolSpec: targetSymbolSpec } },
-                kindScheme,
-                hopDepth + 1,
-                visitedReexports,
-              );
-              if (inner.status === "ok") {
-                return finishOk({
-                  ...inner.result,
-                  reexportedFrom: inner.result.reexportedFrom ?? barrelOrigin,
-                });
-              }
-            }
-            if (memberSpec !== undefined) {
-              const moduleCandidates = resolveRustSiblingModuleFiles(canonFile, entry.pathSegments, {
-                treatLeafAsModule: true,
-              });
-              for (const candidateFile of moduleCandidates) {
-                const inner = await bodyWithExtractorInternal(
-                  extractor,
-                  { ...params, budget: 0, file: candidateFile, target: { kind: "symbol", symbolSpec: memberSpec } },
-                  kindScheme,
-                  hopDepth + 1,
-                  visitedReexports,
-                );
-                if (inner.status === "ok") {
-                  return finishOk({
-                    ...inner.result,
-                    reexportedFrom: inner.result.reexportedFrom ?? barrelOrigin,
-                  });
-                }
-              }
-            }
+      const reexportHop = await resolveRustPublicReexportHop<BodyResult>({
+        barrelFile: canonFile,
+        displayFile: params.file,
+        rawText,
+        symbolSpec: params.target.symbolSpec,
+        hopDepth,
+        visited: visitedReexports,
+        entryOrigin,
+        extractor,
+        requeryByResolvedSymbol: true,
+        resolveInFile: async (targetFile, target, nextHopDepth, visited, origin) => {
+          const inner = await bodyWithExtractorInternal(
+            extractor,
+            { ...params, budget: 0, file: targetFile, target },
+            kindScheme,
+            nextHopDepth,
+            visited,
+            origin,
+          );
+          if (inner.status === "ok") {
+            return {
+              status: "ok",
+              value: inner.result,
+              symbol: inner.result.symbol,
+              isImport: inner.result.kind === "import",
+              coversDefLine: (defFile, defLine1) => coversDefLine(inner.result, defFile, defLine1),
+            };
           }
-        }
+          return inner;
+        },
+      });
+      if (reexportHop.status === "ambiguous") {
+        return {
+          status: "ambiguous",
+          candidates: reexportHop.candidates,
+          message: reexportHop.message,
+        };
+      }
+      if (reexportHop.status === "ok") {
+        return finishOk({
+          ...reexportHop.value,
+          reexportedFrom: reexportHop.origin,
+        });
       }
 
       // 2. Rust top-level macro-declared struct/item fallback.
@@ -3541,6 +3824,8 @@ async function bodyWithExtractorInternal(
           defLine: sliced.defLine,
           totalSymbolLines: sliced.totalSymbolLines,
           truncated: sliced.truncated,
+          ...(sliced.truncated ? { truncatedBy: "max-lines" as const } : {}),
+          ...(sliced.anchoredLine !== undefined ? { anchoredLine: sliced.anchoredLine } : {}),
           body: sliced.body,
           ...(imports !== undefined ? { imports } : {}),
         });
@@ -3552,9 +3837,77 @@ async function bodyWithExtractorInternal(
             file: canonFile,
             line: m.startLine0 + 1,
             character: 1,
+            kind: "macro" as const,
           })),
           message: `multiple macro declarations match '${params.target.symbolSpec}' in ${params.file}`,
         };
+      }
+
+      // 3. Rust generated-method fallback (`Type::method` declared by a same-file
+      //    `macro_rules!` definition, e.g. `MetablockDiskStartPos::since`).
+      if (parsedSpec.containers.length >= 1) {
+        const typeName = parsedSpec.containers[parsedSpec.containers.length - 1];
+        const modContainers = parsedSpec.containers.slice(0, -1);
+        const methodName = parsedSpec.name;
+        const typeMacros = findRustMacroDeclaredSymbols(lines, typeName, modContainers);
+        if (typeMacros.length === 1) {
+          const m = typeMacros[0];
+          const macroDefs = findRustMacroRulesDefinitions(lines, m.macroName);
+          if (macroDefs.length > 0) {
+            for (const macroDef of macroDefs) {
+              const fnLine0 = findRustFnInMacroRulesBody(lines, macroDef, methodName);
+              if (fnLine0 !== undefined) {
+                const fnLine1 = fnLine0 + 1;
+                const qualifiedSym = [...m.containers, typeName, methodName].join("::");
+                const sliced = computeSymbolBodySpan(lines, {
+                  symbol: qualifiedSym,
+                  defLine: fnLine1,
+                  rangeStartLine: macroDef.startLine0 + 1,
+                  rangeEndLine: macroDef.endLine0 + 1,
+                  isCallable: false,
+                  languageId: "rust",
+                  noDoc: params.noDoc,
+                  maxLines: params.maxLines,
+                  context,
+                  anchorLine: fnLine1,
+                });
+                return finishOk(
+                  {
+                    symbol: qualifiedSym,
+                    kind: "macro",
+                    file: canonFile,
+                    languageId: "rust",
+                    startLine: sliced.startLine,
+                    endLine: sliced.endLine,
+                    ...(sliced.symbolStartLine !== undefined ? { symbolStartLine: sliced.symbolStartLine } : {}),
+                    ...(sliced.symbolEndLine !== undefined ? { symbolEndLine: sliced.symbolEndLine } : {}),
+                    defLine: sliced.defLine,
+                    totalSymbolLines: sliced.totalSymbolLines,
+                    truncated: sliced.truncated,
+                    ...(sliced.truncated ? { truncatedBy: "max-lines" as const } : {}),
+                    ...(sliced.anchoredLine !== undefined ? { anchoredLine: sliced.anchoredLine } : {}),
+                    body: sliced.body,
+                    ...(imports !== undefined ? { imports } : {}),
+                    macroGenerated: {
+                      macroName: m.macroName,
+                      invocationStartLine: m.startLine0 + 1,
+                      invocationEndLine: m.endLine0 + 1,
+                    },
+                  },
+                  fnLine1,
+                );
+              }
+            }
+            // Same-file `macro_rules!` exists, but does NOT declare `fn <methodName>`.
+            return resolved;
+          }
+          // `macro_rules! <m.macroName>` is imported from another module/crate.
+          const relFile = relativeDisplayPath(canonFile, params.workspaceRoot) ?? params.file;
+          return {
+            status: "not-found",
+            message: `no symbol named '${params.target.symbolSpec}' found in ${relFile} (note: '${typeName}' is declared by imported macro '${m.macroName}!' at L${m.startLine0 + 1}-L${m.endLine0 + 1}; run c80 shape ${typeName} or c80 body ${relFile}:${m.startLine0 + 1})`,
+          };
+        }
       }
     }
     return resolved;
@@ -3583,14 +3936,15 @@ async function bodyWithExtractorInternal(
   // strictly inside the enclosing macro invocation (e.g. `pub struct CustomId`
   // inside `define_id!(...)`), widen to the full macro invocation span so the
   // invocation, closing delimiter, and attached doc/attributes stay intact.
-  if (params.languageId === "rust" && params.target.kind === "symbol") {
+  if (params.languageId === "rust" && params.target.kind === "symbol" && target.fromWrapperMacro !== true) {
     const parsedSpec = splitQualifiedCallableSpec(params.target.symbolSpec.trim());
     const macroMatches = findRustMacroDeclaredSymbols(lines, parsedSpec.name, parsedSpec.containers);
     const enclosingMacro = macroMatches.find(
       (m) =>
         target.defLine >= m.startLine0 + 1 &&
         target.defLine <= m.endLine0 + 1 &&
-        (m.startLine0 + 1 < target.rangeStartLine || m.endLine0 + 1 > target.rangeEndLine),
+        (m.startLine0 + 1 < target.rangeStartLine || m.endLine0 + 1 > target.rangeEndLine) &&
+        !isRustBraceWrapperMacroAtLine(lines, m.startLine0),
     );
     if (enclosingMacro !== undefined) {
       target = {
@@ -3613,6 +3967,7 @@ async function bodyWithExtractorInternal(
     noDoc: params.noDoc,
     maxLines: params.maxLines,
     context,
+    ...(anchorLine !== undefined ? { anchorLine } : {}),
   });
 
   return finishOk({
@@ -3627,8 +3982,13 @@ async function bodyWithExtractorInternal(
     defLine: sliced.defLine,
     totalSymbolLines: sliced.totalSymbolLines,
     truncated: sliced.truncated,
+    ...(sliced.truncated ? { truncatedBy: "max-lines" as const } : {}),
+    ...(sliced.anchoredLine !== undefined ? { anchoredLine: sliced.anchoredLine } : {}),
     body: sliced.body,
     ...(imports !== undefined ? { imports } : {}),
+    ...(target.relatedImpls !== undefined && target.relatedImpls.length > 0
+      ? { relatedImpls: target.relatedImpls }
+      : {}),
   });
 }
 
