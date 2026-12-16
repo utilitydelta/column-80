@@ -2,8 +2,8 @@
  * `c80 warm`, `c80 status`, and `c80 stop`. Thin: every one of them is a
  * daemon request, except that `status` must NOT spawn a daemon.
  */
-import { canonicalRoot, repoRootFor, socketPathFor } from "../paths";
-import { ensureDaemon, requestOnce, stopDaemon } from "../daemonClient";
+import { canonicalRoot, repoRootFor, socketPathFor, validateExplicitRoot } from "../paths";
+import { requestOnce, requestWithRetry, stopDaemon } from "../daemonClient";
 import { parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
 import type { DaemonStatus, WarmEntry } from "../protocol";
 import type { CliEnvelope } from "../protocol";
@@ -32,7 +32,7 @@ function meta(root: string, started: number, processStartMs?: number) {
 }
 
 export async function runWarm(opts: DaemonCommandOptions): Promise<DaemonOutcome<{ pid: number; socketPath: string; warming: WarmEntry[] }>> {
-  const root = opts.root !== undefined ? canonicalRoot(opts.root) : repoRootFor(process.cwd());
+  const fallbackRoot = opts.root !== undefined ? canonicalRoot(opts.root) : repoRootFor(process.cwd());
   const started = Date.now();
   let normalizedLang: string | undefined;
   if (opts.lang !== undefined) {
@@ -46,14 +46,30 @@ export async function runWarm(opts: DaemonCommandOptions): Promise<DaemonOutcome
           ok: false,
           command: "warm",
           error: { code: "usage", message },
-          meta: meta(root, started, opts.processStartMs),
+          meta: meta(fallbackRoot, started, opts.processStartMs),
         },
       };
     }
   }
+  let root = fallbackRoot;
+  if (opts.root !== undefined) {
+    const rootCheck = validateExplicitRoot(opts.root);
+    if (!rootCheck.ok) {
+      return {
+        exitCode: EXIT_REFUSAL,
+        text: `not-found: ${rootCheck.message}`,
+        envelope: {
+          ok: false,
+          command: "warm",
+          error: { code: "not-found", message: rootCheck.message },
+          meta: meta(fallbackRoot, started, opts.processStartMs),
+        },
+      };
+    }
+    root = rootCheck.canonical;
+  }
   try {
-    await ensureDaemon(root);
-    const result = (await requestOnce(
+    const result = (await requestWithRetry(
       root,
       "warm",
       normalizedLang !== undefined ? { languageId: normalizedLang } : undefined,

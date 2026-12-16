@@ -25,7 +25,14 @@ import {
   type OutlineSymbolKind,
   type RelatedImplRef,
 } from "./addressing";
-import { extractFileImports, extractFileImportStatements, type ImportsSlice } from "./importsSlice";
+import {
+  extractFileHeaderSlice,
+  extractFileImports,
+  extractFileImportStatements,
+  skipRustAttribute,
+  skipRustBlockComment,
+  type ImportsSlice,
+} from "./importsSlice";
 import { canonicalRoot } from "./paths";
 import {
   extractRustMacroDeclaredPrimaryName,
@@ -83,7 +90,7 @@ export interface BodyMacroGeneratedOrigin {
 
 export interface BodyResult {
   symbol: string;
-  kind: OutlineSymbolKind;
+  kind: OutlineSymbolKind | "header";
   file: string;
   languageId: string;
   /** 1-based inclusive start line of returned `body`. */
@@ -1242,6 +1249,7 @@ export function computeSymbolBodySpan(
     maxLines: number;
     context?: number;
     anchorLine?: number;
+    minStartLine?: number;
   },
 ): SymbolBodySlice {
   const totalFileLines = lines.length;
@@ -1285,6 +1293,10 @@ export function computeSymbolBodySpan(
         }
       }
     }
+  }
+
+  if (opts.minStartLine !== undefined && Number.isInteger(opts.minStartLine)) {
+    withDocStart0 = Math.max(withDocStart0, Math.min(head0, Math.max(0, opts.minStartLine - 1)));
   }
 
   const fullStart0 = opts.noDoc
@@ -1428,86 +1440,6 @@ function skipRustString(text: string, start: number): number {
     i += 1;
   }
   return text.length;
-}
-
-function skipRustBlockComment(text: string, start: number): number {
-  let depth = 1;
-  let i = start + 2;
-  while (i < text.length && depth > 0) {
-    if (text[i] === "/" && text[i + 1] === "*") {
-      depth += 1;
-      i += 2;
-    } else if (text[i] === "*" && text[i + 1] === "/") {
-      depth -= 1;
-      i += 2;
-    } else {
-      i += 1;
-    }
-  }
-  return i;
-}
-
-/** Advance past a Rust outer (`#[...]`) or inner (`#![...]`) attribute starting
- *  at `#`, returning the index immediately after the matching `]` or -1. */
-function skipRustAttribute(text: string, hashIdx: number, inner: boolean): number {
-  if (text[hashIdx] !== "#") {
-    return -1;
-  }
-  let i = hashIdx + 1;
-  while (i < text.length && /\s/.test(text[i])) {
-    i += 1;
-  }
-  if (inner) {
-    if (text[i] !== "!") {
-      return -1;
-    }
-    i += 1;
-    while (i < text.length && /\s/.test(text[i])) {
-      i += 1;
-    }
-  }
-  if (text[i] !== "[") {
-    return -1;
-  }
-  let depth = 1;
-  i += 1;
-  while (i < text.length && depth > 0) {
-    const ch = text[i];
-    if (ch === "/" && text[i + 1] === "/") {
-      const nl = text.indexOf("\n", i + 2);
-      i = nl < 0 ? text.length : nl + 1;
-      continue;
-    }
-    if (ch === "/" && text[i + 1] === "*") {
-      i = skipRustBlockComment(text, i);
-      continue;
-    }
-    if (ch === "r" || ch === "b" || ch === "c") {
-      const end = skipRustRawString(text, i);
-      if (end >= 0) {
-        i = end;
-        continue;
-      }
-    }
-    if (ch === '"') {
-      i = skipRustString(text, i);
-      continue;
-    }
-    if (ch === "'") {
-      const m = RUST_CHAR_LITERAL_RE.exec(text.slice(i, i + 16));
-      if (m !== null) {
-        i += m[0].length;
-        continue;
-      }
-    }
-    if (ch === "[") {
-      depth += 1;
-    } else if (ch === "]") {
-      depth -= 1;
-    }
-    i += 1;
-  }
-  return depth === 0 ? i : -1;
 }
 
 function skipRustOuterAttribute(text: string, hashIdx: number): number {
@@ -2867,6 +2799,8 @@ export interface ApplyBodyBudgetOptions {
   anchorLine?: number;
   /** Optional `--context` radius to prioritize around `anchorLine` when budget-centering. */
   anchorContext?: number;
+  /** Enforce strict `<= maxBytes` even on imports-omitted fast paths (used by batch capping). */
+  strictMaxBytes?: boolean;
 }
 
 /** 1-line preamble emitted above numbered/raw code lines when line-centered
@@ -3159,17 +3093,65 @@ function budgetImportsSlice(
   };
 }
 
+const BODY_IMPORTS_TRUNCATED_FOOTER =
+  "... (imports truncated by --budget; use --max-lines 80 or fetch fewer targets)";
+const BODY_IMPORTS_OMITTED_FOOTER =
+  "... (imports omitted by --budget; fetch fewer targets or raise --budget)";
+
+/** Exact truncation footer emitted by `formatBodyText` for a single-variant
+ *  truncated `BodyResult`. Shared between budget accounting and text formatting
+ *  so byte ceilings and rendered text cannot drift. */
+function formatSingleTruncationFooter(
+  shownPath: string,
+  shown: number,
+  totalSymbolLines: number,
+  truncatedBy: BodyTruncationCause | undefined,
+  importsTruncated: boolean | undefined,
+  hasImports: boolean,
+): string {
+  if (truncatedBy === "budget") {
+    if (shown < totalSymbolLines) {
+      return `... (truncated by --budget: showing ${shown} of ${totalSymbolLines} lines; use ${shownPath}:<line> --max-lines 80 for another section or c80 outline ${shownPath} --match <re>)`;
+    }
+    if (importsTruncated === true) {
+      return hasImports ? BODY_IMPORTS_TRUNCATED_FOOTER : BODY_IMPORTS_OMITTED_FOOTER;
+    }
+    return `... (truncated by --budget; use ${shownPath}:<line> --max-lines 80 or c80 outline ${shownPath} --match <re>)`;
+  }
+  return `... (truncated: showing ${shown} of ${totalSymbolLines} lines; re-run with --max-lines 0 for full body)`;
+}
+
+/** Exact per-variant truncation footer emitted by `formatBodyText` when
+ *  `variant.truncated === true`. */
+function formatVariantTruncationFooter(
+  shownPath: string,
+  variant: BodyVariant,
+  parentTruncatedBy: BodyTruncationCause | undefined,
+): string {
+  const shown =
+    (variant.symbolEndLine ?? variant.endLine) - (variant.symbolStartLine ?? variant.startLine) + 1;
+  const byBudget = (variant.truncatedBy ?? parentTruncatedBy) === "budget";
+  if (byBudget) {
+    return shown < variant.totalSymbolLines
+      ? `... (truncated by --budget: showing ${shown} of ${variant.totalSymbolLines} lines; use ${shownPath}:<line> --max-lines 80 for another section or c80 outline ${shownPath} --match <re>)`
+      : `... (truncated by --budget; use ${shownPath}:<line> --max-lines 80 or c80 outline ${shownPath} --match <re>)`;
+  }
+  return `... (truncated: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`;
+}
+
 /** Upper-bound UTF-8 byte cost of the budget-truncation footer line(s) emitted
  *  by `formatBodyText` (including leading newline). Reserved only once an item
  *  overflows `maxBytes` so untruncated outputs never lose budget. */
 function budgetTruncationFooterReserveBytes(shownPath: string, totalLines: number, maxVariants?: number): number {
   const maxDigits = Math.max(totalLines, 1);
-  const bodyFooterA = `... (truncated by --budget: showing ${maxDigits} of ${maxDigits} lines; re-run with --budget 0 for full body or c80 outline ${shownPath} --match <re>)`;
-  const bodyFooterB = "... (imports truncated by --budget; re-run with --budget 0 for full output)";
-  const bodyFooterC = `... (truncated by --budget; re-run with --budget 0 for full body) [or c80 outline ${shownPath} --match <re>]`;
+  const bodyFooterA = `... (truncated by --budget: showing ${maxDigits} of ${maxDigits} lines; use ${shownPath}:<line> --max-lines 80 for another section or c80 outline ${shownPath} --match <re>)`;
+  const bodyFooterB = BODY_IMPORTS_TRUNCATED_FOOTER;
+  const bodyFooterB2 = BODY_IMPORTS_OMITTED_FOOTER;
+  const bodyFooterC = `... (truncated by --budget; use ${shownPath}:<line> --max-lines 80 or c80 outline ${shownPath} --match <re>)`;
   let maxFooterBytes = Math.max(
     Buffer.byteLength(bodyFooterA, "utf8"),
     Buffer.byteLength(bodyFooterB, "utf8"),
+    Buffer.byteLength(bodyFooterB2, "utf8"),
     Buffer.byteLength(bodyFooterC, "utf8"),
   );
   if (maxVariants !== undefined && maxVariants > 1) {
@@ -3211,16 +3193,50 @@ export function applyBodyBudget(
     const header = `${result.symbol} (${result.kind}, ${result.languageId}, ${origVariantCount} #[cfg] variants) in ${shownPath}${reexportSuffix}`;
     const headerBytes = Buffer.byteLength(header, "utf8") + 1;
 
-    // Untruncated fit check without subtracting any truncation-footer reserve.
-    let fullVariantsBytes = headerBytes + dedupedNoteBytes;
+    // Untruncated fit check without subtracting any truncation-footer reserve;
+    // include exact rendered per-variant footers only for already-truncated variants.
+    const existingOmittedVariants =
+      result.totalVariants !== undefined ? Math.max(0, result.totalVariants - result.variants.length) : 0;
+    const existingOmittedVariantsFooterBytes =
+      existingOmittedVariants > 0
+        ? 1 +
+          Buffer.byteLength(
+            `... (+${existingOmittedVariants} more #[cfg] ${existingOmittedVariants === 1 ? "variant" : "variants"} omitted by --budget)`,
+            "utf8",
+          )
+        : 0;
+    let fullVariantsBytesNoFooters = headerBytes + dedupedNoteBytes + existingOmittedVariantsFooterBytes;
+    let existingVariantFootersBytes = 0;
+    let budgetParentVariantFootersBytes = 0;
+    let anyPreTruncatedVariant = false;
     let maxVariantTotalLines = result.totalSymbolLines;
     for (let i = 0; i < result.variants.length; i++) {
       const v = result.variants[i];
       const subHeader = `--- ${v.cfg} (${shownPath}:${v.startLine}-${v.endLine}) ---`;
-      fullVariantsBytes += (i > 0 ? 1 : 0) + Buffer.byteLength(subHeader, "utf8") + 1;
-      fullVariantsBytes += formattedTextBytes(v.body, v.endLine, raw);
+      fullVariantsBytesNoFooters += (i > 0 ? 1 : 0) + Buffer.byteLength(subHeader, "utf8") + 1;
+      fullVariantsBytesNoFooters += formattedTextBytes(v.body, v.endLine, raw);
+      if (v.truncated) {
+        anyPreTruncatedVariant = true;
+        existingVariantFootersBytes +=
+          1 + Buffer.byteLength(formatVariantTruncationFooter(shownPath, v, result.truncatedBy), "utf8");
+        budgetParentVariantFootersBytes +=
+          1 + Buffer.byteLength(formatVariantTruncationFooter(shownPath, v, "budget"), "utf8");
+      }
       maxVariantTotalLines = Math.max(maxVariantTotalLines, v.totalSymbolLines, v.endLine - v.startLine + 1);
     }
+    const existingTailFooterBytes =
+      !anyPreTruncatedVariant &&
+      existingOmittedVariants === 0 &&
+      result.truncated &&
+      result.truncatedBy === "budget" &&
+      result.importsTruncated === true
+        ? 1 +
+          Buffer.byteLength(
+            result.imports === undefined ? BODY_IMPORTS_OMITTED_FOOTER : BODY_IMPORTS_TRUNCATED_FOOTER,
+            "utf8",
+          )
+        : 0;
+    const fullVariantsBytes = fullVariantsBytesNoFooters + existingVariantFootersBytes + existingTailFooterBytes;
     if (fullVariantsBytes <= maxBytes) {
       if (result.imports === undefined) {
         return result;
@@ -3228,6 +3244,45 @@ export function applyBodyBudget(
       const fullImpCheck = budgetImportsSlice(result.imports, shownPath, Math.max(0, maxBytes - fullVariantsBytes), raw);
       if (!fullImpCheck.didTruncate) {
         return result;
+      }
+      const partialTailFooterBytes =
+        !anyPreTruncatedVariant && existingOmittedVariants === 0
+          ? 1 + Buffer.byteLength(BODY_IMPORTS_TRUNCATED_FOOTER, "utf8")
+          : 0;
+      const partialImpAvail =
+        maxBytes - fullVariantsBytesNoFooters - budgetParentVariantFootersBytes - partialTailFooterBytes;
+      if (partialImpAvail > 0) {
+        const partialImp = budgetImportsSlice(result.imports, shownPath, partialImpAvail, raw);
+        if (partialImp.imports !== undefined) {
+          return {
+            ...result,
+            imports: partialImp.imports,
+            truncated: true,
+            truncatedBy: "budget",
+            importsTruncated: true,
+          };
+        }
+      }
+      const omittedTailFooterBytes =
+        !anyPreTruncatedVariant && existingOmittedVariants === 0
+          ? 1 + Buffer.byteLength(BODY_IMPORTS_OMITTED_FOOTER, "utf8")
+          : 0;
+      const variantsWithOmittedFooterBytes =
+        fullVariantsBytesNoFooters + budgetParentVariantFootersBytes + omittedTailFooterBytes;
+      if (
+        variantsWithOmittedFooterBytes <= maxBytes ||
+        (opts?.strictMaxBytes !== true &&
+          maxBytes <= BODY_SHELL_SAFE_BYTES &&
+          variantsWithOmittedFooterBytes <= BODY_SHELL_SAFE_BYTES)
+      ) {
+        const next: BodyResult = {
+          ...result,
+          truncated: true,
+          truncatedBy: "budget",
+          importsTruncated: true,
+        };
+        delete next.imports;
+        return next;
       }
     }
 
@@ -3251,9 +3306,12 @@ export function applyBodyBudget(
         break;
       }
       const vFullBytes = formattedTextBytes(v.body, v.endLine, raw);
-      if (vFullBytes <= bodyAvail) {
+      const vExistingFooterBytes = v.truncated
+        ? 1 + Buffer.byteLength(formatVariantTruncationFooter(shownPath, v, "budget"), "utf8")
+        : 0;
+      if (vFullBytes + vExistingFooterBytes <= bodyAvail) {
         keptVariants.push(v);
-        remaining -= subHeaderBytes + vFullBytes;
+        remaining -= subHeaderBytes + vFullBytes + vExistingFooterBytes;
         continue;
       }
       if (keptVariants.length > 0) {
@@ -3353,41 +3411,83 @@ export function applyBodyBudget(
       : result.anchoredLine;
 
   // Keep the untruncated fit check free of footer reserve so outputs that fit
-  // whole never lose budget.
-  const fullBodyMaxBytes = maxBytes - headerBytes - dedupedNoteBytes - existingPreambleBytes;
+  // whole never lose budget; include the exact rendered footer when `result` is
+  // already truncated (e.g. via `--max-lines`).
+  const baseNonBodyBytes = headerBytes + dedupedNoteBytes + existingPreambleBytes;
+  const fullBodyMaxBytes = maxBytes - baseNonBodyBytes;
   const fullBodyBytes = formattedTextBytes(result.body, fullEndLine, raw);
-  if (fullBodyBytes <= fullBodyMaxBytes) {
+  const shownLines =
+    (result.symbolEndLine ?? result.endLine) - (result.symbolStartLine ?? result.startLine) + 1;
+  const existingFooterBytes = result.truncated
+    ? 1 +
+      Buffer.byteLength(
+        formatSingleTruncationFooter(
+          shownPath,
+          shownLines,
+          result.totalSymbolLines,
+          result.truncatedBy,
+          result.importsTruncated,
+          result.imports !== undefined,
+        ),
+        "utf8",
+      )
+    : 0;
+  if (fullBodyBytes + existingFooterBytes <= fullBodyMaxBytes) {
     if (result.imports === undefined) {
       return result;
     }
     const fullImpCheck = budgetImportsSlice(
       result.imports,
       shownPath,
-      Math.max(0, fullBodyMaxBytes - fullBodyBytes),
+      Math.max(0, fullBodyMaxBytes - fullBodyBytes - existingFooterBytes),
       raw,
     );
     if (!fullImpCheck.didTruncate) {
       return result;
     }
-    // Body fits whole and only imports overflow: reserve the exact imports-only
-    // footer instead of the longer body-truncation footer so moderate budgets
-    // retain partial imports cleanly within `maxBytes`.
-    const importsFooterReserveBytes =
-      1 + Buffer.byteLength("... (imports truncated by --budget; re-run with --budget 0 for full output)", "utf8");
-    const impRemainingWithFooter = fullBodyMaxBytes - fullBodyBytes - importsFooterReserveBytes;
-    if (impRemainingWithFooter >= 0) {
-      const impBudgeted = budgetImportsSlice(result.imports, shownPath, impRemainingWithFooter, raw);
+    // Body fits whole and only imports overflow: reserve the exact footer
+    // `formatBodyText` will render once `truncatedBy` switches to `"budget"`
+    // (including the longer `showing N of M lines` footer when `shown < total`),
+    // falling through to body truncation whenever it would overflow the ceiling.
+    const partialFooterReserve =
+      1 +
+      Buffer.byteLength(
+        formatSingleTruncationFooter(shownPath, shownLines, result.totalSymbolLines, "budget", true, true),
+        "utf8",
+      );
+    const partialImpAvail = fullBodyMaxBytes - fullBodyBytes - partialFooterReserve;
+    if (partialImpAvail > 0) {
+      const partialImp = budgetImportsSlice(result.imports, shownPath, partialImpAvail, raw);
+      if (partialImp.imports !== undefined) {
+        return {
+          ...result,
+          imports: partialImp.imports,
+          truncated: true,
+          truncatedBy: "budget",
+          importsTruncated: true,
+        };
+      }
+    }
+    const omittedFooterReserve =
+      1 +
+      Buffer.byteLength(
+        formatSingleTruncationFooter(shownPath, shownLines, result.totalSymbolLines, "budget", true, false),
+        "utf8",
+      );
+    const bodyWithOmittedFooterBytes = baseNonBodyBytes + fullBodyBytes + omittedFooterReserve;
+    if (
+      bodyWithOmittedFooterBytes <= maxBytes ||
+      (opts?.strictMaxBytes !== true &&
+        maxBytes <= BODY_SHELL_SAFE_BYTES &&
+        bodyWithOmittedFooterBytes <= BODY_SHELL_SAFE_BYTES)
+    ) {
       const next: BodyResult = {
         ...result,
         truncated: true,
         truncatedBy: "budget",
         importsTruncated: true,
       };
-      if (impBudgeted.imports !== undefined) {
-        next.imports = impBudgeted.imports;
-      } else {
-        delete next.imports;
-      }
+      delete next.imports;
       return next;
     }
   }
@@ -3660,6 +3760,7 @@ export function applyBatchBodyBudget<T extends BatchBodyBudgetItem>(
         reexportPath: res.reexportedFrom ? opts?.headerPathFor?.(res.reexportedFrom.file) : undefined,
         anchorLine: opts?.anchorLineFor?.(items[idx]),
         anchorContext: opts?.anchorContext,
+        strictMaxBytes: true,
       });
       const replacedItem = { ...items[idx], result: capped };
       replacements.set(idx, replacedItem);
@@ -3793,20 +3894,7 @@ export function formatBodyText(
       appendFormattedCodeLines(out, variant.body, variant.startLine, variant.endLine, raw);
       if (variant.truncated) {
         anyVariantTruncated = true;
-        const shown =
-          (variant.symbolEndLine ?? variant.endLine) - (variant.symbolStartLine ?? variant.startLine) + 1;
-        const byBudget = (variant.truncatedBy ?? result.truncatedBy) === "budget";
-        if (byBudget) {
-          out.push(
-            shown < variant.totalSymbolLines
-              ? `... (truncated by --budget: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --budget 0 for full body or c80 outline ${shownPath} --match <re>)`
-              : `... (truncated by --budget; re-run with --budget 0 for full body) [or c80 outline ${shownPath} --match <re>]`,
-          );
-        } else {
-          out.push(
-            `... (truncated: showing ${shown} of ${variant.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
-          );
-        }
+        out.push(formatVariantTruncationFooter(shownPath, variant, result.truncatedBy));
       }
     }
     const omittedVariants =
@@ -3822,9 +3910,7 @@ export function formatBodyText(
       result.importsTruncated === true
     ) {
       out.push(
-        result.imports === undefined
-          ? "... (imports omitted by --budget; re-run with --budget 0 for full output)"
-          : "... (imports truncated by --budget; re-run with --budget 0 for full output)",
+        result.imports === undefined ? BODY_IMPORTS_OMITTED_FOOTER : BODY_IMPORTS_TRUNCATED_FOOTER,
       );
     }
     return out.join("\n");
@@ -3839,27 +3925,16 @@ export function formatBodyText(
   if (result.truncated) {
     const shown =
       (result.symbolEndLine ?? result.endLine) - (result.symbolStartLine ?? result.startLine) + 1;
-    if (result.truncatedBy === "budget") {
-      if (shown < result.totalSymbolLines) {
-        out.push(
-          `... (truncated by --budget: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --budget 0 for full body or c80 outline ${shownPath} --match <re>)`,
-        );
-      } else if (result.importsTruncated === true) {
-        out.push(
-          result.imports === undefined
-            ? "... (imports omitted by --budget; re-run with --budget 0 for full output)"
-            : "... (imports truncated by --budget; re-run with --budget 0 for full output)",
-        );
-      } else {
-        out.push(
-          `... (truncated by --budget; re-run with --budget 0 for full body) [or c80 outline ${shownPath} --match <re>]`,
-        );
-      }
-    } else {
-      out.push(
-        `... (truncated: showing ${shown} of ${result.totalSymbolLines} lines; re-run with --max-lines 0 for full body)`,
-      );
-    }
+    out.push(
+      formatSingleTruncationFooter(
+        shownPath,
+        shown,
+        result.totalSymbolLines,
+        result.truncatedBy,
+        result.importsTruncated,
+        result.imports !== undefined,
+      ),
+    );
   }
   if (result.imports !== undefined) {
     appendImportsSection(out, shownPath, result.imports, raw);
@@ -3933,7 +4008,59 @@ function resolveImportStatementAtLine(
       maxLines: 0,
       context: 0,
     });
-    if (targetLine1 < fullWithDoc.startLine || targetLine1 > fullWithDoc.endLine) {
+    // Rust crate/module inner docs (`//!`, `/*! ... */`) and inner attributes
+    // (`#![...]`, single- or multi-line) belong to the file header, never to a
+    // following `use` statement.
+    let effectiveDocStart1 = fullWithDoc.startLine;
+    if (languageId === "rust" && effectiveDocStart1 < stmt.startIdx + 1) {
+      const normalized = lines.join("\n");
+      const lineStarts = buildBodyLineStarts(lines);
+      let afterInner0 = effectiveDocStart1 - 1;
+      let i = effectiveDocStart1 - 1;
+      while (i < stmt.startIdx) {
+        const line = lines[i] ?? "";
+        const ws = line.length - line.trimStart().length;
+        const offset = lineStarts[i] + ws;
+        if (line.startsWith("//!", ws)) {
+          afterInner0 = i + 1;
+          i += 1;
+          continue;
+        }
+        if (normalized[offset] === "#") {
+          const attrEnd = skipRustAttribute(normalized, offset, true);
+          if (attrEnd > offset) {
+            let cur = attrEnd;
+            while (cur < normalized.length) {
+              while (cur < normalized.length && (normalized[cur] === " " || normalized[cur] === "\t")) {
+                cur += 1;
+              }
+              if (normalized[cur] === "#") {
+                const nextEnd = skipRustAttribute(normalized, cur, true);
+                if (nextEnd > cur) {
+                  cur = nextEnd;
+                  continue;
+                }
+              }
+              break;
+            }
+            const endLine0 = bodyLineIndexAt(lineStarts, cur - 1);
+            afterInner0 = Math.min(stmt.startIdx, endLine0 + 1);
+            i = afterInner0;
+            continue;
+          }
+        }
+        if (normalized[offset] === "/" && normalized[offset + 1] === "*" && normalized[offset + 2] === "!") {
+          const blockEnd = skipRustBlockComment(normalized, offset);
+          const endLine0 = bodyLineIndexAt(lineStarts, Math.max(offset, blockEnd - 1));
+          afterInner0 = Math.min(stmt.startIdx, endLine0 + 1);
+          i = afterInner0;
+          continue;
+        }
+        i += 1;
+      }
+      effectiveDocStart1 = Math.min(stmt.startIdx + 1, afterInner0 + 1);
+    }
+    if (targetLine1 < effectiveDocStart1 || targetLine1 > fullWithDoc.endLine) {
       continue;
     }
     const rawSym = lines
@@ -3952,9 +4079,10 @@ function resolveImportStatementAtLine(
       noDoc,
       maxLines,
       context,
+      ...(effectiveDocStart1 > fullWithDoc.startLine ? { minStartLine: effectiveDocStart1 } : {}),
     });
     return {
-      fullStartLine: fullWithDoc.startLine,
+      fullStartLine: effectiveDocStart1,
       fullEndLine: fullWithDoc.endLine,
       stmtStartLine1: stmt.startIdx + 1,
       stmtEndLine1: stmt.endIdx + 1,
@@ -3992,8 +4120,14 @@ async function bodyWithExtractorInternal(
   let rawText: string;
   try {
     rawText = fs.readFileSync(canonFile, "utf8");
-  } catch {
-    return { status: "not-found", message: `file not found: ${params.file}` };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") {
+      return { status: "not-found", message: `file not found: ${params.file}` };
+    }
+    const ioErr = new Error(`read failed (${code ?? "IO"}): ${params.file}`) as Error & { code?: string };
+    ioErr.code = "io-error";
+    throw ioErr;
   }
 
   const lines = splitNormalizedLines(rawText);
@@ -4123,6 +4257,32 @@ async function bodyWithExtractorInternal(
   }
 
   if (resolved.status === "not-found") {
+    // Top-of-file header region extraction for `<file>:<line>` when no symbol,
+    // import statement, or Rust macro invocation matched at that line.
+    if (params.target.kind === "line") {
+      const headerSlice = extractFileHeaderSlice(rawText, params.languageId, params.target.line, {
+        maxLines: params.maxLines,
+        context,
+      });
+      if (headerSlice !== undefined) {
+        return finishOk({
+          symbol: "<header>",
+          kind: "header",
+          file: canonFile,
+          languageId: params.languageId,
+          startLine: headerSlice.startLine,
+          endLine: headerSlice.endLine,
+          ...(headerSlice.symbolStartLine !== undefined ? { symbolStartLine: headerSlice.symbolStartLine } : {}),
+          ...(headerSlice.symbolEndLine !== undefined ? { symbolEndLine: headerSlice.symbolEndLine } : {}),
+          defLine: headerSlice.defLine,
+          totalSymbolLines: headerSlice.totalHeaderLines,
+          truncated: headerSlice.truncated,
+          ...(headerSlice.truncated ? { truncatedBy: "max-lines" as const } : {}),
+          ...(headerSlice.anchoredLine !== undefined ? { anchoredLine: headerSlice.anchoredLine } : {}),
+          body: headerSlice.text,
+        });
+      }
+    }
 
     if (params.languageId === "rust" && params.target.kind === "symbol") {
       const parsedSpec = splitQualifiedCallableSpec(params.target.symbolSpec.trim());

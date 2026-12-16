@@ -12,6 +12,7 @@ import { randomUUID } from "crypto";
 import { StringDecoder } from "string_decoder";
 import { fileURLToPath, pathToFileURL } from "url";
 import { canonicalRoot, lockPathFor, socketPathFor } from "./paths";
+import { currentPidNamespace, isLockOwnerAlive } from "./daemonClient";
 import {
   SKIP_DIRS,
   discoverWorkspaceLanguages,
@@ -49,6 +50,7 @@ import {
   normalizeWorkspaceSymbols,
   preserveExplicitTargetSuffix,
   resolveFindResultLanguageId,
+  rustAllSymbolsQuery,
   selectExactBareCandidates,
   type BatchFindItem,
   type RankedFindCandidate,
@@ -167,14 +169,19 @@ function tryConnect(pathToSocket: string, timeoutMs = 300): Promise<boolean> {
   });
 }
 
-async function waitForSocket(timeoutMs: number, ownerPid?: number): Promise<boolean> {
+async function waitForSocket(
+  timeoutMs: number,
+  ownerPid?: number,
+  ownerNs?: string,
+  myNs?: string,
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await tryConnect(socketPath)) {
       return true;
     }
-    // If the starting owner died before listening, do not stall the full 10s.
-    if (ownerPid !== undefined && !pidAlive(ownerPid)) {
+    // If a same-namespace starting owner died before listening, do not stall the full 10s.
+    if (ownerPid !== undefined && !isLockOwnerAlive(ownerPid, ownerNs, myNs, pidAlive)) {
       return await tryConnect(socketPath);
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -193,23 +200,29 @@ function lockAgeMs(): number {
 /** Atomically take startup ownership. Returns false when another live daemon
  *  already owns this root.
  *
- *  Ownership is a pid+token written INSIDE the lock directory. A contender
- *  reads the owner pid: alive means "wait for its socket" (never evict a
- *  starting daemon, which is what made two daemons listen); dead means a
- *  SIGKILL left the lock behind and it can be removed immediately. A lock with
- *  no pid yet is a starter between `mkdir` and the pid write (a host preload or
- *  a slow filesystem can widen that window), so it gets a grace period rather
+ *  Ownership is an owner token + optional Linux PID namespace + pid written
+ *  INSIDE the lock directory (`owner` -> `ns` -> `pid`). A contender reads
+ *  those in reverse order: alive in the same PID namespace means "wait for its
+ *  socket"; a foreign PID namespace gets a bounded cross-namespace socket grace
+ *  (never trusting cross-namespace PIDs that can collide with local processes)
+ *  before atomic eviction; dead means a SIGKILL left the lock behind and it can
+ *  be removed immediately. A lock with no pid yet gets a grace period rather
  *  than being mistaken for garbage. The token is re-checked after `listen`. */
 async function acquireLock(): Promise<boolean> {
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   const START_GRACE_MS = 10_000;
   const SOCKET_WAIT_MS = 10_000;
+  const CROSS_NS_SOCKET_WAIT_MS = 1_500;
+  const myNs = currentPidNamespace();
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       fs.mkdirSync(lockPath, { recursive: false, mode: 0o700 });
-      // Write `owner` before `pid` so any contender observing a live `pid`
-      // already sees its owner token.
+      // Write `owner` and `ns` before `pid` so any contender observing a `pid`
+      // already sees its owner token and PID namespace.
       fs.writeFileSync(path.join(lockPath, "owner"), ownerToken);
+      if (myNs !== undefined) {
+        fs.writeFileSync(path.join(lockPath, "ns"), myNs);
+      }
       fs.writeFileSync(path.join(lockPath, "pid"), String(process.pid));
       return true;
     } catch (err) {
@@ -217,35 +230,54 @@ async function acquireLock(): Promise<boolean> {
       if (code !== "EEXIST") {
         throw err;
       }
-      // Learn the owner (capturing `inspectedOwner` alongside `ownerPid` so a
-      // brand-new starter that replaces the lock later cannot share the same
-      // inspected identity). Wait through the mkdir→pid window, and bail out
-      // the moment a socket answers.
+      // Learn the owner (reading `pid` before `ns` and `owner`, reverse of
+      // write order, so observing `ownerPid` guarantees `ownerNs` and
+      // `inspectedOwner` are already present). Wait through the mkdir→pid
+      // window, and bail out the moment a socket answers.
       let ownerPid: number | undefined;
+      let ownerNs: string | undefined;
       let inspectedOwner: string | undefined;
-      const learnDeadline = Date.now() + START_GRACE_MS;
+      const learnStart = Date.now();
+      const learnDeadline = learnStart + START_GRACE_MS;
       while (Date.now() < learnDeadline) {
-        inspectedOwner = readLockOwner();
         ownerPid = readLockPid();
+        ownerNs = readLockNs();
+        inspectedOwner = readLockOwner();
         if (ownerPid !== undefined) {
           break;
         }
         if (await tryConnect(socketPath)) {
           return false;
         }
-        if (lockAgeMs() > START_GRACE_MS) {
+        const isForeignNs = ownerNs !== undefined && myNs !== undefined && ownerNs !== myNs;
+        const effectiveGrace = isForeignNs ? CROSS_NS_SOCKET_WAIT_MS : START_GRACE_MS;
+        if (lockAgeMs() > effectiveGrace || Date.now() - learnStart >= effectiveGrace) {
           break; // genuinely stale: old and still pid-less
         }
         await sleep(50);
       }
-      if (ownerPid !== undefined && ownerPid !== process.pid && pidAlive(ownerPid)) {
-        if (await waitForSocket(SOCKET_WAIT_MS, ownerPid)) {
+      const differentNs = ownerNs !== undefined && myNs !== undefined && ownerNs !== myNs;
+      if (differentNs) {
+        // Cross-namespace PIDs cannot be trusted for liveness; probe the shared
+        // socket for at most CROSS_NS_SOCKET_WAIT_MS total (including any time
+        // already spent waiting through the mkdir->pid window) before evicting.
+        const remainingCrossNsWait = Math.max(0, CROSS_NS_SOCKET_WAIT_MS - (Date.now() - learnStart));
+        if (remainingCrossNsWait > 0 && (await waitForSocket(remainingCrossNsWait))) {
+          return false;
+        }
+      } else if (
+        ownerPid !== undefined &&
+        ownerPid !== process.pid &&
+        isLockOwnerAlive(ownerPid, ownerNs, myNs, pidAlive)
+      ) {
+        if (await waitForSocket(SOCKET_WAIT_MS, ownerPid, ownerNs, myNs)) {
           return false;
         }
       }
-      // Dead pid (SIGKILL) or a stuck owner with no listener: evict atomically
-      // via rename to a unique tomb before deleting, so a racing live starter
-      // that just replaced the lock cannot have its directory deleted under it.
+      // Dead pid (SIGKILL), dead cross-namespace lock, or a stuck owner with no
+      // listener: evict atomically via rename to a unique tomb before deleting,
+      // so a racing live starter that just replaced the lock cannot have its
+      // directory deleted under it.
       if (await tryConnect(socketPath)) {
         return false;
       }
@@ -255,14 +287,19 @@ async function acquireLock(): Promise<boolean> {
       } catch {
         continue;
       }
-      const movedOwner = readFileTrimmed(path.join(tomb, "owner"));
       const movedPid = readPositiveInt(path.join(tomb, "pid"));
+      const movedNs = readFileTrimmed(path.join(tomb, "ns"));
+      const movedOwner = readFileTrimmed(path.join(tomb, "owner"));
+      const movedDifferentNs = movedNs !== undefined && myNs !== undefined && movedNs !== myNs;
       const movedLiveStarter =
         (movedPid !== undefined &&
+          !movedDifferentNs &&
           movedPid !== process.pid &&
-          pidAlive(movedPid) &&
-          (movedOwner === undefined || movedOwner !== inspectedOwner || movedPid !== ownerPid)) ||
-        (movedPid === undefined && (movedOwner !== inspectedOwner || ownerPid !== undefined));
+          isLockOwnerAlive(movedPid, movedNs, myNs, pidAlive) &&
+          (movedOwner === undefined || movedOwner !== inspectedOwner || movedPid !== ownerPid || movedNs !== ownerNs)) ||
+        (movedPid === undefined &&
+          !movedDifferentNs &&
+          (movedOwner !== inspectedOwner || movedNs !== ownerNs || ownerPid !== undefined));
       if (movedLiveStarter) {
         try {
           fs.renameSync(tomb, lockPath);
@@ -275,7 +312,7 @@ async function acquireLock(): Promise<boolean> {
             // best effort
           }
         }
-        if (await waitForSocket(SOCKET_WAIT_MS, movedPid)) {
+        if (await waitForSocket(SOCKET_WAIT_MS, movedPid, movedNs, myNs)) {
           return false;
         }
         continue;
@@ -310,6 +347,10 @@ function readPositiveInt(p: string): number | undefined {
 
 function readLockPid(): number | undefined {
   return readPositiveInt(path.join(lockPath, "pid"));
+}
+
+function readLockNs(): string | undefined {
+  return readFileTrimmed(path.join(lockPath, "ns"));
 }
 
 function readLockOwner(): string | undefined {
@@ -772,7 +813,9 @@ async function queryDirectWorkspaceSymbols(
             ...(opts.kindFilter !== undefined ? { kindFilter: opts.kindFilter } : {}),
             ...(opts.fileFilter !== undefined ? { fileFilter: opts.fileFilter } : {}),
           };
-          const rawFirst = await handle.workspaceSymbols(term.lspQuery);
+          const lspQueryFor = (q: string): string =>
+            target.languageId === "rust" ? rustAllSymbolsQuery(q) : q;
+          const rawFirst = await handle.workspaceSymbols(lspQueryFor(term.lspQuery));
           let rawCapped = Array.isArray(rawFirst) && rawFirst.length >= RAW_WORKSPACE_SYMBOL_CAP_THRESHOLD;
           let normalized =
             Array.isArray(rawFirst) && rawFirst.length > 0
@@ -789,7 +832,7 @@ async function queryDirectWorkspaceSymbols(
             let anyRetryCapped = false;
             let anyRetryUncappedWithHits = false;
             for (const retryQuery of retryQueries) {
-              const rawRetry = await handle.workspaceSymbols(retryQuery);
+              const rawRetry = await handle.workspaceSymbols(lspQueryFor(retryQuery));
               const retryLen = Array.isArray(rawRetry) ? rawRetry.length : 0;
               if (retryLen >= RAW_WORKSPACE_SYMBOL_CAP_THRESHOLD) {
                 anyRetryCapped = true;
@@ -1651,8 +1694,18 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         return { warming: true, languageId, projectRoot };
       }
       const targetFile =
-        typeof params.targetFile === "string" ? canonicalRoot(path.isAbsolute(params.targetFile) ? params.targetFile : path.resolve(repoRoot, params.targetFile)) : undefined;
-      const targetUri = targetFile !== undefined ? pathToFileURL(targetFile).href : undefined;
+        typeof params.targetFile === "string"
+          ? canonicalRoot(path.isAbsolute(params.targetFile) ? params.targetFile : path.resolve(repoRoot, params.targetFile))
+          : undefined;
+      let targetFileIsRegular = false;
+      if (targetFile !== undefined) {
+        try {
+          targetFileIsRegular = fs.statSync(targetFile).isFile();
+        } catch {
+          targetFileIsRegular = false;
+        }
+      }
+      const targetUri = targetFile !== undefined && targetFileIsRegular ? pathToFileURL(targetFile).href : undefined;
       const typeName = String(params.typeName ?? "");
       if (targetUri !== undefined) {
         await ensureOpenAndSync(projectRoot, languageId, [targetUri]);
@@ -1724,7 +1777,25 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
         typeof params.targetFile === "string"
           ? canonicalRoot(path.isAbsolute(params.targetFile) ? params.targetFile : path.resolve(repoRoot, params.targetFile))
           : undefined;
-      const targetUri = targetFile !== undefined ? pathToFileURL(targetFile).href : undefined;
+      const rawTargetFiles = Array.isArray(params.targetFiles) ? params.targetFiles : undefined;
+      const itemTargetFiles: Array<string | undefined> = typeNames.map((_, idx) => {
+        const entry = rawTargetFiles?.[idx];
+        if (typeof entry === "string" && entry.length > 0) {
+          return canonicalRoot(path.isAbsolute(entry) ? entry : path.resolve(repoRoot, entry));
+        }
+        return targetFile;
+      });
+      const targetUrisToOpen: string[] = [];
+      for (const tf of itemTargetFiles) {
+        if (tf === undefined) continue;
+        try {
+          if (fs.statSync(tf).isFile()) {
+            targetUrisToOpen.push(pathToFileURL(tf).href);
+          }
+        } catch {
+          // ignore unreadable/missing paths during sync
+        }
+      }
       const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
       const budgetSpecified = params.budgetSpecified !== false;
       const rawBudget =
@@ -1733,8 +1804,8 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           : DEFAULT_SHAPE_BATCH_BUDGET;
       const batchBudget = budgetSpecified ? rawBudget : DEFAULT_SHAPE_BATCH_BUDGET;
       const maxBatchBytes = !budgetSpecified ? SHAPE_SHELL_SAFE_BYTES : batchBudget > 0 ? batchBudget * 4 : 0;
-      if (targetUri !== undefined) {
-        await ensureOpenAndSync(projectRoot, languageId, [targetUri]);
+      if (targetUrisToOpen.length > 0) {
+        await ensureOpenAndSync(projectRoot, languageId, targetUrisToOpen);
       } else {
         await disk.sync(projectRoot, languageId, []);
       }
@@ -1837,6 +1908,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                     retryIndices.add(i);
                   }
                 : undefined;
+            const itemTargetFile = itemTargetFiles[i];
             try {
               const outcome = await handle.shape(
                 {
@@ -1845,7 +1917,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   budget: itemBudget,
                   ...(maxBatchBytes > 0 ? { batchSlot: true } : {}),
                   ...(seenTransitive.size > 0 ? { seenTransitive: [...seenTransitive] } : {}),
-                  ...(targetFile !== undefined ? { targetFile } : {}),
+                  ...(itemTargetFile !== undefined ? { targetFile: itemTargetFile } : {}),
                   projectRoot,
                   workspaceRoot,
                 },
@@ -2106,13 +2178,18 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           continue;
         }
         const file = canonicalRoot(path.isAbsolute(rawPath) ? rawPath : path.resolve(repoRoot, rawPath));
-        let isFile = false;
+        let stat: fs.Stats | undefined;
         try {
-          isFile = fs.statSync(file).isFile();
-        } catch {
-          isFile = false;
+          stat = fs.statSync(file);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code !== "ENOENT" && code !== "ENOTDIR") {
+            results[i] = { target: targetRaw, status: "error", message: `read failed (${code ?? "IO"}): ${rawPath}` };
+            continue;
+          }
+          stat = undefined;
         }
-        if (!isFile) {
+        if (stat === undefined || !stat.isFile()) {
           results[i] = { target: targetRaw, status: "not-found", message: `file not found: ${rawPath}` };
           continue;
         }
@@ -2446,13 +2523,18 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           continue;
         }
         const file = canonicalRoot(path.isAbsolute(rawPath) ? rawPath : path.resolve(repoRoot, rawPath));
-        let isFile = false;
+        let stat: fs.Stats | undefined;
         try {
-          isFile = fs.statSync(file).isFile();
-        } catch {
-          isFile = false;
+          stat = fs.statSync(file);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code !== "ENOENT" && code !== "ENOTDIR") {
+            results[i] = { target: targetRaw, status: "error", message: `read failed (${code ?? "IO"}): ${rawPath}` };
+            continue;
+          }
+          stat = undefined;
         }
-        if (!isFile) {
+        if (stat === undefined || !stat.isFile()) {
           results[i] = { target: targetRaw, status: "not-found", message: `file not found: ${rawPath}` };
           continue;
         }
@@ -3064,13 +3146,18 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           continue;
         }
         const file = canonicalRoot(path.isAbsolute(rawPath) ? rawPath : path.resolve(repoRoot, rawPath));
-        let isFile = false;
+        let stat: fs.Stats | undefined;
         try {
-          isFile = fs.statSync(file).isFile();
-        } catch {
-          isFile = false;
+          stat = fs.statSync(file);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code !== "ENOENT" && code !== "ENOTDIR") {
+            results[i] = { target: targetRaw, status: "error", message: `read failed (${code ?? "IO"}): ${rawPath}` };
+            continue;
+          }
+          stat = undefined;
         }
-        if (!isFile) {
+        if (stat === undefined || !stat.isFile()) {
           results[i] = { target: targetRaw, status: "not-found", message: `file not found: ${rawPath}` };
           continue;
         }

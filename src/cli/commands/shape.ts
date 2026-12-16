@@ -7,8 +7,8 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
-import { ensureDaemon, requestOnce } from "../daemonClient";
+import { canonicalRoot, repoRootFor, resolveCommandFilePath, validateExplicitRoot } from "../paths";
+import { requestWithRetry } from "../daemonClient";
 import { languagesAtRoot, projectRootForFile, projectRootForLanguage } from "../projectPool";
 import { languageForFile, parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
 import {
@@ -19,7 +19,7 @@ import {
 import { isInsideWorkspace } from "../callersCore";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import { DEFAULT_SHAPE_BATCH_BUDGET, SHAPE_SHELL_SAFE_BYTES, sliceUtf8Safe, type ShapeResult } from "../shapeCore";
-import type { BatchShapeItem, BatchShapeResult, CliEnvelope, CliErrorCode } from "../protocol";
+import type { BatchShapeItem, BatchShapeResult, CliEnvelope, CliErrorCode, CliMeta } from "../protocol";
 import { EXIT_OK, EXIT_REFUSAL } from "../protocol";
 
 export interface ShapeOptions {
@@ -45,10 +45,23 @@ export interface ShapeOutcome {
 }
 
 export type DaemonBatchItem =
-  | { typeName: string; status: "ok"; shape: ShapeResult }
-  | { typeName: string; status: "ambiguous"; candidates?: AmbiguousCandidate[] }
-  | { typeName: string; status: "not-found" }
-  | { typeName: string; status: "error"; message: string; errorCode?: string };
+  | { typeName: string; status: "ok"; shape: ShapeResult; languageId?: string; projectRoot?: string }
+  | {
+      typeName: string;
+      status: "ambiguous";
+      candidates?: AmbiguousCandidate[];
+      languageId?: string;
+      projectRoot?: string;
+    }
+  | { typeName: string; status: "not-found"; message?: string; languageId?: string; projectRoot?: string }
+  | {
+      typeName: string;
+      status: "error";
+      message: string;
+      errorCode?: string;
+      languageId?: string;
+      projectRoot?: string;
+    };
 
 function displayPath(absPath: string, workspaceRoot: string): string {
   if (!path.isAbsolute(absPath)) {
@@ -89,7 +102,7 @@ export function formatShapeText(shape: ShapeResult, workspaceRoot?: string): str
 }
 
 const DEFAULT_SHAPE_BATCH_BYTE_CEILING = SHAPE_SHELL_SAFE_BYTES;
-const BATCH_SHAPE_TRUNC_MARKER = "// ... truncated by batch budget";
+const BATCH_SHAPE_TRUNC_MARKER = "// ... truncated by batch budget; split batch into fewer types";
 
 function enforceDefaultBatchShapeByteCap(
   items: BatchShapeItem[],
@@ -332,7 +345,9 @@ function enforceDefaultBatchShapeByteCap(
   // resolved types, preserving relative order of surviving items and exit 0.
   let omittedCount = 0;
   const formatFooter = (count: number): string =>
-    count > 0 ? `\n... (+${count} more ${count === 1 ? "type" : "types"} omitted by batch budget)` : "";
+    count > 0
+      ? `\n... (+${count} more ${count === 1 ? "type" : "types"} omitted by batch budget; truncated, split batch into fewer types)`
+      : "";
   while (items.length > 1) {
     const footerBytes = Buffer.byteLength(formatFooter(omittedCount), "utf8");
     if (totalBytes + footerBytes <= byteCeiling) {
@@ -390,8 +405,8 @@ function enforceDefaultBatchShapeByteCap(
  *  (`0` when at least one symbol resolved, `2` when all failed). */
 export function buildBatchShapeOutcome(params: {
   rawItems: readonly DaemonBatchItem[];
-  languageId: string;
-  projectRoot: string;
+  languageId?: string;
+  projectRoot?: string;
   workspaceRoot: string;
   started: number;
   processStartMs?: number;
@@ -413,18 +428,27 @@ export function buildBatchShapeOutcome(params: {
   let ambiguousCount = 0;
   let overheadBytes = Math.max(0, rawItems.length - 1) * 5 + 1;
   for (const raw of rawItems) {
+    const itemLang = raw.languageId ?? languageId;
+    const itemRoot = raw.projectRoot ?? projectRoot;
     if (raw.status === "ok") {
       okCount += 1;
     } else if (raw.status === "ambiguous") {
       ambiguousCount += 1;
-      const prefix = `${raw.typeName}: ambiguous-symbol: multiple ${languageId} declarations named ${raw.typeName} found ()`;
+      const langPrefix = itemLang !== undefined ? `${itemLang} ` : "";
+      const prefix = `${raw.typeName}: ambiguous-symbol: multiple ${langPrefix}declarations named ${raw.typeName} found ()`;
       overheadBytes += Buffer.byteLength(prefix, "utf8");
     } else if (raw.status === "error") {
       const missing = isToolchainMissingError(undefined, raw.message, raw.errorCode);
       const code: CliErrorCode = missing ? "toolchain-missing" : "daemon-error";
       overheadBytes += Buffer.byteLength(`${raw.typeName}: ${code}: ${raw.message}`, "utf8");
     } else {
-      const message = `no ${languageId} type named ${raw.typeName} resolved from ${projectRoot}`;
+      const message =
+        raw.message ??
+        (itemLang !== undefined && itemRoot !== undefined
+          ? `no ${itemLang} type named ${raw.typeName} resolved from ${itemRoot}`
+          : itemLang !== undefined
+            ? `no ${itemLang} type named ${raw.typeName} resolved`
+            : `no type named ${raw.typeName} resolved`);
       overheadBytes += Buffer.byteLength(`${raw.typeName}: not-found: ${message}`, "utf8");
     }
   }
@@ -438,21 +462,40 @@ export function buildBatchShapeOutcome(params: {
         })
       : undefined;
 
+  const distinctLanguages = new Set<string>();
+  const distinctProjectRoots = new Set<string>();
+  let anyMissingProjectRoot = false;
   for (const raw of rawItems) {
+    const itemLang = raw.languageId ?? languageId;
+    const itemRoot = raw.projectRoot ?? projectRoot;
+    if (itemLang !== undefined) {
+      distinctLanguages.add(itemLang);
+    }
+    if (itemRoot !== undefined) {
+      distinctProjectRoots.add(itemRoot);
+    } else {
+      anyMissingProjectRoot = true;
+    }
     if (raw.status === "ok") {
       items.push({ typeName: raw.typeName, ok: true, result: raw.shape });
       textSections.push(formatShapeText(raw.shape, workspaceRoot));
     } else if (raw.status === "ambiguous") {
       const candidates = Array.isArray(raw.candidates) ? raw.candidates : [];
       const summary = formatCandidateSummary(candidates, perItemAmbiguousMaxBytes);
-      const message = `multiple ${languageId} declarations named ${raw.typeName} found${summary ? ` (${summary})` : ""}`;
+      const langPrefix = itemLang !== undefined ? `${itemLang} ` : "";
+      const message = `multiple ${langPrefix}declarations named ${raw.typeName} found${summary ? ` (${summary})` : ""}`;
       items.push({
         typeName: raw.typeName,
         ok: false,
         error: {
           code: "ambiguous-symbol",
           message,
-          details: { languageId, projectRoot, typeName: raw.typeName, candidates },
+          details: {
+            ...(itemLang !== undefined ? { languageId: itemLang } : {}),
+            ...(itemRoot !== undefined ? { projectRoot: itemRoot } : {}),
+            typeName: raw.typeName,
+            candidates,
+          },
         },
       });
       textSections.push(`${raw.typeName}: ambiguous-symbol: ${message}`);
@@ -466,7 +509,13 @@ export function buildBatchShapeOutcome(params: {
       });
       textSections.push(`${raw.typeName}: ${code}: ${raw.message}`);
     } else {
-      const message = `no ${languageId} type named ${raw.typeName} resolved from ${projectRoot}`;
+      const message =
+        raw.message ??
+        (itemLang !== undefined && itemRoot !== undefined
+          ? `no ${itemLang} type named ${raw.typeName} resolved from ${itemRoot}`
+          : itemLang !== undefined
+            ? `no ${itemLang} type named ${raw.typeName} resolved`
+            : `no type named ${raw.typeName} resolved`);
       items.push({
         typeName: raw.typeName,
         ok: false,
@@ -483,10 +532,22 @@ export function buildBatchShapeOutcome(params: {
 
   const anyOk = items.some((item) => item.ok);
   const batchResult: BatchShapeResult = { batch: true, results: items };
-  const meta = {
+  const metaLanguageId =
+    distinctLanguages.size === 1
+      ? [...distinctLanguages][0]
+      : distinctLanguages.size === 0
+        ? languageId
+        : undefined;
+  const metaProjectRoot =
+    rawItems.length === 0
+      ? projectRoot
+      : distinctLanguages.size <= 1 && !anyMissingProjectRoot && distinctProjectRoots.size === 1
+        ? [...distinctProjectRoots][0]
+        : undefined;
+  const meta: CliMeta = {
     workspaceRoot,
-    projectRoot,
-    languageId,
+    ...(metaProjectRoot !== undefined ? { projectRoot: metaProjectRoot } : {}),
+    ...(metaLanguageId !== undefined ? { languageId: metaLanguageId } : {}),
     ...(processStartMs !== undefined ? { coldStartMs: Math.max(0, started - processStartMs) } : {}),
     queryMs: Date.now() - started,
     warnings: warnings ?? [],
@@ -618,32 +679,129 @@ function resolveShapeFilePath(rawFile: string, cwd: string, explicitRoot?: strin
   return resolveCommandFilePath(rawFile, cwd, explicitRoot);
 }
 
+export interface ParsedShapeTarget {
+  /** Raw positional argument as passed by the user. */
+  raw: string;
+  /** Inline file path when `<file>::<Type>` had a recognized code extension. */
+  filePath?: string;
+  /** Type name to resolve. */
+  typeName: string;
+  /** True when `<file>::` had a recognized code extension but an empty type name. */
+  invalidEmptyType?: boolean;
+}
+
+/** Parse a `c80 shape` positional argument into optional inline `<file>` and
+ *  `<TypeName>`, triggering ONLY when the prefix before the first `::` carries
+ *  a recognized code file extension (preserving Go `pkg.Type` and Rust
+ *  `mod::Type` non-file paths intact). */
+export function parseShapeTargetSpec(raw: string): ParsedShapeTarget {
+  const sep = raw.indexOf("::");
+  if (sep <= 0) {
+    return { raw, typeName: raw };
+  }
+  const lhs = raw.slice(0, sep);
+  const rhs = raw.slice(sep + 2);
+  if (languageForFile(lhs) === undefined) {
+    return { raw, typeName: raw };
+  }
+  const trimmedType = rhs.trim();
+  if (trimmedType.length === 0) {
+    return { raw, filePath: lhs, typeName: "", invalidEmptyType: true };
+  }
+  return { raw, filePath: lhs, typeName: trimmedType };
+}
+
+const SHAPE_DIR_SKIP_NAMES = new Set([
+  ".git",
+  "node_modules",
+  "target",
+  "bin",
+  "obj",
+  ".venv",
+  "venv",
+  "__pycache__",
+  "vendor",
+  "dist",
+  "build",
+]);
+
+function detectDirectoryShapeLanguages(dirPath: string): string[] {
+  const found = new Set<string>();
+  const stack: string[] = [dirPath];
+  const visited = new Set<string>();
+  const MAX_VISITED_DIRS = 500;
+  let visitedDirs = 0;
+
+  while (stack.length > 0 && visitedDirs < MAX_VISITED_DIRS) {
+    const cur = stack.pop()!;
+    const real = canonicalRoot(cur);
+    if (visited.has(real)) {
+      continue;
+    }
+    visited.add(real);
+    visitedDirs += 1;
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith(".") || SHAPE_DIR_SKIP_NAMES.has(ent.name)) {
+        continue;
+      }
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+        continue;
+      }
+      if (!ent.isFile()) {
+        continue;
+      }
+      if (/\.d\.[cm]?ts$/i.test(ent.name) || ent.name.endsWith(".pb.go") || ent.name.endsWith(".g.cs")) {
+        continue;
+      }
+      const lang = languageForFile(full);
+      if (lang !== undefined && SHAPE_LANGUAGES.has(lang)) {
+        found.add(projectKind(lang));
+        if (found.size >= 2) {
+          return [...found].sort();
+        }
+      }
+    }
+  }
+  return [...found].sort();
+}
+
 export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
   const started = Date.now();
   const cwdRoot = canonicalRoot(process.cwd());
-  const explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
-  const anchorRoot = explicitRoot ?? cwdRoot;
-  const resolvedFile = opts.file !== undefined ? resolveShapeFilePath(opts.file, cwdRoot, explicitRoot) : undefined;
-  // Daemon keying uses the explicit `--root` when provided or the enclosing
-  // repo root (so nested packages share one c80d), while project discovery
-  // stays anchored at `anchorRoot` first so a package subdirectory resolves
-  // its own manifest instead of a sibling.
-  const workspaceRoot = explicitRoot ?? repoRootFor(resolvedFile ?? cwdRoot, cwdRoot);
-
-  const typeNames =
+  const fallbackExplicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
+  const rawTypeNames =
     opts.typeNames !== undefined
       ? opts.typeNames
       : opts.typeName !== undefined
         ? [opts.typeName]
         : [];
-  if (typeNames.length === 0) {
-    return failure(workspaceRoot, started, opts.processStartMs, "usage", "shape needs a type name");
+  const parsedTargets = rawTypeNames.map((n) => (typeof n === "string" ? parseShapeTargetSpec(n) : { raw: "", typeName: "" }));
+  const firstInlineFilePath = parsedTargets.find((p) => p.filePath !== undefined)?.filePath;
+  const initialAnchorPath = opts.file ?? firstInlineFilePath;
+  const initialWorkspaceRoot =
+    fallbackExplicitRoot ??
+    repoRootFor(initialAnchorPath !== undefined ? resolveShapeFilePath(initialAnchorPath, cwdRoot, undefined) : cwdRoot, cwdRoot);
+
+  if (rawTypeNames.length === 0) {
+    return failure(initialWorkspaceRoot, started, opts.processStartMs, "usage", "shape needs a type name");
   }
-  if (typeNames.some((n) => typeof n !== "string" || n.trim().length === 0)) {
-    return failure(workspaceRoot, started, opts.processStartMs, "usage", "shape type name must not be empty");
+  if (
+    rawTypeNames.some((n) => typeof n !== "string" || n.trim().length === 0) ||
+    parsedTargets.some((p) => p.invalidEmptyType === true)
+  ) {
+    return failure(initialWorkspaceRoot, started, opts.processStartMs, "usage", "shape type name must not be empty");
   }
   if (!Number.isInteger(opts.budget) || opts.budget < 0) {
-    return failure(workspaceRoot, started, opts.processStartMs, "usage", "--budget must be a non-negative integer");
+    return failure(initialWorkspaceRoot, started, opts.processStartMs, "usage", "--budget must be a non-negative integer");
   }
 
   let normalizedLang: string | undefined;
@@ -651,7 +809,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
     normalizedLang = parseLanguageFlag(opts.lang);
     if (normalizedLang === undefined) {
       return failure(
-        workspaceRoot,
+        initialWorkspaceRoot,
         started,
         opts.processStartMs,
         "usage",
@@ -660,39 +818,384 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
     }
   }
 
+  let explicitRoot = fallbackExplicitRoot;
+  if (opts.root !== undefined) {
+    const rootCheck = validateExplicitRoot(opts.root);
+    if (!rootCheck.ok) {
+      return failure(initialWorkspaceRoot, started, opts.processStartMs, "not-found", rootCheck.message);
+    }
+    explicitRoot = rootCheck.canonical;
+  }
+  const anchorRoot = explicitRoot ?? cwdRoot;
+  const resolvedFile = opts.file !== undefined ? resolveShapeFilePath(opts.file, cwdRoot, explicitRoot) : undefined;
+  const firstResolvedInline =
+    firstInlineFilePath !== undefined ? resolveShapeFilePath(firstInlineFilePath, cwdRoot, explicitRoot) : undefined;
+  // Daemon keying uses the explicit `--root` when provided or the enclosing
+  // repo root (so nested packages share one c80d), while project discovery
+  // stays anchored at `anchorRoot` first so a package subdirectory resolves
+  // its own manifest instead of a sibling.
+  const workspaceRoot = explicitRoot ?? repoRootFor(resolvedFile ?? firstResolvedInline ?? cwdRoot, cwdRoot);
+
+  // Refuse explicit `--file` whenever it conflicts with any inline `<file>::<Type>` path.
+  if (resolvedFile !== undefined) {
+    const canonExplicitFile = canonicalRoot(resolvedFile);
+    let explicitIsDir = false;
+    try {
+      explicitIsDir = fs.statSync(canonExplicitFile).isDirectory();
+    } catch {
+      explicitIsDir = false;
+    }
+    for (const parsed of parsedTargets) {
+      if (parsed.filePath === undefined) {
+        continue;
+      }
+      const canonInline = canonicalRoot(resolveShapeFilePath(parsed.filePath, cwdRoot, explicitRoot));
+      if (explicitIsDir || canonInline !== canonExplicitFile) {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "usage",
+          `inline file '${parsed.filePath}' conflicts with explicit --file '${opts.file}'; pass one or the other`,
+          { inlineFile: canonInline, file: canonExplicitFile },
+        );
+      }
+    }
+  }
+
+  const hasInlineFileTargets = parsedTargets.some((p) => p.filePath !== undefined);
+
+  // Multi-target batch with inline `<file>::<Type>` targets: resolve per-item
+  // `targetFile`, isolate missing files, and group by `(languageId, projectRoot)`.
+  if (hasInlineFileTargets && parsedTargets.length > 1) {
+    const budgetSpecified = opts.budgetSpecified !== false;
+    const effectiveBatchBudget = budgetSpecified ? opts.budget : DEFAULT_SHAPE_BATCH_BUDGET;
+
+    interface ResolvedInlineSlot {
+      index: number;
+      typeName: string;
+      languageId: string;
+      projectRoot: string;
+      targetFile?: string;
+    }
+
+    const rawItems = new Array<DaemonBatchItem>(parsedTargets.length);
+    const resolvedSlots: ResolvedInlineSlot[] = [];
+
+    // Pre-check explicit `--lang` conflicts on inline items up front as usage errors.
+    for (const parsed of parsedTargets) {
+      if (parsed.filePath !== undefined && normalizedLang !== undefined) {
+        const inlineAbs = resolveShapeFilePath(parsed.filePath, cwdRoot, explicitRoot);
+        const inferred = languageForFile(inlineAbs);
+        if (inferred !== undefined && !languagesAgree(inferred, normalizedLang)) {
+          return failure(
+            workspaceRoot,
+            started,
+            opts.processStartMs,
+            "usage",
+            `inline file '${parsed.filePath}' (${inferred}) conflicts with --lang ${normalizedLang}; pass one or ensure they agree`,
+            { file: inlineAbs, fileLanguageId: inferred, lang: normalizedLang },
+          );
+        }
+      }
+    }
+
+    // Resolve explicit `--file` (when matching inline targets) or fallback
+    // language/projectRoot for bare targets mixed alongside inline targets.
+    const explicitFileExists = resolvedFile !== undefined && fs.existsSync(resolvedFile);
+    const explicitFileLang = explicitFileExists ? languageForFile(resolvedFile) : undefined;
+    const explicitFileRoot =
+      explicitFileExists && explicitFileLang !== undefined && SHAPE_LANGUAGES.has(explicitFileLang)
+        ? canonicalRoot(
+            projectRootForFile(resolvedFile, explicitFileLang) ??
+              (isSameOrInside(resolvedFile, workspaceRoot) ? workspaceRoot : path.dirname(resolvedFile)),
+          )
+        : undefined;
+    const explicitFileCanon = resolvedFile !== undefined ? canonicalRoot(resolvedFile) : undefined;
+
+    let fallbackLang = normalizedLang;
+    let fallbackProjectRoot: string | undefined;
+    if (resolvedFile === undefined && parsedTargets.some((p) => p.filePath === undefined)) {
+      const firstExistingInline = parsedTargets.find(
+        (p) => p.filePath !== undefined && fs.existsSync(resolveShapeFilePath(p.filePath, cwdRoot, explicitRoot)),
+      );
+      const firstInline = firstExistingInline ?? parsedTargets.find((p) => p.filePath !== undefined);
+      if (fallbackLang === undefined && firstInline?.filePath !== undefined) {
+        fallbackLang = languageForFile(resolveShapeFilePath(firstInline.filePath, cwdRoot, explicitRoot));
+      }
+      if (fallbackLang !== undefined) {
+        const wanted = projectKind(fallbackLang);
+        fallbackProjectRoot =
+          projectRootForLanguage(anchorRoot, fallbackLang) ??
+          languagesAtRoot(anchorRoot).find((e) => e.languageId === wanted)?.projectRoot ??
+          languagesAtRoot(workspaceRoot).find((e) => e.languageId === wanted)?.projectRoot ??
+          projectRootForLanguage(workspaceRoot, fallbackLang);
+      }
+    }
+
+    for (let i = 0; i < parsedTargets.length; i++) {
+      const parsed = parsedTargets[i];
+      if (parsed.filePath !== undefined) {
+        const inlineAbs = resolveShapeFilePath(parsed.filePath, cwdRoot, explicitRoot);
+        if (!fs.existsSync(inlineAbs)) {
+          const inlineLang = languageForFile(inlineAbs);
+          rawItems[i] = {
+            typeName: parsed.typeName,
+            status: "not-found",
+            message: `file not found: ${parsed.filePath}`,
+            ...(inlineLang !== undefined ? { languageId: inlineLang } : {}),
+          };
+          continue;
+        }
+        const itemLang = languageForFile(inlineAbs);
+        if (itemLang === undefined || !SHAPE_LANGUAGES.has(itemLang)) {
+          rawItems[i] = {
+            typeName: parsed.typeName,
+            status: "error",
+            errorCode: "unsupported-language",
+            message: `no shape extractor handles ${path.extname(inlineAbs) || "this file type"}`,
+          };
+          continue;
+        }
+        const itemRoot = canonicalRoot(
+          projectRootForFile(inlineAbs, itemLang) ??
+            (isSameOrInside(inlineAbs, workspaceRoot) ? workspaceRoot : path.dirname(inlineAbs)),
+        );
+        resolvedSlots.push({
+          index: i,
+          typeName: parsed.typeName,
+          languageId: itemLang,
+          projectRoot: itemRoot,
+          targetFile: canonicalRoot(inlineAbs),
+        });
+      } else if (resolvedFile !== undefined) {
+        if (!explicitFileExists) {
+          const fileLang = languageForFile(resolvedFile);
+          rawItems[i] = {
+            typeName: parsed.typeName,
+            status: "not-found",
+            message: `file not found: ${opts.file}`,
+            ...(fileLang !== undefined ? { languageId: fileLang } : {}),
+          };
+          continue;
+        }
+        if (explicitFileLang === undefined || !SHAPE_LANGUAGES.has(explicitFileLang) || explicitFileRoot === undefined) {
+          rawItems[i] = {
+            typeName: parsed.typeName,
+            status: "error",
+            errorCode: "unsupported-language",
+            message: `no shape extractor handles ${path.extname(resolvedFile) || "this file type"}`,
+          };
+          continue;
+        }
+        resolvedSlots.push({
+          index: i,
+          typeName: parsed.typeName,
+          languageId: explicitFileLang,
+          projectRoot: explicitFileRoot,
+          targetFile: explicitFileCanon,
+        });
+      } else {
+        if (fallbackLang === undefined || fallbackProjectRoot === undefined) {
+          rawItems[i] = {
+            typeName: parsed.typeName,
+            status: "not-found",
+            ...(fallbackLang !== undefined ? { languageId: fallbackLang } : {}),
+            message:
+              fallbackLang !== undefined
+                ? `no ${fallbackLang} project manifest found for ${parsed.typeName} from ${anchorRoot}`
+                : `no language project detected at or below ${anchorRoot}`,
+          };
+          continue;
+        }
+        resolvedSlots.push({
+          index: i,
+          typeName: parsed.typeName,
+          languageId: fallbackLang,
+          projectRoot: canonicalRoot(fallbackProjectRoot),
+        });
+      }
+    }
+
+    const groups = new Map<string, ResolvedInlineSlot[]>();
+    for (const slot of resolvedSlots) {
+      const key = `${slot.languageId}\u0000${slot.projectRoot}`;
+      let list = groups.get(key);
+      if (list === undefined) {
+        list = [];
+        groups.set(key, list);
+      }
+      list.push(slot);
+    }
+
+    const allWarnings: string[] = [];
+    try {
+      for (const group of groups.values()) {
+        const grpLang = group[0].languageId;
+        const grpRoot = group[0].projectRoot;
+        const batchReply = (await requestWithRetry(
+          workspaceRoot,
+          "shapeBatch",
+          {
+            projectRoot: grpRoot,
+            workspaceRoot,
+            languageId: grpLang,
+            typeNames: group.map((s) => s.typeName),
+            targetFiles: group.map((s) => s.targetFile ?? null),
+            budget: effectiveBatchBudget,
+            budgetSpecified,
+            waitReadyMs: opts.waitReadyMs,
+            noWait: opts.noWait,
+          },
+          opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
+        )) as { warming: true } | { items: DaemonBatchItem[] };
+        if ("warming" in batchReply) {
+          return failure(
+            workspaceRoot,
+            started,
+            opts.processStartMs,
+            "warming",
+            `the ${grpLang} extractor is still warming; retry, or allow --wait-ready`,
+            { languageId: grpLang, projectRoot: grpRoot },
+          );
+        }
+        for (const w of csharpWarningsFor(grpLang, grpRoot, group[0].targetFile)) {
+          if (!allWarnings.includes(w)) {
+            allWarnings.push(w);
+          }
+        }
+        for (let k = 0; k < group.length; k++) {
+          const item = batchReply.items[k] ?? { typeName: group[k].typeName, status: "not-found" as const };
+          rawItems[group[k].index] = {
+            ...item,
+            languageId: grpLang,
+            projectRoot: grpRoot,
+          };
+        }
+      }
+      return buildBatchShapeOutcome({
+        rawItems,
+        languageId: normalizedLang,
+        projectRoot: undefined,
+        workspaceRoot,
+        started,
+        processStartMs: opts.processStartMs,
+        warnings: allWarnings,
+        budgetSpecified,
+        budget: effectiveBatchBudget,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const missing = isToolchainMissingError(err, message);
+      return failure(
+        workspaceRoot,
+        started,
+        opts.processStartMs,
+        missing ? "toolchain-missing" : "daemon-error",
+        message,
+      );
+    }
+  }
+
+  const typeNames = parsedTargets.map((p) => p.typeName);
+  const singleInlineFilePath = parsedTargets.length === 1 ? parsedTargets[0].filePath : undefined;
+  const effectiveFileRaw = opts.file ?? singleInlineFilePath;
+  const effectiveResolvedFile =
+    effectiveFileRaw !== undefined ? resolveShapeFilePath(effectiveFileRaw, cwdRoot, explicitRoot) : undefined;
+
   let languageId: string | undefined;
   let projectRoot: string | undefined;
   let targetFile: string | undefined;
 
-  if (opts.file !== undefined) {
-    targetFile = resolvedFile!;
-    const inferred = languageForFile(targetFile);
-    if (normalizedLang !== undefined && inferred !== undefined && !languagesAgree(inferred, normalizedLang)) {
-      return failure(
-        workspaceRoot,
-        started,
-        opts.processStartMs,
-        "usage",
-        `--file (${inferred}) conflicts with --lang ${normalizedLang}; pass one or ensure they agree`,
-        { file: targetFile, fileLanguageId: inferred, lang: normalizedLang },
-      );
+  if (effectiveFileRaw !== undefined && effectiveResolvedFile !== undefined) {
+    targetFile = effectiveResolvedFile;
+    let targetStat: fs.Stats | undefined;
+    try {
+      targetStat = fs.statSync(targetFile);
+    } catch {
+      targetStat = undefined;
     }
-    if (!fs.existsSync(targetFile)) {
-      return failure(workspaceRoot, started, opts.processStartMs, "not-found", `file not found: ${opts.file}`);
+
+    if (targetStat !== undefined && targetStat.isDirectory()) {
+      const canonDir = canonicalRoot(targetFile);
+      targetFile = canonDir;
+      if (normalizedLang !== undefined) {
+        if (!SHAPE_LANGUAGES.has(normalizedLang)) {
+          return failure(
+            workspaceRoot,
+            started,
+            opts.processStartMs,
+            "unsupported-language",
+            `no shape pipeline for ${normalizedLang}`,
+          );
+        }
+        languageId = normalizedLang;
+      } else {
+        const dirLangs = detectDirectoryShapeLanguages(canonDir);
+        if (dirLangs.length === 0) {
+          return failure(
+            workspaceRoot,
+            started,
+            opts.processStartMs,
+            "not-found",
+            `no supported source files found in ${effectiveFileRaw}; pass --lang <id>`,
+          );
+        }
+        if (dirLangs.length > 1) {
+          return failure(
+            workspaceRoot,
+            started,
+            opts.processStartMs,
+            "ambiguous-language",
+            `multiple languages detected in ${effectiveFileRaw} (${dirLangs.join(", ")}); pass --lang <id>`,
+            { candidates: dirLangs, dir: canonDir },
+          );
+        }
+        languageId = dirLangs[0];
+      }
+      const wanted = projectKind(languageId);
+      const dirNearest = projectRootForLanguage(canonDir, languageId);
+      const dirEntries = languagesAtRoot(canonDir).filter((entry) => entry.languageId === wanted);
+      const localNearest = projectRootForLanguage(anchorRoot, languageId);
+      const localEntries = languagesAtRoot(anchorRoot).filter((entry) => entry.languageId === wanted);
+      const repoEntries = languagesAtRoot(workspaceRoot).filter((entry) => entry.languageId === wanted);
+      projectRoot =
+        dirNearest ??
+        dirEntries[0]?.projectRoot ??
+        localNearest ??
+        localEntries[0]?.projectRoot ??
+        repoEntries[0]?.projectRoot ??
+        projectRootForLanguage(workspaceRoot, languageId) ??
+        (isSameOrInside(canonDir, workspaceRoot) ? workspaceRoot : canonDir);
+    } else {
+      const inferred = languageForFile(targetFile);
+      if (normalizedLang !== undefined && inferred !== undefined && !languagesAgree(inferred, normalizedLang)) {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "usage",
+          `--file (${inferred}) conflicts with --lang ${normalizedLang}; pass one or ensure they agree`,
+          { file: targetFile, fileLanguageId: inferred, lang: normalizedLang },
+        );
+      }
+      if (targetStat === undefined) {
+        return failure(workspaceRoot, started, opts.processStartMs, "not-found", `file not found: ${effectiveFileRaw}`);
+      }
+      languageId = inferred;
+      if (languageId === undefined) {
+        return failure(
+          workspaceRoot,
+          started,
+          opts.processStartMs,
+          "unsupported-language",
+          `no shape extractor handles ${path.extname(targetFile) || "this file type"}`,
+        );
+      }
+      projectRoot =
+        projectRootForFile(targetFile, languageId) ??
+        (isSameOrInside(targetFile, workspaceRoot) ? workspaceRoot : path.dirname(targetFile));
     }
-    languageId = inferred;
-    if (languageId === undefined) {
-      return failure(
-        workspaceRoot,
-        started,
-        opts.processStartMs,
-        "unsupported-language",
-        `no shape extractor handles ${path.extname(targetFile) || "this file type"}`,
-      );
-    }
-    projectRoot =
-      projectRootForFile(targetFile, languageId) ??
-      (isSameOrInside(targetFile, workspaceRoot) ? workspaceRoot : path.dirname(targetFile));
   } else if (normalizedLang !== undefined) {
     if (!SHAPE_LANGUAGES.has(normalizedLang)) {
       return failure(
@@ -760,11 +1263,10 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
     );
   }
   try {
-    await ensureDaemon(workspaceRoot);
     if (typeNames.length > 1) {
       const budgetSpecified = opts.budgetSpecified !== false;
       const effectiveBatchBudget = budgetSpecified ? opts.budget : DEFAULT_SHAPE_BATCH_BUDGET;
-      const batchReply = (await requestOnce(
+      const batchReply = (await requestWithRetry(
         workspaceRoot,
         "shapeBatch",
         {
@@ -804,7 +1306,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
     }
 
     const singleTypeName = typeNames[0];
-    const result = (await requestOnce(
+    const result = (await requestWithRetry(
       workspaceRoot,
       "shape",
       {

@@ -1074,7 +1074,9 @@ export function formatRefsResultText(result: RefsResult, workspaceRoot: string):
 }
 
 export function formatBatchRefsOmittedFooter(omittedCount: number): string {
-  return omittedCount > 0 ? `\n... (+${omittedCount} more target(s) omitted by --budget)` : "";
+  return omittedCount > 0
+    ? `\n... (+${omittedCount} more target(s) omitted by --budget) [split batch into fewer targets or narrow with --no-tests]`
+    : "";
 }
 
 export interface BatchRefsBudgetItem {

@@ -97,6 +97,8 @@ export interface OutlineResult {
   match?: string;
   /** Active `--kind` canonical filter list when filtered (omitted when unfiltered). */
   kinds?: OutlineSymbolKind[];
+  /** True on an unfiltered empty Rust outline whose source contains inactive `#[cfg(...)]` items. */
+  inactiveCfgHint?: boolean;
 }
 
 export interface OutlineParams {
@@ -1448,7 +1450,11 @@ export function formatOutlineCompactionFooter(compaction: OutlineCompaction): st
         : compaction.collapsedChildren !== undefined && compaction.collapsedChildren > 0
           ? `${compaction.collapsedChildren} depth-2 ${compaction.collapsedChildren === 1 ? "member" : "members"} collapsed`
           : "depth-2 members collapsed";
-  return `... (compacted: ${detail} to fit ${compaction.budgetTokens}-token budget; re-run with --budget 0 or --exported for full detail)`;
+  return `... (compacted: ${detail} to fit ${compaction.budgetTokens}-token budget; filter with --match <re>, --kind <kinds>, or --exported)`;
+}
+
+function formatOutlineOmittedSymbolsFooter(omittedCount: number): string {
+  return `... (+${omittedCount} more symbols omitted by --budget) [filter with --match <re> or target a subdirectory]`;
 }
 
 function measureOutlineText(text: string, byteAware: boolean): number {
@@ -1823,12 +1829,14 @@ function renderedOutlineResultBytes(result: OutlineResult, headerText: string): 
   const symBytes = renderedOutlineSize(result.symbols, true);
   if (symBytes > 0) {
     bytes += 1 + symBytes;
+  } else if (!result.truncated && result.inactiveCfgHint === true) {
+    bytes += 1 + Buffer.byteLength("  (0 active symbols; file contains inactive #[cfg(...)] items)", "utf8");
   }
   if (result.compaction !== undefined) {
     bytes += 1 + Buffer.byteLength(formatOutlineCompactionFooter(result.compaction), "utf8");
   }
   if (result.truncated && result.omittedCount > 0) {
-    bytes += 1 + Buffer.byteLength(`... (+${result.omittedCount} more symbols omitted by --budget)`, "utf8");
+    bytes += 1 + Buffer.byteLength(formatOutlineOmittedSymbolsFooter(result.omittedCount), "utf8");
   }
   return bytes;
 }
@@ -1873,7 +1881,7 @@ export function allocateBatchOutlineBudgets(params: {
     const zeroSymBytes =
       (headerBytes[i] ?? 0) +
       1 +
-      Buffer.byteLength(`... (+${res.symbols.length} more symbols omitted by --budget)`, "utf8");
+      Buffer.byteLength(formatOutlineOmittedSymbolsFooter(res.symbols.length), "utf8");
     return Math.min(fullFileBytes[i], zeroSymBytes);
   });
   const extraDemand = results.map((_, i) => Math.max(0, fullFileBytes[i] - minFileBytes[i]));
@@ -1928,7 +1936,7 @@ export function allocateBatchOutlineBudgets(params: {
         ) + 1
       : 0;
     const truncReserve =
-      Buffer.byteLength(`... (+${full.symbols.length} more symbols omitted by --budget)`, "utf8") + 1;
+      Buffer.byteLength(formatOutlineOmittedSymbolsFooter(full.symbols.length), "utf8") + 1;
 
     // Try without truncation-footer reservation first; if compaction fits
     // untruncated within shareBytes, keep that cleaner budget.
@@ -3549,6 +3557,7 @@ export async function outlineWithExtractor(
         a.sym.endLine - b.sym.endLine,
     );
   }
+  const rawActiveSymbolCount = built.length;
   if (params.exportedOnly) {
     built = filterExportedNodes(built);
   }
@@ -3591,6 +3600,14 @@ export async function outlineWithExtractor(
     byteAware: true,
   });
 
+  const inactiveCfgHint =
+    params.languageId === "rust" &&
+    !hasFilter &&
+    rawActiveSymbolCount === 0 &&
+    sized.symbols.length === 0 &&
+    !sized.truncated &&
+    hasInactiveRustCfgItems(rawText);
+
   return {
     status: "ok",
     result: {
@@ -3603,8 +3620,254 @@ export async function outlineWithExtractor(
       ...(sized.compaction !== undefined ? { compaction: sized.compaction } : {}),
       ...(matchPattern !== undefined ? { match: matchPattern } : {}),
       ...(kindSet !== undefined ? { kinds: [...kindSet] } : {}),
+      ...(inactiveCfgHint ? { inactiveCfgHint: true } : {}),
     },
   };
+}
+
+const RUST_CFG_ITEM_DECL_RE =
+  /(?:macro_rules\s*!(?:$|\s|[A-Za-z_])|\bextern\s*\{|\b(?:mod|fn|struct|enum|trait|impl|const|static|type|union|macro)\b)/;
+
+/** Strip Rust line/nested-block comments, raw/normal/byte/c strings, and char
+ *  literals into whitespace while preserving newlines, so lexical `#[cfg(...)]`
+ *  detection ignores comments and string literals. */
+function stripRustCommentsAndStrings(rawText: string): string {
+  const out: string[] = [];
+  let i = 0;
+  const n = rawText.length;
+
+  while (i < n) {
+    const ch = rawText[i];
+
+    // Line comment `//...`
+    if (ch === "/" && rawText[i + 1] === "/") {
+      const nl = rawText.indexOf("\n", i + 2);
+      out.push(" ");
+      if (nl >= 0) {
+        out.push("\n");
+        i = nl + 1;
+      } else {
+        i = n;
+      }
+      continue;
+    }
+
+    // Nested Rust block comment `/* ... */`
+    if (ch === "/" && rawText[i + 1] === "*") {
+      let depth = 1;
+      i += 2;
+      out.push(" ");
+      while (i < n && depth > 0) {
+        if (rawText[i] === "/" && rawText[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (rawText[i] === "*" && rawText[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          if (rawText[i] === "\n") {
+            out.push("\n");
+          }
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    // Raw string `r#"..."#`, `br#"..."#`, `cr#"..."#`
+    if (ch === "r" || ((ch === "b" || ch === "c") && rawText[i + 1] === "r")) {
+      const prev = i > 0 ? rawText[i - 1] : "";
+      if (!/[A-Za-z0-9_]/.test(prev)) {
+        const rIdx = ch === "r" ? i : i + 1;
+        let k = rIdx + 1;
+        while (k < n && rawText[k] === "#") {
+          k += 1;
+        }
+        if (rawText[k] === '"') {
+          const hashes = k - (rIdx + 1);
+          out.push(" ");
+          i = k + 1;
+          while (i < n) {
+            if (rawText[i] === '"') {
+              let matched = true;
+              for (let h = 1; h <= hashes; h++) {
+                if (rawText[i + h] !== "#") {
+                  matched = false;
+                  break;
+                }
+              }
+              if (matched) {
+                i += hashes + 1;
+                break;
+              }
+            }
+            if (rawText[i] === "\n") {
+              out.push("\n");
+            }
+            i += 1;
+          }
+          continue;
+        }
+      }
+    }
+
+    // Standard / byte / c string literal `"..."`
+    if (ch === '"') {
+      out.push(" ");
+      i += 1;
+      while (i < n) {
+        if (rawText[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (rawText[i] === '"') {
+          i += 1;
+          break;
+        }
+        if (rawText[i] === "\n") {
+          out.push("\n");
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Char literal `'x'`, `'\n'`, `'\x7f'`, `'\u{1F600}'` (never lifetimes `'a`).
+    if (ch === "'") {
+      const m = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'/.exec(rawText.slice(i, i + 16));
+      if (m !== null) {
+        out.push(" ");
+        i += m[0].length;
+        continue;
+      }
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+  return out.join("");
+}
+
+function skipBalancedBrackets(text: string, openIdx: number): number {
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < text.length && depth > 0) {
+    if (text[i] === "[") {
+      depth += 1;
+    } else if (text[i] === "]") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return depth === 0 ? i : -1;
+}
+
+function skipBalancedBraces(text: string, openIdx: number): number {
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < text.length && depth > 0) {
+    if (text[i] === "{") {
+      depth += 1;
+    } else if (text[i] === "}") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return depth === 0 ? i : -1;
+}
+
+/** Detect whether a Rust source file contains `#[cfg(...)]` or `#![cfg_attr(...)]`
+ *  gating real Rust item declarations (`mod`, `fn`, `struct`, `enum`, `trait`,
+ *  `impl`, `const`, `static`, `type`, `macro_rules!`), ignoring comments and
+ *  string literals. */
+export function hasInactiveRustCfgItems(rawText: string): boolean {
+  if (rawText.trim().length === 0) {
+    return false;
+  }
+  const stripped = stripRustCommentsAndStrings(rawText);
+  if (!stripped.includes("cfg")) {
+    return false;
+  }
+
+  // Crate/module inner `#![cfg(...)]` or `#![cfg_attr(...)]` with item declarations present.
+  const innerCfgRe = /#\s*!\s*\[\s*cfg(?:_attr)?\s*\(/g;
+  let innerMatch: RegExpExecArray | null;
+  while ((innerMatch = innerCfgRe.exec(stripped)) !== null) {
+    const openBracket = stripped.indexOf("[", innerMatch.index);
+    const afterAttr = openBracket >= 0 ? skipBalancedBrackets(stripped, openBracket) : -1;
+    if (afterAttr > 0 && RUST_CFG_ITEM_DECL_RE.test(stripped.slice(afterAttr))) {
+      return true;
+    }
+  }
+
+  // Outer `#[cfg(...)]` followed (across chained attributes / `if #[cfg(...)] {` /
+  // visibility/safety/async modifiers) by a Rust item declaration keyword.
+  const outerCfgRe = /#\s*\[\s*cfg\s*\(/g;
+  let outerMatch: RegExpExecArray | null;
+  while ((outerMatch = outerCfgRe.exec(stripped)) !== null) {
+    const openBracket = stripped.indexOf("[", outerMatch.index);
+    let pos = openBracket >= 0 ? skipBalancedBrackets(stripped, openBracket) : -1;
+    if (pos < 0) {
+      continue;
+    }
+    while (pos < stripped.length) {
+      while (pos < stripped.length && /\s/.test(stripped[pos])) {
+        pos += 1;
+      }
+      if (stripped[pos] === "#" && stripped[pos + 1] !== "!") {
+        const nextOpen = stripped.indexOf("[", pos + 1);
+        const between = nextOpen >= 0 ? stripped.slice(pos + 1, nextOpen) : "";
+        if (nextOpen >= 0 && /^\s*$/.test(between)) {
+          const afterNext = skipBalancedBrackets(stripped, nextOpen);
+          if (afterNext > pos) {
+            pos = afterNext;
+            continue;
+          }
+        }
+      }
+      if (stripped[pos] === "{") {
+        // Handles `cfg_if! { if #[cfg(...)] { ... } }` blocks (including blocks with
+        // leading `use` / `pub use` / `extern crate` statements) and trailing
+        // `else { ... }` fallback arms without scanning past `}`.
+        const closeAfter = skipBalancedBraces(stripped, pos);
+        const blockBody =
+          closeAfter > pos ? stripped.slice(pos + 1, closeAfter - 1) : stripped.slice(pos + 1);
+        if (RUST_CFG_ITEM_DECL_RE.test(blockBody)) {
+          return true;
+        }
+        if (closeAfter > pos) {
+          let afterClose = closeAfter;
+          while (afterClose < stripped.length && /\s/.test(stripped[afterClose])) {
+            afterClose += 1;
+          }
+          const elseMatch = /^else\b\s*\{/.exec(stripped.slice(afterClose));
+          if (elseMatch !== null) {
+            const elseOpen = afterClose + elseMatch[0].length - 1;
+            const elseCloseAfter = skipBalancedBraces(stripped, elseOpen);
+            const elseBody =
+              elseCloseAfter > elseOpen
+                ? stripped.slice(elseOpen + 1, elseCloseAfter - 1)
+                : stripped.slice(elseOpen + 1);
+            if (RUST_CFG_ITEM_DECL_RE.test(elseBody)) {
+              return true;
+            }
+          }
+        }
+        break;
+      }
+      break;
+    }
+    const tail = stripped.slice(pos);
+    if (
+      /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s*\{|(?:extern\s+)?(?:macro_rules\s*!(?:$|\s|[A-Za-z_])|(?:mod|fn|struct|enum|trait|impl|const|static|type|union|macro)\b))/.test(
+        tail,
+      )
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 const OUTLINE_DIR_SKIP_DIRS = new Set([
@@ -3926,6 +4189,9 @@ export function formatCompactDirectoryOutlineLine(
     if (kinds !== undefined && kinds.length > 0) {
       return `${prefix}(0 symbols matching --kind ${kinds.join(",")})`;
     }
+    if (result.inactiveCfgHint === true) {
+      return `${prefix}(0 active symbols; file contains inactive #[cfg(...)] items)`;
+    }
     return opts?.exportedOnly === true ? `${prefix}(0 exported symbols)` : `${prefix}(0 symbols)`;
   }
   const groups = collectCompactSummaryGroups(result.symbols);
@@ -3973,6 +4239,8 @@ export function formatOutlineResultText(
       lines.push(`  (0 symbols matching /${matchPat}/i)`);
     } else if (kindList !== undefined && kindList.length > 0) {
       lines.push(`  (0 symbols matching --kind ${kindList.join(",")})`);
+    } else if (result.inactiveCfgHint === true) {
+      lines.push("  (0 active symbols; file contains inactive #[cfg(...)] items)");
     }
   } else if (result.symbols.length > 0) {
     for (const sym of result.symbols) {
@@ -3983,7 +4251,7 @@ export function formatOutlineResultText(
     lines.push(formatOutlineCompactionFooter(result.compaction));
   }
   if (result.truncated && result.omittedCount > 0) {
-    lines.push(`... (+${result.omittedCount} more symbols omitted by --budget)`);
+    lines.push(formatOutlineOmittedSymbolsFooter(result.omittedCount));
   }
   return lines.join("\n");
 }
@@ -4009,12 +4277,12 @@ function formatDirOmittedFooter(capOmitted: number, budgetOmitted: number): stri
   }
   const unit = total === 1 ? "file" : "files";
   if (budgetOmitted > 0 && capOmitted > 0) {
-    return `... (+${total} more ${unit} omitted by cap/--budget; re-run on a subdirectory or pass --budget 0)`;
+    return `... (+${total} more ${unit} omitted by cap/--budget; filter with --match <re> or target a subdirectory)`;
   }
   if (budgetOmitted > 0) {
-    return `... (+${budgetOmitted} more ${unit} omitted by --budget; re-run on a subdirectory or pass --budget 0)`;
+    return `... (+${budgetOmitted} more ${unit} omitted by --budget; filter with --match <re> or target a subdirectory)`;
   }
-  return `... (+${capOmitted} more ${unit} omitted by ${DEFAULT_OUTLINE_DIR_MAX_FILES}-file cap; re-run on a subdirectory)`;
+  return `... (+${capOmitted} more ${unit} omitted by ${DEFAULT_OUTLINE_DIR_MAX_FILES}-file cap; filter with --match <re> or target a subdirectory)`;
 }
 
 /** Enforce a shared shell-safe token budget across directory outline items:
@@ -4107,7 +4375,7 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
   // Tier 1: omit docs only (still full line-numbered signatures) if default budget.
   if (!budgetSpecified) {
     const noDocsSections = renderItems.map((it) => formatItemFull(it, true)).join("\n---\n");
-    const docsFooter = `... (compacted: doc summaries omitted to fit ${budget}-token budget; re-run with --budget 0 for full detail)`;
+    const docsFooter = `... (compacted: doc summaries omitted to fit ${budget}-token budget; filter with --match <re> or --exported)`;
     const noDocsText = attachFooters(noDocsSections, [zeroMatchNote, docsFooter, capFooter]);
     if (Buffer.byteLength(noDocsText, "utf8") <= maxBytes) {
       return {
@@ -4132,7 +4400,7 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
 
   // Tier 2: compact grouped one-line per-file summaries (`relPath (N lines): struct A, B; fn c, d`)
   // BEFORE dropping any trailing file whole so large directories fit all files cleanly.
-  const compactFooter = `... (compacted to grouped summaries to fit ${budget}-token budget; re-run with --budget 0 or on a single file for full signatures)`;
+  const compactFooter = `... (compacted to grouped summaries to fit ${budget}-token budget; filter with --match <re> or target a single file/subdirectory)`;
   const nameCounts: number[] = renderItems.map((it) => {
     if (!it.ok || it.result === undefined) {
       return 0;

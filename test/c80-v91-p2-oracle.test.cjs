@@ -2441,11 +2441,16 @@ test("Section 3C TypeScript Live E2E: shell-safe 2200-token defaults on shape (r
         );
       }
 
-      // Concise truncation footer mentioning --budget 0
+      // Concise shell-safe truncation footer without coaching --budget 0
+      assert.strictEqual(
+        /--budget\s+0/.test(defText),
+        false,
+        `6.1 default shape truncation footer must not coach --budget 0:\n${defText.slice(-400)}`,
+      );
       assert.match(
         defText,
-        /--budget\s+0/,
-        `6.1 default shape truncation footer must mention --budget 0:\n${defText.slice(-400)}`,
+        /omitted by --budget.*c80 outline/i,
+        `6.1 default shape truncation footer must guide shell-safe narrowing:\n${defText.slice(-400)}`,
       );
 
       // Tight explicit --budget 600 still preserves root fields ahead of transitive types & overflow methods
@@ -2516,7 +2521,12 @@ test("Section 3C TypeScript Live E2E: shell-safe 2200-token defaults on shape (r
         "6.2 giant body default text",
       );
       assertShellSafeText(giantDefText, "6.2 giant body default text");
-      assert.match(giantDefText, /--budget\s+0/, "6.2: giant body truncation footer must mention --budget 0");
+      assert.strictEqual(
+        /--budget\s+0/.test(giantDefText),
+        false,
+        `6.2: giant body truncation footer must not coach --budget 0:\n${giantDefText.slice(-300)}`,
+      );
+      assert.match(giantDefText, /--max-lines\s+80/, "6.2: giant body truncation footer must mention --max-lines 80");
       assert.match(
         giantDefText,
         /outline|--match/i,
@@ -2610,7 +2620,16 @@ test(
           `s3c-rs root-field priority: missing root field ${refField}`,
         );
       }
-      assert.match(defShapeText, /--budget\s+0/, "s3c-rs shape footer must mention --budget 0");
+      assert.strictEqual(
+        /--budget\s+0/.test(defShapeText),
+        false,
+        `s3c-rs shape footer must not coach --budget 0:\n${defShapeText.slice(-300)}`,
+      );
+      assert.match(
+        defShapeText,
+        /omitted by --budget.*c80 outline/i,
+        "s3c-rs shape footer must guide shell-safe narrowing",
+      );
 
       // 2. Rust body: normal ~130L encode_shard_frame fits unclipped; giant ObjectStore truncates <= 9,500 B
       const normBodyEnv = assertOk(
@@ -2643,7 +2662,12 @@ test(
         "s3c-rs giant ObjectStore default text",
       );
       assertShellSafeText(giantBodyText, "s3c-rs giant ObjectStore default text");
-      assert.match(giantBodyText, /--budget\s+0/, "s3c-rs giant body footer must mention --budget 0");
+      assert.strictEqual(
+        /--budget\s+0/.test(giantBodyText),
+        false,
+        `s3c-rs giant body footer must not coach --budget 0:\n${giantBodyText.slice(-300)}`,
+      );
+      assert.match(giantBodyText, /--max-lines\s+80/, "s3c-rs giant body footer must mention --max-lines 80");
       assert.match(giantBodyText, /outline|--match/i, "s3c-rs giant body footer must mention outline / --match");
 
       const giantUnlimEnv = assertOk(

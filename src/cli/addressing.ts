@@ -714,6 +714,7 @@ export async function resolveRustTypeByName(
   if (all.length === 0) {
     return { status: "not-found" };
   }
+  const targetIsDir = targetFile !== undefined && isExistingDirectory(canonicalRoot(targetFile));
   const workspace = all.filter((c) => !isRustExternalUri(c.uri));
   let pool = preferWorkspaceScopeCandidates(
     workspace.length > 0 ? workspace : all,
@@ -721,6 +722,7 @@ export async function resolveRustTypeByName(
     targetFile,
   );
   if (
+    !targetIsDir &&
     pool.length === 1 &&
     (typeof ex.definition !== "function" ||
       isRustTypeDeclAt(pool[0], name, fileCache) ||
@@ -861,6 +863,17 @@ function isGoVendoredPath(filePath: string, canonRoot: string): boolean {
   return rel.split(path.sep).includes("vendor");
 }
 
+function isExistingDirectory(p: string | undefined): boolean {
+  if (p === undefined || p.length === 0) {
+    return false;
+  }
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** Prefer real workspace TypeScript source files over emitted declaration
  *  files (`.d.ts`, `.d.mts`, `.d.cts`) and `node_modules` across single and
  *  solution-project candidates. Filtering is bypassed only when `targetFile`
@@ -877,9 +890,13 @@ export function preferWorkspaceTsCandidates(
   const isDeclFile = (filePath: string): boolean => /\.d\.[cm]?ts$/i.test(filePath);
   const inNodeModules = (filePath: string): boolean => filePath.includes(`${path.sep}node_modules${path.sep}`);
   const canonTarget = targetFile !== undefined && targetFile.length > 0 ? canonicalRoot(targetFile) : undefined;
-  const targetDir = canonTarget !== undefined ? path.dirname(canonTarget) : undefined;
+  const targetIsDir = isExistingDirectory(canonTarget);
+  const targetDir = canonTarget !== undefined ? (targetIsDir ? canonTarget : path.dirname(canonTarget)) : undefined;
   const matchesTargetScope = (filePath: string): boolean =>
-    canonTarget !== undefined && (filePath === canonTarget || path.dirname(filePath) === targetDir);
+    canonTarget !== undefined &&
+    (targetIsDir
+      ? isSameOrInsideDir(filePath, canonTarget)
+      : filePath === canonTarget || path.dirname(filePath) === targetDir);
 
   let pool = [...cursors];
   const keepNodeModules =
@@ -932,6 +949,22 @@ export function disambiguateCandidatesByFile(
   const pool = [...dedup.values()];
   if (pool.length === 0) {
     return { status: "not-found" };
+  }
+  if (targetFile !== undefined && targetFile.length > 0) {
+    const canonTarget = canonicalRoot(targetFile);
+    if (isExistingDirectory(canonTarget)) {
+      const inDir = pool.filter((c) => isSameOrInsideDir(canonicalFileForUri(c.uri), canonTarget));
+      if (inDir.length === 0) {
+        return { status: "not-found" };
+      }
+      if (inDir.length === 1) {
+        return { status: "ok", cursor: inDir[0] };
+      }
+      return {
+        status: "ambiguous",
+        candidates: inDir.map((c) => toCandidate(c, undefined, kindByKey?.get(canonicalCursorKey(c)))),
+      };
+    }
   }
   if (pool.length === 1) {
     return { status: "ok", cursor: pool[0] };
@@ -2833,6 +2866,25 @@ export async function resolveCSharpTypeByName(
 
   if (logical.length === 0) {
     return { status: "not-found" };
+  }
+  if (canonTarget !== undefined && isExistingDirectory(canonTarget)) {
+    const inDir = logical.filter((h) => isSameOrInsideDir(h.filePath, canonTarget));
+    if (inDir.length === 0) {
+      return { status: "not-found" };
+    }
+    if (inDir.length === 1) {
+      return { status: "ok", cursor: inDir[0].cursor };
+    }
+    inDir.sort(
+      (a, b) =>
+        a.filePath.localeCompare(b.filePath) ||
+        a.cursor.line - b.cursor.line ||
+        a.cursor.character - b.cursor.character,
+    );
+    return {
+      status: "ambiguous",
+      candidates: inDir.map((h) => toCandidate(h.cursor, h.label, h.outlineKind)),
+    };
   }
   if (logical.length === 1) {
     return { status: "ok", cursor: logical[0].cursor };
@@ -6573,6 +6625,9 @@ export function mapOutlineSymbolKind(opts: {
     const rustHead = stripLeadingRustAttributes(headLine);
     if (/^impl\b/.test(opts.rawName.trim()) || /^(?:unsafe\s+)?impl\b/.test(rustHead)) {
       return "impl";
+    }
+    if (/^(?:pub(?:\s*\([^)]*\))?\s+)?(?:macro_rules\s*!(?:$|\s|[A-Za-z_])|macro\s)/.test(rustHead)) {
+      return "macro";
     }
     if (
       /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern(?:\s+"[^"]*")?\s+)?fn\b/.test(

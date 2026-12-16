@@ -201,12 +201,18 @@ export function sanitizeTarget(raw: string | undefined): string | undefined {
   return sanitizeSingleLine(raw, MAX_TARGET_LEN, true);
 }
 
-/** Resolve the invoking actor identifier from the CLI client environment in
- *  strict priority order, falling back to `"local"`. Must run client-side
- *  because `c80d` inherits only the first spawner's environment. */
+/** Resolve the invoking actor identifier with explicit `--actor` taking
+ *  precedence over the CLI client environment priority order, falling back to
+ *  `"local"`. Must run client-side because `c80d` inherits only the first
+ *  spawner's environment. */
 export function resolveActorId(
   env: Readonly<Record<string, string | undefined>> = typeof process !== "undefined" ? process.env : {},
+  explicitActor?: string,
 ): string {
+  const explicit = normalizeActorFilter(explicitActor);
+  if (explicit !== undefined) {
+    return explicit;
+  }
   for (const key of ACTOR_ENV_PRIORITY) {
     const cleaned = sanitizeSingleLine(env[key], MAX_ACTOR_LEN, false);
     if (cleaned !== undefined) {

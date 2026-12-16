@@ -123,6 +123,42 @@ export function canonicalRoot(root: string): string {
   }
 }
 
+export type ExplicitRootValidation =
+  | { ok: true; canonical: string }
+  | { ok: false; code: "not-found"; message: string };
+
+/** Validate an explicit `--root <dir>` path up front before resolving relative
+ *  targets or spawning a daemon, so unmounted sandbox paths report the missing
+ *  root directly instead of downstream target or manifest errors. */
+export function validateExplicitRoot(rawRoot: string, cwd?: string): ExplicitRootValidation {
+  if (rawRoot.trim().length === 0) {
+    return {
+      ok: false,
+      code: "not-found",
+      message: `root directory not found: ${rawRoot} (resolved: ; check path or sandbox mount)`,
+    };
+  }
+  const resolved = path.resolve(cwd ?? process.cwd(), rawRoot);
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(resolved);
+  } catch {
+    return {
+      ok: false,
+      code: "not-found",
+      message: `root directory not found: ${rawRoot} (resolved: ${resolved}; check path or sandbox mount)`,
+    };
+  }
+  if (!st.isDirectory()) {
+    return {
+      ok: false,
+      code: "not-found",
+      message: `root path is not a directory: ${rawRoot} (resolved: ${resolved})`,
+    };
+  }
+  return { ok: true, canonical: canonicalRoot(resolved) };
+}
+
 /** Resolve a user-supplied file argument against `cwd` and an optional
  *  explicit `--root`. When `--root` is given, a relative path prefers `cwd`
  *  only if it resolves inside `--root` and exists there (e.g. running from a

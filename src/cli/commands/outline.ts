@@ -5,7 +5,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { isInsideWorkspace } from "../callersCore";
-import { ensureDaemon, requestOnce } from "../daemonClient";
+import { requestWithRetry } from "../daemonClient";
 import { languageForFile } from "../language";
 import {
   DEFAULT_OUTLINE_BUDGET,
@@ -21,7 +21,7 @@ import {
   type OutlineResult,
   type OutlineSymbolKind,
 } from "../outlineCore";
-import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
+import { canonicalRoot, repoRootFor, resolveCommandFilePath, validateExplicitRoot } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import {
@@ -128,7 +128,7 @@ function formatMultiFileOmittedFooter(omittedFiles: number): string {
   if (omittedFiles <= 0) {
     return "";
   }
-  return `\n... (+${omittedFiles} more ${omittedFiles === 1 ? "file" : "files"} omitted by --budget)`;
+  return `\n... (+${omittedFiles} more ${omittedFiles === 1 ? "file" : "files"} omitted by --budget; filter with --match <re> or target a subdirectory)`;
 }
 
 /** Enforce a shared byte ceiling on multi-file non-directory `c80 outline`
@@ -317,7 +317,7 @@ function mapDaemonOutlineItem(raw: DaemonOutlineBatchItem, fallbackFile: string)
 export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> {
   const started = Date.now();
   const cwdRoot = canonicalRoot(process.cwd());
-  const explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
+  let explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
   const fallbackWorkspaceRoot = explicitRoot ?? repoRootFor(cwdRoot, cwdRoot);
 
   if (!Array.isArray(opts.files) || opts.files.length === 0) {
@@ -351,6 +351,14 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
     kindFilter = [...parsedKinds.kinds];
   }
   const hasFilter = matchPattern !== undefined || kindFilter !== undefined;
+
+  if (opts.root !== undefined) {
+    const rootCheck = validateExplicitRoot(opts.root);
+    if (!rootCheck.ok) {
+      return failure(fallbackWorkspaceRoot, started, opts.processStartMs, "not-found", rootCheck.message);
+    }
+    explicitRoot = rootCheck.canonical;
+  }
 
   // Detect whether any positional target resolves to an existing directory on disk.
   const resolvedInputs = opts.files.map((rawFile) => {
@@ -550,8 +558,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
     }
 
     try {
-      await ensureDaemon(workspaceRoot);
-      const reply = (await requestOnce(
+      const reply = (await requestWithRetry(
         workspaceRoot,
         "outlineBatch",
         {
@@ -596,6 +603,13 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
       for (const payload of daemonPayloads) {
         for (const w of csharpWarningsFor(payload.languageId, payload.projectRoot, payload.file)) {
           warningSet.add(w);
+        }
+      }
+      for (const slot of slots) {
+        if (slot !== undefined && slot.ok && slot.result?.inactiveCfgHint === true) {
+          warningSet.add(
+            `${displayPath(slot.result.file, workspaceRoot)}: 0 active symbols; file contains inactive #[cfg(...)] items`,
+          );
         }
       }
 
@@ -662,8 +676,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
     );
 
     try {
-      await ensureDaemon(workspaceRoot);
-      const reply = (await requestOnce(
+      const reply = (await requestWithRetry(
         workspaceRoot,
         "outline",
         {
@@ -708,6 +721,12 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
       }
 
       const result = outcome.result;
+      const warnings = [...csharpWarningsFor(languageId, projectRoot, targetFile)];
+      if (result.inactiveCfgHint === true) {
+        warnings.push(
+          `${displayPath(result.file, workspaceRoot)}: 0 active symbols; file contains inactive #[cfg(...)] items`,
+        );
+      }
       return {
         exitCode: EXIT_OK,
         text: formatOutlineText(result, workspaceRoot, { match: matchPattern, kinds: kindFilter }),
@@ -721,7 +740,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
             languageId,
             ...(opts.processStartMs !== undefined ? { coldStartMs: Math.max(0, started - opts.processStartMs) } : {}),
             queryMs: Date.now() - started,
-            warnings: csharpWarningsFor(languageId, projectRoot, targetFile),
+            warnings,
           },
         },
       };
@@ -832,7 +851,6 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
   }
 
   try {
-    await ensureDaemon(workspaceRoot);
     let preErrorOverheadBytes = 0;
     for (const slot of slots) {
       if (slot !== undefined && !slot.ok) {
@@ -845,7 +863,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
     if (effectiveBudget > 0 && daemonPayloads.length > 0) {
       preErrorOverheadBytes = Math.min(preErrorOverheadBytes, Math.floor(maxBatchBytes / 2));
     }
-    const reply = (await requestOnce(
+    const reply = (await requestWithRetry(
       workspaceRoot,
       "outlineBatch",
       {
@@ -890,6 +908,13 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
     for (const payload of daemonPayloads) {
       for (const w of csharpWarningsFor(payload.languageId, payload.projectRoot, payload.file)) {
         warningSet.add(w);
+      }
+    }
+    for (const slot of slots) {
+      if (slot !== undefined && slot.ok && slot.result?.inactiveCfgHint === true) {
+        warningSet.add(
+          `${displayPath(slot.result.file, workspaceRoot)}: 0 active symbols; file contains inactive #[cfg(...)] items`,
+        );
       }
     }
 

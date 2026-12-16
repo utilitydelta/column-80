@@ -27,9 +27,9 @@ import {
   type CallersOutcomeData,
   type CallersResult,
 } from "../callersCore";
-import { ensureDaemon, requestOnce } from "../daemonClient";
+import { requestWithRetry } from "../daemonClient";
 import { languageForFile, parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
-import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
+import { canonicalRoot, repoRootFor, resolveCommandFilePath, validateExplicitRoot } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import { inactiveFeatureWarningsFor } from "../rustFeatures";
@@ -292,8 +292,8 @@ function resolveTargetFilePath(rawFile: string, cwd: string, explicitRoot?: stri
 export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> {
   const started = Date.now();
   const cwdRoot = canonicalRoot(process.cwd());
-  const explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
-  const fallbackWorkspaceRoot = explicitRoot ?? repoRootFor(cwdRoot, cwdRoot);
+  let explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
+  let fallbackWorkspaceRoot = explicitRoot ?? repoRootFor(cwdRoot, cwdRoot);
 
   const targets =
     opts.targets !== undefined ? opts.targets : opts.target !== undefined ? [opts.target] : [];
@@ -366,6 +366,14 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
         `invalid --lang '${opts.lang}'; expected one of: ${VALID_LANGUAGE_FLAG_LIST}`,
       );
     }
+  }
+  if (opts.root !== undefined) {
+    const rootCheck = validateExplicitRoot(opts.root);
+    if (!rootCheck.ok) {
+      return failure(fallbackWorkspaceRoot, started, opts.processStartMs, "not-found", rootCheck.message);
+    }
+    explicitRoot = rootCheck.canonical;
+    fallbackWorkspaceRoot = explicitRoot;
   }
   const targetFileExists = (filePart: string): boolean => {
     const resolved = resolveTargetFilePath(filePart, cwdRoot, explicitRoot);
@@ -491,8 +499,7 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
     }
 
     try {
-      await ensureDaemon(workspaceRoot);
-      const reply = (await requestOnce(
+      const reply = (await requestWithRetry(
         workspaceRoot,
         "callers",
         daemonParams,
@@ -773,8 +780,7 @@ export async function runCallers(opts: CallersOptions): Promise<CallersOutcome> 
   }
 
   try {
-    await ensureDaemon(workspaceRoot);
-    const reply = (await requestOnce(
+    const reply = (await requestWithRetry(
       workspaceRoot,
       "callersBatch",
       {

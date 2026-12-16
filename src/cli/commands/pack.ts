@@ -13,7 +13,7 @@ import {
   type CallableSpec,
 } from "../addressing";
 import { isInsideWorkspace } from "../callersCore";
-import { ensureDaemon, requestOnce } from "../daemonClient";
+import { requestWithRetry } from "../daemonClient";
 import { languageForFile } from "../language";
 import {
   DEFAULT_PACK_BUDGET,
@@ -24,7 +24,7 @@ import {
   type PackOutcomeData,
   type PackResult,
 } from "../packCore";
-import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
+import { canonicalRoot, repoRootFor, resolveCommandFilePath, validateExplicitRoot } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import { inactiveFeatureWarningsFor } from "../rustFeatures";
@@ -177,8 +177,17 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
     );
   }
 
-  const targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
-  const workspaceRoot = explicitRoot ?? repoRootFor(targetFile, cwdRoot);
+  let validatedRoot = explicitRoot;
+  if (opts.root !== undefined) {
+    const rootCheck = validateExplicitRoot(opts.root);
+    if (!rootCheck.ok) {
+      return failure(fallbackWorkspaceRoot, started, opts.processStartMs, "not-found", rootCheck.message);
+    }
+    validatedRoot = rootCheck.canonical;
+  }
+
+  const targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, validatedRoot);
+  const workspaceRoot = validatedRoot ?? repoRootFor(targetFile, cwdRoot);
 
   let stat: fs.Stats | undefined;
   try {
@@ -213,8 +222,7 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
   const effectiveBudget = opts.budget ?? DEFAULT_PACK_BUDGET;
 
   try {
-    await ensureDaemon(workspaceRoot);
-    const reply = (await requestOnce(
+    const reply = (await requestWithRetry(
       workspaceRoot,
       "pack",
       {

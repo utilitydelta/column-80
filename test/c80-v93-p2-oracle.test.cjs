@@ -2194,7 +2194,7 @@ test("Section 5 (Live E2E TypeScript multi-target batch): batch --budget 600 <= 
     const threeTargets = targetNames.slice(0, 3).map((n) => `src/batch_targets_module.ts::${n}`);
     const twelveTargets = targetNames.map((n) => `src/batch_targets_module.ts::${n}`);
     const footerFor = (n) =>
-      `... (${n} target(s) omitted due to --budget; re-run with --budget 0 or fewer targets)`;
+      `... (${n} target(s) omitted due to --budget; split batch into fewer targets or narrow with --no-tests)`;
 
     // 1. Control: 3 targets `--usages --context 3 --budget 0` -> full unclipped output > 12 KB
     const unlimText = await sb.c80(["callers", ...threeTargets, "--usages", "--context", "3", "--budget", "0", "--root", sb.ws]);

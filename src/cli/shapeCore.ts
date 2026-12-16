@@ -848,7 +848,7 @@ function formatShapeOmittedFooter(
       shown = path.basename(definedInFile);
     }
   }
-  return `... (omitted by --budget; re-run with --budget 0 or c80 outline ${shown} --match <re>)`;
+  return `... (omitted by --budget; split batch into fewer types or run c80 outline ${shown} --match <re>)`;
 }
 
 /** Slice `text` so its UTF-8 byte length (including `suffix` when truncated)
@@ -3569,6 +3569,14 @@ export async function shapeWithExtractor(
   }
 
   const explicitTarget = params.targetFile !== undefined ? canonicalRoot(params.targetFile) : undefined;
+  let explicitTargetIsDir = false;
+  if (explicitTarget !== undefined) {
+    try {
+      explicitTargetIsDir = fs.statSync(explicitTarget).isDirectory();
+    } catch {
+      explicitTargetIsDir = false;
+    }
+  }
   const readForImport =
     languageId === "csharp" ? (p: string) => readText(p)?.replace(/^\uFEFF/, "") : readText;
 
@@ -3615,7 +3623,7 @@ export async function shapeWithExtractor(
   let imported: { importLine: string; qualifier?: string } | undefined;
   if (definedInFile === undefined) {
     // Non-file URI: skip filesystem-relative import synthesis.
-  } else if (explicitTarget !== undefined) {
+  } else if (explicitTarget !== undefined && !explicitTargetIsDir) {
     if (definedInFile !== explicitTarget) {
       imported =
         languageId === "csharp"

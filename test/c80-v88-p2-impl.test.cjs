@@ -1101,7 +1101,7 @@ test("applyBodyBudget, applyBatchBodyBudget & buildBatchBodyOutcome: shell-safe 
   assert.strictEqual(outcome.exitCode, 0);
   assert.strictEqual(outcome.envelope.result.truncated, true);
   assert.strictEqual(outcome.envelope.result.omittedCount, 1);
-  assert.ok(outcome.text.includes("(+1 more target omitted by --budget)"));
+  assert.ok(outcome.text.includes("(+1 more target omitted by --budget; split batch into fewer targets or narrow with --max-lines 80)"));
 
   const unbudgetedOutcome = mod.buildBatchBodyOutcome({
     items: [{ target: "a", ok: true, result: smallA }],
@@ -1549,7 +1549,8 @@ test("P2-F12 regression: applyBodyBudget, applyBatchBodyBudget, and formatBodyTe
   const renderedImp = mod.formatBodyText(cappedImp, "/ws");
   assert.ok(Buffer.byteLength(renderedImp, "utf8") <= 400);
   assert.strictEqual(renderedImp.includes("--max-lines 0"), false);
-  assert.ok(renderedImp.includes("--budget 0"));
+  assert.ok(renderedImp.includes("imports omitted by --budget"), renderedImp);
+  assert.strictEqual(renderedImp.includes("--budget 0"), false, renderedImp);
 
   // Moderate --budget 80 (320B) keeps partial imports with `imports.truncated === true`.
   const partialImp = mod.applyBodyBudget(withImp, 80, { headerPath: "src/big_imports.ts" });
@@ -1634,7 +1635,8 @@ test("P2-F12 regression: applyBodyBudget, applyBatchBodyBudget, and formatBodyTe
   const renderedArm = mod.formatBodyText(cappedArm, "/ws");
   assert.ok(renderedArm.includes("2 #[cfg] variants"), renderedArm);
   assert.ok(renderedArm.includes("+1 more #[cfg] variant omitted by --budget"), renderedArm);
-  assert.ok(renderedArm.includes("re-run with --budget 0"), renderedArm);
+  assert.ok(renderedArm.includes("use src/lib.rs:<line> --max-lines 80"), renderedArm);
+  assert.strictEqual(renderedArm.includes("--budget 0"), false, renderedArm);
   assert.strictEqual(renderedArm.includes("re-run with --max-lines 0"), false, renderedArm);
 });
 
@@ -1705,7 +1707,7 @@ test("P2b-F2 regression: applyBodyBudget & formatBodyText distinguish imports-on
   assert.strictEqual(cutOne.importsTruncated, undefined);
   const txtOne = mod.formatBodyText(cutOne, "/ws");
   assert.strictEqual(txtOne.includes("imports omitted"), false, txtOne);
-  assert.ok(txtOne.includes("... (truncated by --budget; re-run with --budget 0 for full body)"), txtOne);
+  assert.ok(txtOne.includes("... (truncated by --budget; use src/one.ts:<line> --max-lines 80 or c80 outline src/one.ts --match <re>)"), txtOne);
 
   // Leading --context truncation drops leading context so startLine === symbolStartLine <= symbolEndLine <= endLine.
   const withCtx = {

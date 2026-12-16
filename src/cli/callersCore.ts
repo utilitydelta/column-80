@@ -2834,7 +2834,7 @@ export function formatCallersText(result: CallersResult, workspaceRoot: string):
 
 export function formatBatchCallersOmittedFooter(omittedCount: number): string {
   return omittedCount > 0
-    ? `\n... (${omittedCount} target(s) omitted due to --budget; re-run with --budget 0 or fewer targets)`
+    ? `\n... (${omittedCount} target(s) omitted due to --budget; split batch into fewer targets or narrow with --no-tests)`
     : "";
 }
 

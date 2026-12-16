@@ -737,8 +737,11 @@ test("Verified Round 2 invariants: standalone fields, complex TS/Go/Rust/Py sign
 
     // F8: blank-separated header comment does NOT attach; interior JSDoc line DOES attach
     const hdrLine = runC80(["body", "src/mod.ts:2", "--json"], { cwd: ws, runtimeDir: rt });
-    assert.strictEqual(hdrLine.status, 2);
-    assert.strictEqual(hdrLine.json.error.code, "not-found");
+    assert.strictEqual(hdrLine.status, 0, hdrLine.stdout + hdrLine.stderr);
+    assert.strictEqual(hdrLine.json.result.kind, "header");
+    assert.strictEqual(hdrLine.json.result.symbol, "<header>");
+    assert.strictEqual(hdrLine.json.result.startLine, 1);
+    assert.strictEqual(hdrLine.json.result.endLine, 3);
     const docInterior = runC80(["body", "src/mod.ts:26", "--json"], { cwd: ws, runtimeDir: rt });
     assert.strictEqual(docInterior.status, 0, docInterior.stdout);
     assert.strictEqual(docInterior.json.result.symbol, "documented");
@@ -857,8 +860,11 @@ test("Verified Round 2 invariants: standalone fields, complex TS/Go/Rust/Py sign
       assert.strictEqual(pyAtDeco.status, 0);
       assert.strictEqual(pyAtDeco.json.result.symbol, "tagged");
       const pyHdr = runC80(["body", "py_ok.py:1", "--json"], { cwd: ws, runtimeDir: rt });
-      assert.strictEqual(pyHdr.status, 2);
-      assert.strictEqual(pyHdr.json.error.code, "not-found");
+      assert.strictEqual(pyHdr.status, 0, pyHdr.stdout + pyHdr.stderr);
+      assert.strictEqual(pyHdr.json.result.kind, "header");
+      assert.strictEqual(pyHdr.json.result.symbol, "<header>");
+      assert.strictEqual(pyHdr.json.result.startLine, 1);
+      assert.strictEqual(pyHdr.json.result.endLine, 1);
     }
 
     // Rust standalone field + where clause + interleaved /// + #[derive] + ///

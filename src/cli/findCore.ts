@@ -2193,6 +2193,16 @@ export function formatFindEntryLine(entry: FindEntry, workspaceRoot: string): st
   return `  ${rel}:${entry.line}  ${entry.kind}  ${entry.signature}  -> ${entry.target}`;
 }
 
+/** Append rust-analyzer's `#` all-symbols query modifier when querying Rust
+ *  workspace symbols so `only_types` defaults do not hide methods, functions,
+ *  constants, and macros behind fuzzy type matches. */
+export function rustAllSymbolsQuery(query: string): string {
+  if (query.length === 0 || query.endsWith("#") || query.endsWith("*")) {
+    return query;
+  }
+  return `${query}#`;
+}
+
 /** Format a single `FindResult` into compact, scannable plain text. */
 export function formatFindText(result: FindResult, workspaceRoot: string): string {
   const header = result.truncated
@@ -2204,7 +2214,7 @@ export function formatFindText(result: FindResult, workspaceRoot: string): strin
   }
   if (result.truncated) {
     const omitted = Math.max(0, result.totalMatches - result.shownMatches);
-    lines.push(`  ... (${omitted} more ${omitted === 1 ? "match" : "matches"} omitted; refine with --kind/--file or pass --max-results/--budget 0)`);
+    lines.push(`  ... (${omitted} more ${omitted === 1 ? "match" : "matches"} omitted; narrow with --kind, --file, or --max-results)`);
   }
   return lines.join("\n");
 }
@@ -2224,7 +2234,7 @@ export function formatBatchFindOmittedFooter(omittedCount: number): string {
     return "";
   }
   const noun = omittedCount === 1 ? "query" : "queries";
-  return `\n... (+${omittedCount} more ${noun} omitted by --budget; re-run with --budget 0)`;
+  return `\n... (+${omittedCount} more ${noun} omitted by --budget; split batch into fewer targets or narrow with --file or --kind)`;
 }
 
 /** Format a multi-query batch separated by `\n---\n`, with an optional footer

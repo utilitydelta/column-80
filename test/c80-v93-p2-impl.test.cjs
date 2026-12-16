@@ -558,7 +558,7 @@ test("Section 5: applyBatchCallersBudget water-fills, prioritizes ok items on om
   const footer = callersCore.formatBatchCallersOmittedFooter(out.omittedCount);
   assert.strictEqual(
     footer,
-    `\n... (${out.omittedCount} target(s) omitted due to --budget; re-run with --budget 0 or fewer targets)`,
+    `\n... (${out.omittedCount} target(s) omitted due to --budget; split batch into fewer targets or narrow with --no-tests)`,
   );
   const rendered =
     out.items.map((it) => callersCore.formatCallersText(it.result, ws)).join("\n---\n") + footer;

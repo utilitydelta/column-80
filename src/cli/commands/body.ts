@@ -27,9 +27,9 @@ import {
   type BodyResult,
 } from "../bodyCore";
 import { isInsideWorkspace } from "../callersCore";
-import { ensureDaemon, requestOnce } from "../daemonClient";
+import { requestWithRetry } from "../daemonClient";
 import { languageForFile, parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
-import { canonicalRoot, repoRootFor, resolveCommandFilePath } from "../paths";
+import { canonicalRoot, repoRootFor, resolveCommandFilePath, validateExplicitRoot } from "../paths";
 import { projectRootForFile } from "../projectPool";
 import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import {
@@ -172,7 +172,7 @@ export function buildBatchBodyOutcome(params: {
     ...(hasOmitted ? { omittedCount } : {}),
   };
   const omittedFooter = hasOmitted
-    ? `\n... (+${omittedCount} more ${omittedCount === 1 ? "target" : "targets"} omitted by --budget)`
+    ? `\n... (+${omittedCount} more ${omittedCount === 1 ? "target" : "targets"} omitted by --budget; split batch into fewer targets or narrow with --max-lines 80)`
     : "";
   const joinedText = `${textSections.join("\n---\n")}${omittedFooter}`;
   const meta = {
@@ -266,8 +266,8 @@ function mapDaemonBodyItem(
 export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
   const started = Date.now();
   const cwdRoot = canonicalRoot(process.cwd());
-  const explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
-  const fallbackWorkspaceRoot = explicitRoot ?? repoRootFor(cwdRoot, cwdRoot);
+  let explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
+  let fallbackWorkspaceRoot = explicitRoot ?? repoRootFor(cwdRoot, cwdRoot);
 
   if (!Array.isArray(opts.targets) || opts.targets.length === 0) {
     return failure(
@@ -324,6 +324,14 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       );
     }
   }
+  if (opts.root !== undefined) {
+    const rootCheck = validateExplicitRoot(opts.root);
+    if (!rootCheck.ok) {
+      return failure(fallbackWorkspaceRoot, started, opts.processStartMs, "not-found", rootCheck.message);
+    }
+    explicitRoot = rootCheck.canonical;
+    fallbackWorkspaceRoot = explicitRoot;
+  }
   const budget = opts.budget ?? DEFAULT_BODY_BUDGET;
   const context = opts.context ?? 0;
   const withImports = opts.withImports === true;
@@ -365,7 +373,17 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
       let stat: fs.Stats | undefined;
       try {
         stat = fs.statSync(targetFile);
-      } catch {
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          return failure(
+            workspaceRoot,
+            started,
+            opts.processStartMs,
+            "daemon-error",
+            `read failed (${code ?? "IO"}): ${parsed.filePath}`,
+          );
+        }
         stat = undefined;
       }
       if (stat === undefined || !stat.isFile()) {
@@ -424,8 +442,7 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
     }
 
     try {
-      await ensureDaemon(workspaceRoot);
-      const reply = (await requestOnce(
+      const reply = (await requestWithRetry(
         workspaceRoot,
         "body",
         daemonParams,
@@ -607,13 +624,22 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
     }
     const parsed = classified.parsed;
     const targetFile = resolveTargetFilePath(parsed.filePath, cwdRoot, explicitRoot);
-    let isFile = false;
+    let stat: fs.Stats | undefined;
     try {
-      isFile = fs.statSync(targetFile).isFile();
-    } catch {
-      isFile = false;
+      stat = fs.statSync(targetFile);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        slots[i] = {
+          target: rawTarget,
+          ok: false,
+          error: { code: "daemon-error", message: `read failed (${code ?? "IO"}): ${parsed.filePath}` },
+        };
+        continue;
+      }
+      stat = undefined;
     }
-    if (!isFile) {
+    if (stat === undefined || !stat.isFile()) {
       slots[i] = {
         target: rawTarget,
         ok: false,
@@ -655,7 +681,7 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
   }
 
   const BATCH_SEPARATOR_BYTES = Buffer.byteLength("\n---\n", "utf8");
-  const BATCH_FOOTER_RESERVE_BYTES = 64;
+  const BATCH_FOOTER_RESERVE_BYTES = 136;
   const measureBatchItemBytes = (item: BatchBodyItem): number => {
     const rendered =
       item.ok && item.result !== undefined
@@ -698,8 +724,7 @@ export async function runBody(opts: BodyOptions): Promise<BodyOutcome> {
   }
 
   try {
-    await ensureDaemon(workspaceRoot);
-    const reply = (await requestOnce(
+    const reply = (await requestWithRetry(
       workspaceRoot,
       "bodyBatch",
       {

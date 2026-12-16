@@ -17,6 +17,24 @@ const CONNECT_PROBE_MS = 1000;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_SOCKET_BYTES = 100;
 
+const DAEMON_RPC_ERROR = Symbol("c80.daemonRpcError");
+
+const NON_TRANSIENT_RPC_CODES: ReadonlySet<string> = new Set([
+  "usage",
+  "bad-request",
+  "unsupported-language",
+  "ambiguous-language",
+  "not-found",
+  "ambiguous-symbol",
+  "warming",
+  "toolchain-missing",
+  "daemon-error",
+  "internal",
+]);
+
+const SANDBOX_WARM_HINT =
+  " (hint: if running parallel c80 calls inside a sandbox that tears down background processes on exit, run one unsandboxed 'c80 warm --root <dir>' first)";
+
 interface SocketProbe {
   socketPath: string;
   exists: boolean;
@@ -173,7 +191,11 @@ export function requestOnce(
         if (response.ok) {
           finish(undefined, response.result);
         } else {
-          const rpcErr = new Error(response.error.message) as Error & { code?: string };
+          const rpcErr = new Error(response.error.message) as Error & {
+            code?: string;
+            [DAEMON_RPC_ERROR]?: true;
+          };
+          Object.defineProperty(rpcErr, DAEMON_RPC_ERROR, { value: true });
           if (typeof response.error.code === "string" && response.error.code.length > 0) {
             rpcErr.code = response.error.code;
           }
@@ -212,6 +234,7 @@ interface PingProbe {
 }
 
 const RESTART_LOCK_STALE_MS = 10_000;
+const CROSS_NS_RESTART_LOCK_STALE_MS = 1_500;
 
 async function probePing(repoRoot: string): Promise<PingProbe> {
   try {
@@ -268,49 +291,228 @@ function isProcessAlive(pid: number): boolean {
   return true;
 }
 
+/** Return the current Linux PID namespace identifier (e.g. `"pid:[4026531836]"`),
+ *  or `undefined` on non-Linux platforms or when `/proc/self/ns/pid` is unreadable. */
+export function currentPidNamespace(): string | undefined {
+  if (process.platform !== "linux") {
+    return undefined;
+  }
+  try {
+    const raw = fs.readlinkSync("/proc/self/ns/pid").trim();
+    return raw.length > 0 ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Decide whether a lock owner PID is alive in the caller's PID namespace.
+ *  Never trusts a PID recorded under a different Linux PID namespace, since
+ *  ephemeral sandbox namespaces recycle small PIDs that collide with live
+ *  processes in subsequent namespaces. */
+export function isLockOwnerAlive(
+  ownerPid: number | undefined,
+  ownerNs: string | undefined,
+  myNs: string | undefined,
+  checkPidAlive: (pid: number) => boolean = isProcessAlive,
+): boolean {
+  if (ownerPid === undefined || !Number.isInteger(ownerPid) || ownerPid <= 1) {
+    return false;
+  }
+  if (ownerNs !== undefined && myNs !== undefined && ownerNs !== myNs) {
+    return false;
+  }
+  return checkPidAlive(ownerPid);
+}
+
+function extractErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message;
+  }
+  if (err !== null && typeof err === "object" && typeof (err as { message?: unknown }).message === "string") {
+    return (err as { message: string }).message;
+  }
+  return "";
+}
+
+/** Classify whether `err` represents a transient pre-reply socket/daemon
+ *  disconnect that is safe to retry once against a freshly ensured `c80d`.
+ *  Excludes all daemon RPC error replies, CLI error codes, timeouts, and unsafe runtime dirs. */
+export function isTransientDaemonDisconnectError(err: unknown): boolean {
+  if (err === null || err === undefined || typeof err !== "object") {
+    return false;
+  }
+  if ((err as { [DAEMON_RPC_ERROR]?: unknown })[DAEMON_RPC_ERROR] === true) {
+    return false;
+  }
+  const code = typeof (err as { code?: unknown }).code === "string" ? (err as { code: string }).code : undefined;
+  if (code !== undefined && NON_TRANSIENT_RPC_CODES.has(code)) {
+    return false;
+  }
+  const message = extractErrorMessage(err);
+  if (message.includes("timed out after") || message.includes("unsafe runtime directory")) {
+    return false;
+  }
+  if (code === "ECONNRESET" || code === "EPIPE" || code === "ECONNREFUSED") {
+    return true;
+  }
+  if (message.includes("connection closed before reply") || message.includes("no daemon socket at ")) {
+    return true;
+  }
+  if (/\b(?:ECONNRESET|EPIPE|ECONNREFUSED)\b/.test(message)) {
+    return true;
+  }
+  const syscall =
+    typeof (err as { syscall?: unknown }).syscall === "string" ? (err as { syscall: string }).syscall : undefined;
+  if (
+    (code === "ENOENT" || /\bENOENT\b/.test(message)) &&
+    (syscall === undefined || syscall === "connect") &&
+    (/\.sock(?:$|[^a-zA-Z0-9_./\\-])/.test(message) || message.includes("\\\\.\\pipe\\c80d-"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Ensure `c80d` is listening and run one RPC, retrying at most once when a
+ *  pre-reply socket/daemon disconnect severs the connection mid-flight. */
+export async function requestWithRetry(
+  repoRoot: string,
+  method: string,
+  params?: unknown,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  deps?: {
+    ensure?: typeof ensureDaemon;
+    request?: typeof requestOnce;
+  },
+): Promise<unknown> {
+  const ensure = deps?.ensure ?? ensureDaemon;
+  const request = deps?.request ?? requestOnce;
+  try {
+    await ensure(repoRoot);
+    return await request(repoRoot, method, params, timeoutMs);
+  } catch (err) {
+    if (!isTransientDaemonDisconnectError(err)) {
+      throw err;
+    }
+  }
+  try {
+    await ensure(repoRoot);
+    return await request(repoRoot, method, params, timeoutMs);
+  } catch (err2) {
+    if (!isTransientDaemonDisconnectError(err2)) {
+      throw err2;
+    }
+    const extracted = extractErrorMessage(err2);
+    const baseMessage =
+      extracted.length > 0 || err2 instanceof Error
+        ? extracted
+        : typeof (err2 as { code?: unknown } | null)?.code === "string"
+          ? (err2 as { code: string }).code
+          : String(err2);
+    const wrapped = new Error(`${baseMessage}${SANDBOX_WARM_HINT}`) as Error & {
+      code?: unknown;
+      cause?: unknown;
+    };
+    if (err2 !== null && typeof err2 === "object" && "code" in err2 && (err2 as { code?: unknown }).code !== undefined) {
+      wrapped.code = (err2 as { code?: unknown }).code;
+    }
+    wrapped.cause = err2;
+    throw wrapped;
+  }
+}
+
+function readLockFileTrimmed(filePath: string): string | undefined {
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").trim();
+    return raw.length > 0 ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+type RestartLockAcquisition =
+  | { state: "acquired"; ownerToken: string; wroteOwner: boolean }
+  | { state: "upgraded" }
+  | { state: "timed-out" };
+
+// Tracks restart lock tokens currently held by this process so concurrent
+// in-process callers still serialize while stale locks colliding with
+// `process.pid` (recycled PIDs or pre-owner locks) are evicted immediately.
+const activeRestartLockTokens = new Set<string>();
+
+function isRestartLockOwnerAlive(
+  ownerPid: number,
+  ownerNs: string | undefined,
+  ownerToken: string | undefined,
+  myNs: string | undefined,
+): boolean {
+  if (ownerPid === process.pid) {
+    const sameOrUnknownNs = ownerNs === undefined || ownerNs === myNs;
+    return sameOrUnknownNs && ownerToken !== undefined && activeRestartLockTokens.has(ownerToken);
+  }
+  return isLockOwnerAlive(ownerPid, ownerNs, myNs);
+}
+
 async function acquireRestartLock(
   root: string,
   restartLockPath: string,
   deadline: number,
-): Promise<"acquired" | "upgraded" | "timed-out"> {
+): Promise<RestartLockAcquisition> {
+  const myNs = currentPidNamespace();
+  const ownerFile = path.join(restartLockPath, "owner");
+  const nsFile = path.join(restartLockPath, "ns");
   const pidFile = path.join(restartLockPath, "pid");
+  const ownerToken = crypto.randomUUID();
   while (Date.now() < deadline) {
     const probe = await probePing(root);
     if (probe.alive && probe.version === C80_VERSION) {
-      return "upgraded";
+      return { state: "upgraded" };
     }
     try {
       fs.mkdirSync(restartLockPath, { mode: 0o700 });
+      activeRestartLockTokens.add(ownerToken);
+      let wroteOwner = false;
       try {
+        // Write `owner` -> `ns` -> `pid` so contenders observing later files
+        // already see earlier ownership metadata.
+        fs.writeFileSync(ownerFile, ownerToken, "utf8");
+        wroteOwner = true;
+        if (myNs !== undefined) {
+          fs.writeFileSync(nsFile, myNs, "utf8");
+        }
         fs.writeFileSync(pidFile, String(process.pid), "utf8");
       } catch {
         // best effort
       }
-      return "acquired";
+      return { state: "acquired", ownerToken, wroteOwner };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code === "EEXIST") {
         let stale = false;
         let ownerAlive = false;
         let observedPid: number | undefined;
-        try {
-          const rawPid = fs.readFileSync(pidFile, "utf8").trim();
+        // Read `pid` -> `ns` -> `owner` (reverse of write order), reading `ns`
+        // unconditionally so pid-less foreign-namespace locks still get bounded grace.
+        const rawPid = readLockFileTrimmed(pidFile);
+        const observedNs = readLockFileTrimmed(nsFile);
+        const observedOwner = readLockFileTrimmed(ownerFile);
+        if (rawPid !== undefined) {
           const ownerPid = Number(rawPid);
-          if (Number.isInteger(ownerPid) && ownerPid > 1) {
+          if (Number.isInteger(ownerPid) && ownerPid > 0) {
             observedPid = ownerPid;
-            if (isProcessAlive(ownerPid)) {
+            if (isRestartLockOwnerAlive(ownerPid, observedNs, observedOwner, myNs)) {
               ownerAlive = true;
             } else {
               stale = true;
             }
           }
-        } catch {
-          // pid file may not be written yet; rely on mtime age below
         }
         if (!stale && !ownerAlive) {
           try {
             const st = fs.statSync(restartLockPath);
-            if (Date.now() - st.mtimeMs > RESTART_LOCK_STALE_MS) {
+            const isForeignNs = observedNs !== undefined && myNs !== undefined && observedNs !== myNs;
+            const staleAfterMs = isForeignNs ? CROSS_NS_RESTART_LOCK_STALE_MS : RESTART_LOCK_STALE_MS;
+            if (Date.now() - st.mtimeMs >= staleAfterMs) {
               stale = true;
             }
           } catch {
@@ -327,20 +529,26 @@ async function acquireRestartLock(
             continue;
           }
           let restoreFresh = false;
-          try {
-            const movedRawPid = fs.readFileSync(path.join(tomb, "pid"), "utf8").trim();
+          const movedRawPid = readLockFileTrimmed(path.join(tomb, "pid"));
+          const movedNs = readLockFileTrimmed(path.join(tomb, "ns"));
+          const movedOwner = readLockFileTrimmed(path.join(tomb, "owner"));
+          const movedDifferentNs = movedNs !== undefined && myNs !== undefined && movedNs !== myNs;
+          if (movedRawPid !== undefined) {
             const movedPid = Number(movedRawPid);
             if (
               Number.isInteger(movedPid) &&
-              movedPid > 1 &&
-              movedPid !== process.pid &&
-              movedPid !== observedPid &&
-              isProcessAlive(movedPid)
+              movedPid > 0 &&
+              !movedDifferentNs &&
+              (movedPid !== observedPid || movedNs !== observedNs || movedOwner !== observedOwner) &&
+              isRestartLockOwnerAlive(movedPid, movedNs, movedOwner, myNs)
             ) {
               restoreFresh = true;
             }
-          } catch {
-            // no pid file in evicted lock; safe to remove
+          } else if (
+            !movedDifferentNs &&
+            (movedOwner !== observedOwner || movedNs !== observedNs || observedPid !== undefined)
+          ) {
+            restoreFresh = true;
           }
           if (restoreFresh) {
             try {
@@ -365,18 +573,34 @@ async function acquireRestartLock(
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  return "timed-out";
+  return { state: "timed-out" };
 }
 
-function releaseRestartLock(restartLockPath: string): void {
+function releaseRestartLock(restartLockPath: string, ownerToken: string, wroteOwner: boolean): void {
+  activeRestartLockTokens.delete(ownerToken);
+  const nsFile = path.join(restartLockPath, "ns");
+  const ownerFile = path.join(restartLockPath, "owner");
   const pidFile = path.join(restartLockPath, "pid");
-  try {
-    const owner = fs.readFileSync(pidFile, "utf8").trim();
-    if (owner.length > 0 && owner !== String(process.pid)) {
+  const myNs = currentPidNamespace();
+  // Inspect `ns` first so a foreign-namespace contender that has written `ns`
+  // before `pid` is never deleted, then verify `owner` and `pid`.
+  if (myNs !== undefined) {
+    const lockNs = readLockFileTrimmed(nsFile);
+    if (lockNs !== undefined && lockNs !== myNs) {
       return;
     }
-  } catch {
-    // pid file missing or unreadable; still safe to attempt cleanup if lock exists
+  }
+  const lockOwner = readLockFileTrimmed(ownerFile);
+  if (lockOwner !== undefined) {
+    if (lockOwner !== ownerToken) {
+      return;
+    }
+  } else if (wroteOwner) {
+    return;
+  }
+  const lockPid = readLockFileTrimmed(pidFile);
+  if (lockPid !== undefined && lockPid !== String(process.pid)) {
+    return;
   }
   try {
     fs.rmSync(restartLockPath, { recursive: true, force: true });
@@ -569,10 +793,10 @@ export async function ensureDaemon(repoRoot: string, timeoutMs = 15_000): Promis
     }
     const restartLockPath = `${lockPathFor(root)}.restart`;
     const lockState = await acquireRestartLock(root, restartLockPath, deadline);
-    if (lockState === "upgraded") {
+    if (lockState.state === "upgraded") {
       return;
     }
-    if (lockState === "timed-out") {
+    if (lockState.state === "timed-out") {
       const lastProbe = await probePing(root);
       if (lastProbe.alive && lastProbe.version === C80_VERSION) {
         return;
@@ -595,7 +819,7 @@ export async function ensureDaemon(repoRoot: string, timeoutMs = 15_000): Promis
       await spawnAndWaitCurrentDaemon(root, Math.max(1_000, deadline - Date.now()));
       return;
     } finally {
-      releaseRestartLock(restartLockPath);
+      releaseRestartLock(restartLockPath, lockState.ownerToken, lockState.wroteOwner);
     }
   }
   await spawnAndWaitCurrentDaemon(root, Math.max(1_000, deadline - Date.now()));

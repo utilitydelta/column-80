@@ -965,7 +965,8 @@ test("Section 3B & 3C [unit]: deduplicateBatchBodyImports, DEFAULT_BODY_BUDGET=2
   assert.strictEqual(defOut.result.truncatedBy, "budget");
   const defText = mod.formatBodyText(defOut.result, ws);
   assert.ok(Buffer.byteLength(defText, "utf8") <= mod.BODY_SHELL_SAFE_BYTES, `got ${Buffer.byteLength(defText, "utf8")} B`);
-  assert.ok(defText.includes("--budget 0"), defText);
+  assert.strictEqual(defText.includes("--budget 0"), false, defText);
+  assert.ok(defText.includes("use src/giant.ts:<line> --max-lines 80"), defText);
   assert.ok(defText.includes("c80 outline src/giant.ts --match"), defText);
 
   const unlimOut = await mod.bodyWithExtractor(fakeDocEx, {
@@ -1102,7 +1103,8 @@ test("Section 3C [unit]: DEFAULT_SHAPE_BUDGET=2200, computeRootPriorityWalkBudge
     assert.ok(out.shape.block.includes(`field_${i}`), `root field_${i} must survive under default budget`);
   }
   assert.ok(out.shape.block.includes("omitted by --budget"), out.shape.block);
-  assert.ok(out.shape.block.includes("--budget 0"), out.shape.block);
+  assert.strictEqual(out.shape.block.includes("--budget 0"), false, out.shape.block);
+  assert.ok(out.shape.block.includes("split batch into fewer types"), out.shape.block);
   assert.ok(out.shape.block.includes("c80 outline src/shard.ts --match"), out.shape.block);
 });
 

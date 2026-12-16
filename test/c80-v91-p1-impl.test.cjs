@@ -855,7 +855,11 @@ test("applyFindBudget and applyBatchFindBudget enforce < 9,500 B shell-safe ceil
   assert.ok(largeCap.items.every((it) => it.result.shownMatches >= 1), "every included query keeps >=1 match");
   const largeText = `${mod.formatBatchFindText(largeCap.items, ws, largeCap.omittedCount)}\n`;
   assert.ok(Buffer.byteLength(largeText, "utf8") < mod.FIND_SHELL_SAFE_BYTES);
-  assert.ok(largeText.includes(`... (+${largeCap.omittedCount} more queries omitted by --budget; re-run with --budget 0)`));
+  assert.ok(
+    largeText.includes(
+      `... (+${largeCap.omittedCount} more queries omitted by --budget; split batch into fewer targets or narrow with --file or --kind)`,
+    ),
+  );
 
   // Tiny explicit budget (`--budget 50` = 200 B) stays compact (<= 400 B) with single truncated entry + omitted footer.
   const tinyCap = mod.applyBatchFindBudget({

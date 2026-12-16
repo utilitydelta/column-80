@@ -3,7 +3,7 @@
  * discovery across Rust, Go, TypeScript/JavaScript, Python, and C# (Roslyn).
  */
 
-import { ensureDaemon, isDaemonRunning, requestOnce } from "../daemonClient";
+import { isDaemonRunning, requestWithRetry } from "../daemonClient";
 import {
   DEFAULT_FIND_BUDGET,
   DEFAULT_FIND_MAX_RESULTS,
@@ -15,7 +15,7 @@ import {
   type FindResult,
 } from "../findCore";
 import { languageForFile, parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
-import { canonicalRoot, repoRootFor } from "../paths";
+import { canonicalRoot, repoRootFor, validateExplicitRoot } from "../paths";
 import { discoverWorkspaceLanguages } from "../projectPool";
 import {
   EXIT_OK,
@@ -151,7 +151,7 @@ export async function runFind(opts: FindOptions): Promise<FindOutcome> {
   const started = Date.now();
   const cwdRoot = canonicalRoot(process.cwd());
   const explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
-  const workspaceRoot = explicitRoot ?? repoRootFor(cwdRoot, cwdRoot);
+  let workspaceRoot = explicitRoot ?? repoRootFor(cwdRoot, cwdRoot);
 
   if (!Array.isArray(opts.queries) || opts.queries.length === 0) {
     return failure(workspaceRoot, started, opts.processStartMs, "usage", "find needs at least one symbol query");
@@ -189,6 +189,14 @@ export async function runFind(opts: FindOptions): Promise<FindOutcome> {
     kindList = [...parsedKinds.kinds];
   }
 
+  if (opts.root !== undefined) {
+    const rootCheck = validateExplicitRoot(opts.root);
+    if (!rootCheck.ok) {
+      return failure(workspaceRoot, started, opts.processStartMs, "not-found", rootCheck.message);
+    }
+    workspaceRoot = rootCheck.canonical;
+  }
+
   // Short-circuit before spawning c80d when neither `--lang` nor `--file` names
   // a language, no supported workspace manifest exists under `workspaceRoot`,
   // AND no warm `c80d` daemon is already running for this workspace.
@@ -213,10 +221,9 @@ export async function runFind(opts: FindOptions): Promise<FindOutcome> {
   const timeoutMs = opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000);
 
   try {
-    await ensureDaemon(workspaceRoot);
     if (opts.queries.length === 1) {
       const query = opts.queries[0].trim();
-      const reply = (await requestOnce(
+      const reply = (await requestWithRetry(
         workspaceRoot,
         "find",
         {
@@ -277,7 +284,7 @@ export async function runFind(opts: FindOptions): Promise<FindOutcome> {
       };
     }
 
-    const reply = (await requestOnce(
+    const reply = (await requestWithRetry(
       workspaceRoot,
       "findBatch",
       {

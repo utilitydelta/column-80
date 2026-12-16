@@ -208,6 +208,19 @@ export interface VerifyResult {
   remediation?: CliRemediation[];
 }
 
+export interface BatchVerifyItem {
+  file: string;
+  ok: boolean;
+  status: "ok" | "error";
+  result?: VerifyResult;
+  error?: CliError;
+}
+
+export interface BatchVerifyResult {
+  batch: true;
+  results: BatchVerifyItem[];
+}
+
 export interface CliMeta {
   workspaceRoot: string;
   projectRoot?: string;
