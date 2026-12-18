@@ -332,7 +332,7 @@ refused: <kind>` line. Before the reducer sees the press, the adapter refuses no
 off, and a read-only document (a scheme `isWritableFileSystem` reports as not writable), so a
 take that could only end in a declined edit never records. Then, in this order: Remote (the extension host is the server and
 the mic is the client; a `ui`-kind companion extension is the fix and is its own session), no
-comment syntax for the language, language not served by FIM (a line site only: a comment site
+comment syntax for the language, FIM off (`fim-disabled`, a line site only), language not served by FIM (a line site only: a comment site
 needs no tab completion, so `column80.fimLanguages` does not gate it, session-v77), no recorder
 for this platform, model not downloaded (the toast is re-offered), recogniser not running. A
 prose site skips the two language checks. The language checks come before the machine checks
@@ -345,6 +345,18 @@ model is not offered. Activation never offers the model either: it starts the re
 model is on disk, and the first press makes the offer (session-v77). A caret in a comment is a site, not a refusal, since session-v67; a
 language with no comment syntax mapped cannot have a caret in one, so `no-comment-row` still
 covers that.
+
+`fim-disabled` is `column80.fimMode: "off"`. A line site rides a FIM request, and with FIM off
+there is none to ride; a comment site and a prose site need no FIM and are untouched, the comment
+site's post-insert tighten included (it runs on fn-gen). It sits after `no-comment-row`, because
+that sentence is about the language and is true either way, and before `not-served` and the
+machine checks, because neither `column80.fimLanguages` nor a 148MB model download can make a
+code-line take work. The sentence names both ways out: set `fimMode` to `"on"`, or dictate inside a
+comment or a markdown file. A re-record press skips the readiness check and the setting can flip
+mid-take, so arming the intent checks again and refuses the same way; the provider also answers
+any intent it finds armed under FIM off, so the gesture never strands in `requesting`.
+`column80.enabled: false` is not this: there the dictated request is still served, and the
+`keystroke FIM is off (column80.enabled)` line says so.
 
 ## Evidence
 

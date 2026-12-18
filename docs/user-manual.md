@@ -1,6 +1,6 @@
 # Column 80: user manual
 
-Column 80 is a VS Code extension that does two things with a model: ghost text as you type, and a whole function body when you ask for one. Both run on your own box through Ollama unless you point generation at a cloud yourself. No chat panel, no agent mode, no repo indexing, no telemetry. The prompt is your cursor plus whatever you put in the context panel, and nothing sneaks in behind your back.
+Column 80 is a VS Code extension that does two things with a model: ghost text as you type, and a whole function body when you ask for one. Both run on your own box, through Ollama or a local server you run, unless you point generation at a cloud yourself. No chat panel, no agent mode, no repo indexing, no telemetry. The prompt is your cursor plus whatever you put in the context panel, and nothing sneaks in behind your back.
 
 You design, it types. That's the deal.
 
@@ -10,7 +10,7 @@ Five languages get the full kit: **Rust, Go, TypeScript/JavaScript, C# and Pytho
 
 ### Requirements
 
-- **Ollama** on `http://localhost:11434`. Autocomplete always runs against this machine, even if your big model lives on another one.
+- **Ollama** on `http://localhost:11434`. Autocomplete always runs against this machine, even if your big model lives on another one. Not needed at all if you switch autocomplete off and generate on your own server (see [Your own local server](#your-own-local-server-llama-server-basalt)).
 - **VS Code 1.85 or newer.** Make it 1.130 or newer if you want the scoped ghost (below) in C# and TypeScript.
 - **Your language's toolchain**: `cargo`, `go`, a project-local `node_modules/typescript`, `dotnet`. Python's checker ships inside the extension, but it wants a `.venv` or `venv` beside your project, or you'll cop a storm of missing-import errors.
 - **Your language server extension, installed and switched on**: rust-analyzer for Rust, the Go extension, the C# extension, Pylance for Python. TypeScript and JavaScript use the one VS Code ships. Everything past autocomplete asks the language server where your functions are, so without it generate, repair and tests all refuse. Autocomplete keeps working, which is why a missing server looks like a working install. Check this first.
@@ -30,7 +30,7 @@ Autocomplete runs `qwen2.5-coder:1.5b-base` on every tier, so an 8GB RTX card st
 
 **Apple Silicon.** A Mac counts its whole unified memory as the budget, so a 16GB M-series MacBook gets the 14b and a 20GB-plus Mac gets the 27b. On that top tier it runs the MLX build, which is about twice as fast as the regular build on short prompts and about even on long ones. If the MLX download fails it offers the regular `qwen3.8:27b` once. Intel Macs, AMD and Intel GPUs all land on autocomplete only; `column80.hardwareTier` lets you force a tier if you reckon you know better.
 
-Why cap the layers on a 16GB card? Left alone, Ollama swaps the two models with 2 to 4.6 second reloads, or quietly shoves the small one onto the CPU. Set `column80.fnGenModel` yourself and you lose the cap along with the tier's pick.
+Why cap the layers on a 16GB card? Left alone, Ollama swaps the two models with 2 to 4.6 second reloads, or quietly shoves the small one onto the CPU. Set `column80.fnGenModel` yourself and you lose the cap along with the tier's pick. Set `column80.fimMode` to `off` and the cap goes too: no small model, nothing to make room for.
 
 ### First run
 
@@ -40,6 +40,8 @@ Why cap the layers on a 16GB card? Left alone, Ollama swaps the two models with 
 
 Ollama not running? It offers to start `ollama serve` in a terminal. **Column 80: Select Hardware Tier** reruns the whole lot any time.
 
+With `column80.fimMode` off and generation on a cloud, Claude Code, a remote Ollama or your own local server, first run skips all of it: no probe, no tier pick, no Ollama.
+
 ### Nothing's happening
 
 Work down the list.
@@ -47,7 +49,7 @@ Work down the list.
 1. Open **View > Output > Column 80**. Everything logs there.
 2. `languageId=cpp is not code Column 80 understands`: add the id to `column80.fimLanguages`.
 3. `the cursor is inside a comment`: working as designed. Your comments are yours.
-4. No `[fim]` lines at all: `column80.enabled` is off, or Copilot or Continue grabbed the ghost slot first. Column 80 can't detect that yet.
+4. No `[fim]` lines at all: `column80.enabled` is off, `column80.fimMode` is `off`, or Copilot or Continue grabbed the ghost slot first. Column 80 can't detect that yet.
 5. Generation refuses with a tier message: run Select Hardware Tier.
 6. Everything's sluggish: look at `[fim] ttft=`. Warm and consistently over 200ms usually means the small model got pushed off the GPU.
 7. Garbage completions: `column80.fimModel` has to be a FIM **base** model, not an `-instruct` one.
@@ -57,6 +59,8 @@ Work down the list.
 Ghost text as you type, from the 1.5b base model. Always local. No cloud path, ever.
 
 It fires 150ms after your last keystroke; on an RTX 5080 the first token lands in about 103ms. **Alt+\\** triggers it by hand and gives you up to three alternatives, cycled with Alt+] and Alt+[.
+
+Two off switches. `column80.enabled: false` (or Toggle FIM Autocomplete) hides ghosts as you type and leaves everything else alone. `column80.fimMode: "off"` takes autocomplete out of the install: no ghosts, no code-line dictation, no small model to download, and the whole GPU goes to generation.
 
 It only serves the five languages above. `column80.fimLanguages` adds more (language ids like `cpp`, not `.cpp`), and you get plain autocomplete there with none of the extras.
 
@@ -84,6 +88,8 @@ Where you press decides what happens:
 - **Outside a function** (module level, inside a struct or class, empty file): what you said becomes the doc comment and stays in the file, and the model writes the declaration head under it. Then run Generate Function Body for the body.
 - **Inside a comment**, or after typing `//` (`#` in Python): your words land as a tidy sentence, then **Tighten Doc Comment** offers to wrap it at 80 and backtick the real names.
 - **Markdown or plain text**: your words land at the cursor as you said them. No model involved.
+
+With `column80.fimMode` off, the first two refuse: both ride the autocomplete model. Comments and markdown still work.
 
 Escape cancels at any stage. The speakers mute while the mic is open.
 
@@ -219,6 +225,54 @@ The top of the card is your worklist; the rest names the principle behind each q
 
 Use Criticize when you want the same answer twice, Review for a second opinion. Neither writes anything until you accept.
 
+## Your own local server (llama-server, Basalt)
+
+Got a faster runtime than Ollama? Point generation at it. Your code stays on the box: `local-openai` only talks to this machine, sends no key, and refuses redirects, so nothing gets forwarded on. For a server on another machine, LAN included, use `openai-compatible` under [Cloud generation](#cloud-generation) instead.
+
+You start the server and you download its weights. Column 80 never starts, stops or downloads anything for it.
+
+On a 16GB card, pair it with autocomplete off so the server gets the whole GPU and Ollama isn't needed at all:
+
+```jsonc
+"column80.fimMode": "off",
+"column80.fnGenProvider": "local-openai",
+"column80.localApiBase": "http://127.0.0.1:8081/v1",   // 8080 for the Basalt line below
+"column80.fnGenThinking": "off"                        // sends reasoning_effort "none"
+```
+
+Leave `column80.fnGenModel` alone. A server serving exactly one model gets used as-is, and every command (generate, repair, Tighten, Review, Criticize) sends that model's id. Serving several? Set `fnGenModel` to the one you want.
+
+**llama-server**, Qwen3.8-27B with the DFlash 2 draft. Adjust the paths to wherever your binary and weights live:
+
+```bash
+llama-server \
+  -m Qwen3.8-27B-UD-Q3_K_XL.gguf \
+  -md Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
+  --spec-type draft-dflash2 --spec-draft-n-max 15 \
+  --reasoning off -c 16384 -np 1 -ngl 999 -fa on -ctk q8_0 -ctv q8_0 --jinja \
+  --alias qwen38-27b --host 127.0.0.1 --port 8081
+```
+
+- **`-c 16384 -np 1`**, not `-np 2`. llama-server splits `-c` across its slots, so `-c 16384 -np 2` gives each request 8192 tokens and longer prompts come back HTTP 400. Loaded, `-c 16384 -np 1` used 14,899 MiB on a 16,303 MiB RTX 5080. Want two requests at once? `-c 32768 -np 2` keeps 16,384 per slot and used 15,697 MiB.
+- **`--alias`**. Without it the model id is the full path to the gguf file, and that's what the output channel and Criticize's backend label show you.
+
+**Basalt**, Qwen4-35B-A3B:
+
+```bash
+basalt serve --model Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt \
+  --host 127.0.0.1 --port 8080 --alias qwen4 \
+  --max-running 4 --kv nvfp4 --max-context 16384 \
+  --ple-io ram --reasoning-effort none
+```
+
+- **`--max-context 16384`**. Basalt counts the prompt plus the reply budget against it, so at 8192 a long prompt gets HTTP 400. It used 15,365 MiB at load, but Basalt fills whatever VRAM is free with expert cache, so that figure isn't the price of the context.
+
+**Reasoning.** Either set `column80.fnGenThinking` to `off` or start the server with reasoning off (`--reasoning off`, `--reasoning-effort none`). Both launch lines above already turn it off server-side. Leave `fnGenThinking` unset and nothing about reasoning is sent; the server's own setting decides.
+
+**Keeping autocomplete on beside it.** Measured on the RTX 5080: Basalt at `--max-context 16384` fits beside the autocomplete model, 15,366 MiB total, warm autocomplete at 113ms median and 146ms p90, nothing evicted. llama-server with Qwen3.8-27B and DFlash 2 at `-c 16384 -np 1` does not: it ran out of memory loading the draft with the autocomplete model already resident. On a 16GB card, llama-server means `fimMode` off.
+
+Started the server after VS Code? Column 80 re-checks in the background for about two minutes. After that, run **Select Hardware Tier**. The output channel says why generation is off: no endpoint, not loopback, not answering, no models, or which model to pick. A 401 means the server wants auth, and Column 80 has no setting for that.
+
 ## Cloud generation
 
 Function generation can use a cloud model instead of Ollama. It's off by default and it's the only way code ever leaves your machine. Autocomplete stays local no matter what.
@@ -242,7 +296,7 @@ You need `claude` on your PATH and logged in. Leave the model unset and the CLI 
 
 `column80.fnGenThinking` is **off**, and that's measured, not timid. On twelve C# functions with `qwen3.8:27b`, reasoning off compiled 4 of 12 at 7.7 seconds each. Reasoning on with room to finish compiled 3 of 12 at 86 seconds each. If you turn it on, raise the token budget too or you'll get truncated bodies.
 
-The tier only switches reasoning off when Ollama runs on this machine. With `column80.apiBase` on another box, set `column80.fnGenThinking` to `off` yourself.
+The tier only switches reasoning off when Ollama runs on this machine. With `column80.apiBase` on another box, or on `local-openai`, set `column80.fnGenThinking` to `off` yourself.
 
 ## The output channel
 
@@ -262,6 +316,7 @@ The tier only switches reasoning off when Ollama runs on this machine. With `col
 | Setting | Default | What it does |
 |---|---|---|
 | `column80.enabled` | `true` | Autocomplete on or off. Dictation works either way. |
+| `column80.fimMode` | `on` | `off` removes autocomplete entirely: no ghosts, no code-line dictation, no FIM model, no VRAM cap. Comment and markdown dictation keep working. |
 | `column80.apiBase` | `http://localhost:11434` | Ollama URL for generation. FIM follows it only to a loopback address; a remote host leaves FIM on localhost. |
 | `column80.fimModel` | `qwen2.5-coder:1.5b-base` | Autocomplete model. Must be a FIM base model. |
 | `column80.fimLanguages` | `[]` | Extra language ids for autocomplete. Adds, never removes. |
@@ -285,7 +340,8 @@ The tier only switches reasoning off when Ollama runs on this machine. With `col
 | `column80.dictation.surfaces` | `false` | Add spoken type names' real members to the prompt. Measured worse, so off. |
 | `column80.fnGenModel` | `qwen3-coder:30b` | Generation model. Setting it overrides the tier. |
 | `column80.fnGenFallbackModel` | `qwen2.5-coder:14b-instruct-q4_K_M` | Model for the `16gb-low-ram` tier. |
-| `column80.fnGenProvider` | `ollama` | `ollama`, `claude-code`, `openai`, `anthropic`, `xai`, `gemini` or `openai-compatible`. |
+| `column80.fnGenProvider` | `ollama` | `ollama`, `local-openai`, `claude-code`, `openai`, `anthropic`, `xai`, `gemini` or `openai-compatible`. |
+| `column80.localApiBase` | `""` | Your local server for `local-openai`. Loopback only. |
 | `column80.fnGenThinking` | tier's choice | Reasoning for models that do it. Free text, passed through. |
 | `column80.cloudApiKey` | `""` | Cloud key. Blank keeps cloud generation off. |
 | `column80.cloudApiBase` | `""` | Cloud endpoint. Needed for `openai-compatible`. |
@@ -327,6 +383,7 @@ No point pretending these aren't there.
 - Go repair doesn't get the compiler-directed API info.
 - A generation that fails the check gets one repair round, not two.
 - Cancelling a Claude Code generation kills `claude` but not anything it already spawned.
+- On `local-openai`, Column 80 can't see your server's context size. Match it by hand or long prompts come back HTTP 400.
 
 **Tests**
 - Most functions get refused for TDD on real code. Intended.

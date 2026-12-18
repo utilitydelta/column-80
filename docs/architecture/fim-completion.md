@@ -57,6 +57,12 @@ The two halves of the rule come apart in exactly one state, and it is on the rec
 
 Evidence: `[fim] no ghost: languageId=<id> is not code Column 80 understands; add it to column80.fimLanguages to serve it anyway`, once per language rather than once per keystroke, because a human writing a paragraph of markdown would otherwise get a line per character. It prints ahead of the per-invocation `[fim] invoked` line and replaces it, which is the one place that line's "first, before anything can return" rule is broken, and for the same reason.
 
+## Two off switches
+
+They answer different questions. `column80.enabled: false` silences keystroke ghosts and nothing else: a dictated request is still served, the FIM model is still checked and offered, and the 16GB carve still holds room for it. `column80.fimMode: "off"` removes FIM from the install (fn-gen-only mode): no ghost of any kind, no FIM model check or pull, no carve (see [hardware-tiers](hardware-tiers.md)). Only an explicit `"off"` counts; anything else reads as `"on"`.
+
+Under `fimMode: "off"` the provider returns before the intent check, so a dictated intent armed in the race where the setting flipped mid-take is answered `served: false` rather than left waiting. One line per off period: `[fim] no ghost: column80.fimMode is off (fn-gen-only mode); said once, and again if turned back on`. The toggle command refuses and names `fimMode`, since flipping `enabled` would change nothing visible, and the readiness checks behind it touch no Ollama. The flip to `"off"` drops a held scope without Escape semantics (no refusal record, no session reset; `[fim] scope for <name> dropped: column80.fimMode is off`) and empties the whole-block injection cache. The edit hook stops evicting while off, so any block left in it would be served stale when FIM comes back.
+
 ## The plain-continuation bound
 
 Plain FIM continues what the human is typing; it never authors a body. Measured on 850 real sites across the five shipped languages, 83% of plain ghosts are multi-line and of the 7,397 lines served past line 1, 208 are right and 7,189 are wrong. `src/core/fimBound.ts` is the bound: one content line by default, extended to the end of an unterminated statement or of a construct the first line opens, capped at four content lines, never cut at a dangling tail, and re-balanced with the closers the served text left open.
@@ -208,7 +214,7 @@ It judges nothing else, deliberately. It does NOT require the ghost to name a di
 
 ## Cross-file staleness eviction
 
-Both caches (completion and whole-block) tag entries with their document URI. Any edit evicts every entry minted for a DIFFERENT file, so renaming a member in one file cannot leave another file's cache offering the old name; same-file entries persist (version keys and the prefix walk already handle same-file staleness, keeping typing-through warm). Non-document schemes (SCM commit box, comment widgets) are allowlisted out: they neither wipe caches nor feed the model.
+Both caches (completion and whole-block) tag entries with their document URI. Any edit evicts every entry minted for a DIFFERENT file, so renaming a member in one file cannot leave another file's cache offering the old name; same-file entries persist (version keys and the prefix walk already handle same-file staleness, keeping typing-through warm). Non-document schemes (SCM commit box, comment widgets) are allowlisted out: they neither wipe caches nor feed the model. Under `fimMode: "off"` the hook does not run at all, which is why the flip to off empties the injection cache.
 
 ## Decisions
 

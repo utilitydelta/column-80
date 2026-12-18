@@ -41,6 +41,18 @@ A Mac with the GGUF tag and not the MLX build runs the GGUF tag, with one `[carv
 
 `applyTier(config, selection, explicitFnGenModel)` folds a tier into an `FnGenConfig`, pure, fresh copy. Rules: a disabled tier returns the config untouched (disabling is command-level gating, never config surgery); an explicitly user-set model tag wins and drops the carve, because `num_gpu=30` is tuned for the 30b's layer count and riding it on a foreign tag would be a silent mis-carve; the low-RAM row's tag resolves through the `fnGenFallbackModel` setting so customization keeps working. The vscode fn-gen rebuild path composes config through this function on every tier or settings change; `numGpu` is deliberately not a user setting.
 
+## FIM off releases the carve
+
+`num_gpu=30` exists to leave room for the 1.5b. With `column80.fimMode: "off"` there is no 1.5b, so `computeTier` and `selectionForTier` take `TierMemoryOptions.fimEnabled: false` and strip `fnGenNumGpu` (key absent, never `undefined`). Model, think and provisional stay; the MLX substitution still happens only on unified memory. The tier line ends ` fim=off`, and the picker's `16gb-large-ram` row says the 30b runs partly on the GPU with tab completion off, because the 30b still overflows a 16GB card. Only an explicit `"off"` counts: an unknown or non-string value reads as `"on"`, so a hand-edit typo never silently drops the carve.
+
+First run with FIM off and fn-gen NOT on this box's Ollama (cloud, `claude-code`, remote Ollama, `local-openai`) has nothing to probe, pick or pull. It returns before `probeHardware`: no nvidia-smi, no tier picker, no Ollama `listModels`, no "Start ollama serve". The record is `[carve] fim=off (no FIM model pull)`, the backend line, then `skipping hardware tier picker and Ollama readiness check`. FIM off with fn-gen on local Ollama still probes and picks, and checks only the fn-gen model.
+
+## The local-openai tier
+
+`fnGenProvider: "local-openai"` is off the table, like cloud, `claude-code` and remote Ollama: a synthesized `local-openai` selection, no probe, no carve (`numGpu` deleted, the server owns its offload). It is local, so `numCtx` stays and the window guard arbitrates against it.
+
+Every misconfiguration closes the gate with one honest line and a `[carve] tier=local-openai ... reason=<r>` record: `missing-endpoint`, `non-loopback` (both before any request), `unreachable`, `no-models`, `model-missing`, `ambiguous-models`. Only `unreachable` and `no-models` are fixed by a server started a moment later, so only they arm the background re-check, on the same schedule as the Mac catalogue retry. A failed retry stays quiet; the last says `still unreachable` and names Select Hardware Tier, which reconnects on both the FIM-on and FIM-off arms. A refused gesture never dials. Wire details live in [fn-generation](fn-generation.md).
+
 ## Fail-closed gating
 
 Every model-call entry point (`generateFunction`, the fn-gen accept hook, Repair Function) consults the tier gate. Unresolved tier (the flow failed) and disabled tier both close it: generation shows the honest message and makes no model call; the post-accept oracle still checks and surfaces but starts its repair session disabled, with the gate-close reason on the record before any round could start.
@@ -51,7 +63,7 @@ Every model-call entry point (`generateFunction`, the fn-gen accept hook, Repair
 
 On a Mac the offer names the MLX tag. If that pull fails, the existing `pull failed` line says why and the GGUF tag is offered once; whichever lands runs. A declined MLX offer offers nothing else; with the GGUF tag already on disk the session runs it. There is no minimum Ollama version check: the fallback on a failed pull is the guard.
 
-First-run flow: probe, `computeTier`, QuickPick with the computed tier preselected and honest descriptions (the 24gb item says provisional), then per-missing-model ratified download offers. Accepting the computed default keeps `hardwareTier: "auto"` so a hardware change re-adapts; an explicit pick persists the tier id.
+First-run flow: probe, `computeTier`, QuickPick with the computed tier preselected and honest descriptions (the 24gb item says provisional), then per-missing-model ratified download offers (the FIM model only when `fimMode` is on; a run needing no model skips the Ollama check). Accepting the computed default keeps `hardwareTier: "auto"` so a hardware change re-adapts; an explicit pick persists the tier id.
 
 ## Decisions
 
