@@ -495,7 +495,7 @@
         "column80.fnGenModel": {
           "type": "string",
           "default": "qwen3-coder:30b",
-          "description": "Model for per-function generation. An instruct/chat model. For the local (ollama) backend this is an ollama tag; for a cloud provider set it to that provider's model id (e.g. an OpenAI, Claude, Grok, or Gemini id from their docs)."
+          "description": "Model for per-function generation. An instruct/chat model. For the local (ollama) backend this is an ollama tag; for 'local-openai' it is a model id your local server lists at /v1/models (leave it at the default and a server serving exactly one model is used as-is); for a cloud provider set it to that provider's model id (e.g. an OpenAI, Claude, Grok, or Gemini id from their docs)."
         },
         "column80.fnGenThinking": {
           "type": "string",
@@ -506,6 +506,7 @@
           "type": "string",
           "enum": [
             "ollama",
+            "local-openai",
             "claude-code",
             "openai",
             "anthropic",
@@ -514,9 +515,10 @@
             "openai-compatible"
           ],
           "default": "ollama",
-          "description": "Backend for per-function generation. 'ollama' is the default: local, offline, first. The others send your prompt (signature, doc comment, selected context and the type definitions Column 80 looked up) off the machine: 'claude-code' through your installed Claude Code CLI on your subscription, the rest to a cloud model over an OpenAI-compatible API with an API key. Tab completion always runs locally.",
+          "description": "Backend for per-function generation. 'ollama' is the default: local, offline, first. 'local-openai' is also local and offline: an OpenAI-compatible server on this machine (column80.localApiBase, loopback only, no API key). The others send your prompt (signature, doc comment, selected context and the type definitions Column 80 looked up) off the machine: 'claude-code' through your installed Claude Code CLI on your subscription, the rest to a cloud model over an OpenAI-compatible API with an API key. Tab completion always runs locally.",
           "enumDescriptions": [
             "Local ollama. Offline after the one-time model pull. The default.",
+            "Local OpenAI-compatible server on this machine (llama-server, Basalt, oMLX, LM Studio, FreeToken). Loopback only, offline, no API key. Needs column80.localApiBase.",
             "Claude Code. Runs your installed claude CLI and bills your Claude subscription, no API key. Your code leaves the machine. Set fnGenModel to a Claude model id, or leave it at the ollama default and the CLI picks its own. Tab completion stays local.",
             "OpenAI. Needs cloudApiKey and an OpenAI model id in fnGenModel.",
             "Anthropic (Claude), over its native Messages API. Needs cloudApiKey and a Claude model id in fnGenModel. This is the one cloud provider that can cache your context blocks: one breakpoint is placed after them, with a one-hour lifetime, so a second generation against the same blocks reads them instead of re-sending them.",
@@ -524,6 +526,11 @@
             "Google (Gemini), via its OpenAI-compatible endpoint. Needs cloudApiKey and a Gemini model id in fnGenModel.",
             "Any other OpenAI-compatible server (OpenRouter, Groq, DeepSeek, a local vLLM). Needs cloudApiBase and usually cloudApiKey."
           ]
+        },
+        "column80.localApiBase": {
+          "type": "string",
+          "default": "",
+          "description": "Base URL of a local OpenAI-compatible server for fnGenProvider 'local-openai' (must be loopback, e.g. http://127.0.0.1:8080/v1 for Basalt or http://127.0.0.1:8081/v1 for llama-server). Non-loopback URLs are refused; use 'openai-compatible' for remote servers."
         },
         "column80.cloudApiKey": {
           "type": "string",

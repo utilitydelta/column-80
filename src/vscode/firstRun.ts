@@ -257,6 +257,14 @@ export async function runFirstRunFlow(
   if (backend !== undefined) {
     output.appendLine(backend);
   }
+  // The FIM-on twin of the short-circuit's reconnect: a local OpenAI server
+  // started after activation is picked up by re-running Select Hardware Tier,
+  // and re-picking the same tier writes no setting, so nothing else would
+  // rebuild the service. Once, and only past the picker: a dismissal returned
+  // above and changes nothing.
+  if (localOpenAi !== undefined) {
+    deps.fnGenModelChanged?.();
+  }
   const localFnGen = backend === undefined;
 
   if (localFnGen && !selection.fnGenEnabled) {
@@ -291,9 +299,6 @@ export async function runFirstRunFlow(
   }
   if (needed.length === 0) {
     output.appendLine("[carve] no local Ollama models needed; skipping Ollama readiness check");
-    if (localOpenAi !== undefined) {
-      deps.fnGenModelChanged?.();
-    }
     return;
   }
 

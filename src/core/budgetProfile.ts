@@ -12,7 +12,7 @@
 // exceptions: they spend latency or defend product bars, not prompt budget,
 // and stay where they are.
 
-import { CLOUD_PROVIDERS, OPENAI_COMPATIBLE } from "./cloudInstruct";
+import { CLOUD_PROVIDERS, LOCAL_OPENAI, OPENAI_COMPATIBLE } from "./cloudInstruct";
 
 /** The three serving classes the tuning table is keyed on. `fim-small` is the
  *  shipped 1.5b FIM family; `local-mid` is any other local model (the 30b
@@ -35,7 +35,7 @@ const FIM_TAG_FAMILY = "qwen2.5-coder:1.5b";
  *  line saying so - this module is pure and cannot log. */
 export function providerKnown(provider: string): boolean {
   const p = String(provider ?? "").trim().toLowerCase();
-  return p === "" || p === "ollama" || FRONTIER_PROVIDERS.has(p);
+  return p === "" || p === "ollama" || p === LOCAL_OPENAI || FRONTIER_PROVIDERS.has(p);
 }
 
 /** The serving class of a (provider, model tag) pair. Pure and total: any
@@ -53,6 +53,9 @@ export function modelClassFor(provider: string, modelTag: string): ModelClass {
   if (p === "" || p === "ollama") {
     return tag.startsWith(FIM_TAG_FAMILY) ? "fim-small" : "local-mid";
   }
+  // `local-openai` lands here on purpose, KNOWN but local: a llama-server or
+  // Basalt on this box has a local window, and its tag is the server's own id,
+  // which says nothing reliable about the class.
   return "local-mid";
 }
 

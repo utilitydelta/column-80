@@ -44,7 +44,7 @@ import { firstLine, hasMoreThanOneLine } from "./toastText";
 // The failure translator, a leaf beside `toastText.ts`. This file may not take
 // a runtime edge to `fnGen.ts`, which registers it, and that is exactly why the
 // table had to move out of there before this gesture could read it.
-import { TIGHTEN_VOICE, translateServiceReject } from "./failureToast";
+import { TIGHTEN_VOICE, isServerUnreachable, localOpenAiUnreachableToast, translateServiceReject } from "./failureToast";
 // The in-flight registry, a leaf that imports `vscode` and nothing of ours.
 // Same reason as the translator above: this file may not take a runtime edge to
 // `fnGen.ts`, and the registry is reachable because it lives outside it.
@@ -76,7 +76,7 @@ import {
 } from "../core/tightenRatify";
 import { TightenRegion, renderRegion, servesTighten, tightenAtCursor } from "../core/tightenRender";
 import { notServedSentence } from "../core/languageName";
-import { readCloudConfig, readFnGenConfig } from "./config";
+import { readCloudConfig, readFnGenConfig, readLocalOpenAiConfig } from "./config";
 import type { ProposalPresenter, ResolvedFunction, prefillLangFor, resolveFunctionAtCursor, resolvePrefill } from "./fnGen";
 
 /** The command id and its palette title, spelled once. `refine` is taken:
@@ -711,6 +711,17 @@ async function runProposer(
     // surface gives; the consequence is not. This gesture carries on past the
     // warn and writes the re-wrap, so the generation gestures'
     // "so nothing was written" arrived in the same notification as the write.
+    // A local OpenAI-compatible server that went quiet is named with its
+    // setting; "could not ask the model (fetch failed)" says neither where nor
+    // what to check.
+    const localOpenAi = readLocalOpenAiConfig();
+    if (localOpenAi !== undefined && isServerUnreachable(err)) {
+      return {
+        spans: [],
+        failed: true,
+        reject: localOpenAiUnreachableToast(localOpenAi.baseUrl, TIGHTEN_VOICE.consequence),
+      };
+    }
     const translated = translateServiceReject(err, TIGHTEN_VOICE);
     if (translated !== undefined) {
       return { spans: [], failed: true, reject: translated };

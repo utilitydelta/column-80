@@ -45,14 +45,14 @@ import { criticizeLangFor } from "../core/criticizeLang";
 import { planAdviceInjection } from "../core/criticizePlan";
 import { sliceFunction } from "../core/criticizeSlice";
 import { isExplainCancellation } from "../core/criticizeExplain";
-import { readCloudConfig, readFnGenConfig } from "./config";
+import { readCloudConfig, readFnGenConfig, readLocalOpenAiConfig } from "./config";
 import { SurfaceVoice, translateServiceReject } from "./failureToast";
 import { startOllamaTerminal } from "./firstRun";
 import { hasMoreThanOneLine, tierDisabledToast } from "./toastText";
 import { unsupportedLanguageToast } from "../core/languageName";
 import { isRemoteApiBase } from "../core/config";
 import { InstructGenerateFn } from "../core/ollama";
-import { ProposalOutcomeSink, isServerUnreachable } from "./fnGen";
+import { ProposalOutcomeSink, isServerUnreachable, localOpenAiUnreachableToast } from "./fnGen";
 
 export const CRITICIZE_ADVISE_COMMAND_ID = "column80.reviewFunctionModel";
 
@@ -162,7 +162,17 @@ const REVIEW_VOICE: SurfaceVoice = { consequence: "so nothing was changed", retr
  *  "Start ollama serve" offer Generate Function Body makes; a cloud provider or
  *  a remote host does not, since starting this machine's server fixes nothing. */
 async function warnModelNotAsked(err: unknown, output: vscode.OutputChannel): Promise<void> {
-  const local = readCloudConfig() === undefined && !isRemoteApiBase(readFnGenConfig().apiBase);
+  const localOpenAi = readLocalOpenAiConfig();
+  if (localOpenAi !== undefined && isServerUnreachable(err)) {
+    void vscode.window.showWarningMessage(
+      localOpenAiUnreachableToast(localOpenAi.baseUrl, "so Review Function could not run"),
+    );
+    return;
+  }
+  // Only this machine's Ollama can be started from here: not a cloud provider,
+  // not a remote host, not a local OpenAI-compatible server.
+  const local =
+    readCloudConfig() === undefined && localOpenAi === undefined && !isRemoteApiBase(readFnGenConfig().apiBase);
   if (local && isServerUnreachable(err)) {
     const choice = await vscode.window.showWarningMessage(
       "Column 80: the Ollama server is not answering, so Review Function could not run.",

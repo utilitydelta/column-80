@@ -2,6 +2,12 @@
 // src/vscode/config.ts; core code and headless tests only ever see this shape.
 
 import { GEN_MAX_TOKENS, GEN_NUM_CTX } from "./budgetProfile";
+import { isLoopbackHost } from "./loopback";
+
+// Re-exported so this module stays the one place a caller asks "is it this
+// machine"; the definitions live in a leaf because cloudInstruct.ts needs the
+// local-openai gate and importing this module from there would be a cycle.
+export { isLocalOpenAiBase, isLoopbackHost } from "./loopback";
 
 export interface FimConfig {
   apiBase: string;
@@ -112,29 +118,6 @@ export const DEFAULT_FNGEN_CONFIG: FnGenConfig = {
   temperature: 0.2,
   logPrompts: false,
 };
-
-/** Loopback in every spelling that reaches this product, and nothing wider.
- *  `URL` has already normalised `127.1`, `0177.0.0.1` and `2130706433` to a
- *  dotted quad and bracketed any IPv6, so this reads the normalised form only.
- *
- *  `0.0.0.0` is here because `OLLAMA_HOST=0.0.0.0` is the standard way people
- *  expose Ollama and clients then get pointed at `http://0.0.0.0:11434`. That
- *  is this machine. Treating it as somebody else's skips the hardware probe on
- *  a purely local setup, which is the failure this predicate exists to avoid.
- *
- *  Deliberately NOT here: `ip6-localhost` and IPv4-mapped IPv6. Those are
- *  alias-resolution policy (an /etc/hosts convention in the first case), and
- *  chasing host aliases past the IP families is a different question. */
-function isLoopbackHost(host: string): boolean {
-  if (host === "localhost" || host === "[::1]" || host === "[::]") {
-    return true;
-  }
-  if (host === "0.0.0.0") {
-    return true;
-  }
-  // All of 127.0.0.0/8 is loopback, not just 127.0.0.1.
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
-}
 
 /**
  * Is this apiBase another machine? Roadmap item 19: a non-default apiBase used

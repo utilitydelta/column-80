@@ -350,7 +350,7 @@ test("R2: flipping fimMode off via onDidChangeConfiguration while pendingIntent 
 //     which is mathematically unreachable).
 // ===========================================================================
 
-test("R3: runFirstRunFlow under fimMode on + local-openai must call fnGenModelChanged so Select Hardware Tier reconnects the local server", { todo: "triage v96-p1-l1: DEFER to phase 2 (needs buildLocalOpenAiFnGenService); must go green in P2 and the todo removed. See session-v96/scraps.md P1-R3." }, async () => {
+test("R3: runFirstRunFlow under fimMode on + local-openai must call fnGenModelChanged so Select Hardware Tier reconnects the local server", async () => {
   const realPick = window.showQuickPick;
   window.showQuickPick = async (items) => items[0];
   let changed = 0;

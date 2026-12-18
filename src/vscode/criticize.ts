@@ -212,6 +212,10 @@ export interface CriticizeWiring {
   tierMessage: () => string | undefined;
   /** The tier-resolved transport, the same one fn-gen's rounds go through. */
   transport: () => InstructGenerateFn;
+  /** The live service's model and base, for the backend label. Optional: a
+   *  record without them labels from settings. */
+  modelTag?: () => string;
+  apiBase?: () => string;
   /** THE consent gate, and the only way this module reaches a document. A
    *  GETTER because it arrives on the same record the transport and the tier
    *  gate do, and it is HANDED OVER rather than constructed: a second
@@ -569,7 +573,12 @@ async function withHonesty(
   }
 
   const config = readFnGenConfig();
-  const backend = `${config.model} at ${config.apiBase}`;
+  // What the live service actually talks to: a local-openai server's adopted
+  // model is not the settings' default tag. Settings when the record has no
+  // getters (a hand-built harness).
+  const model = wiring.modelTag?.() ?? config.model;
+  const apiBase = wiring.apiBase?.() ?? config.apiBase;
+  const backend = `${model} at ${apiBase}`;
   // THE BUNDLE IS BEST EFFORT AND SO IS THE CALL INTO IT. Every leg inside
   // `buildFixContext` guards itself, but the call into the injected resolver is
   // not itself inside a try, so a resolver that throws before it returns a

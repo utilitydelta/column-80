@@ -271,7 +271,7 @@ export function readFnGenConfig(): FnGenConfig {
 export function fnGenModelClass(log?: (line: string) => void): ModelClass {
   try {
     const c = vscode.workspace.getConfiguration("column80");
-    const provider = c.get<string>("fnGenProvider", "ollama").trim();
+    const provider = stringSetting(c, "fnGenProvider", "ollama");
     const model = str(c, "fnGenModel", DEFAULT_FNGEN_CONFIG.model);
     const cls = modelClassFor(provider, model);
     if (!providerKnown(provider)) {

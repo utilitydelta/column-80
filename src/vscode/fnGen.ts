@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { FnGenConfig, isRemoteApiBase } from "../core/config";
+import { FnGenConfig, isLocalOpenAiBase, isRemoteApiBase } from "../core/config";
 import { withDocumentEol } from "./eol";
 // TYPE-ONLY, and it must stay that way: it is erased before emit, so no runtime
 // edge is added from fnGen to the tighten command's pure classifier. See
@@ -16,7 +16,17 @@ import { makeBlockReader } from "./blockReader";
 import { fileLabel } from "./contextPanel";
 import { attachRunStart, attachedCandidateIndex, declarationHeadLine, hasDocumentSymbolShape } from "../core/symbols";
 import { TierSelection, applyTier } from "../core/tiers";
-import { CloudFnGenConfig, fnGenModelClass, injectedContextStop, readCloudConfig, readFnGenConfig, readOracleConfig, readTierConfig } from "./config";
+import {
+  CloudFnGenConfig,
+  LocalOpenAiFnGenConfig,
+  fnGenModelClass,
+  injectedContextStop,
+  readCloudConfig,
+  readFnGenConfig,
+  readLocalOpenAiConfig,
+  readOracleConfig,
+  readTierConfig,
+} from "./config";
 import {
   BudgetProfile,
   CS_DATASHAPE_TOTAL_TOK,
@@ -29,7 +39,7 @@ import {
 } from "../core/budgetProfile";
 import { resolveTier, startOllamaTerminal } from "./firstRun";
 import { InstructGenerateFn, hasModel, listModels } from "../core/ollama";
-import { makeCloudInstruct } from "../core/cloudInstruct";
+import { listOpenAiModels, makeCloudInstruct, makeLocalOpenAiInstruct } from "../core/cloudInstruct";
 import { makeAnthropicInstruct } from "../core/anthropicInstruct";
 import { CLAUDE_CODE, claudeModelLabel, makeClaudeCodeInstruct } from "../core/claudeCodeInstruct";
 import { callRootPosition, runPostAcceptOracle } from "./oracleSurface";
@@ -45,7 +55,14 @@ import {
 // The failure translator, a leaf beside `toastText.ts` for the same reason it
 // is: the download toast and the tighten gesture need the same sentences and
 // neither may take an edge back into the file that registers them.
-import { generationFailedToast, translateServiceReject } from "./failureToast";
+import {
+  generationFailedToast,
+  isServerUnreachable,
+  localOpenAiUnreachableToast,
+  translateServiceReject,
+} from "./failureToast";
+// Re-exported: these lived here, and callers and oracles still reach them here.
+export { isServerUnreachable, localOpenAiUnreachableToast } from "./failureToast";
 // A leaf: it imports vscode and nothing of ours, so both this file and
 // extension.ts can hold it without a cycle.
 import { CANCEL_COMMAND, InFlightRegistry, isCancellation } from "./inFlight";
@@ -948,46 +965,6 @@ export function isBodylessMemberTarget(languageId: string, spanText: string): bo
   return false;
 }
 
-/** Connection-level codes that mean the server was not reached at all. The
- *  timeout and host-unreachable pair are the remote-host arm's failures: a
- *  LAN or tunnelled ollama that is down answers with silence, not a refusal.
- *
- *  undici's connect timeout joins them by name, NOT by a `UND_ERR_` prefix.
- *  The prefix was too wide: only a connect-phase failure proves the server was
- *  never reached, and `UND_ERR_SOCKET` means the opposite - a real mid-stream
- *  socket close arrives as one, and the server had already answered and
- *  streamed a token. Offering "Start ollama serve" for a server that is
- *  running is worse than falling through to the plain failure wording. */
-const UNREACHABLE_CODES = [
-  "ECONNREFUSED",
-  "ECONNRESET",
-  "ENOTFOUND",
-  "EAI_AGAIN",
-  "ETIMEDOUT",
-  "EHOSTUNREACH",
-  "UND_ERR_CONNECT_TIMEOUT",
-];
-
-function isUnreachableCode(code: unknown): boolean {
-  return typeof code === "string" && UNREACHABLE_CODES.includes(code);
-}
-
-/** True when a generate error is the Ollama server being unreachable rather
- *  than a real generation fault. Node's fetch reports a refused/reset
- *  connection as a TypeError "fetch failed" carrying a cause with the errno
- *  code, so the message, the nested cause and the error's own code are all
- *  checked. Top-level and nested are matched against the SAME list on purpose:
- *  a code that means "unreachable" under `cause` means it at the top too, and
- *  a raw `err.code` is what a non-fetch caller (or a wrapper that flattens the
- *  cause) hands over. */
-export function isServerUnreachable(err: unknown): boolean {
-  const e = err as { code?: unknown; cause?: { code?: unknown } } | undefined;
-  if (isUnreachableCode(e?.code) || isUnreachableCode(e?.cause?.code)) {
-    return true;
-  }
-  return err instanceof TypeError && /fetch failed/i.test(err.message);
-}
-
 /** The unreachable-server sentence for a backend that is NOT this machine's
  *  Ollama, or undefined when it is. "Start ollama serve" only helps a local
  *  server, so blaming a local Ollama for a cloud provider or a remote host that
@@ -1000,6 +977,11 @@ function unreachableElsewhereToast(consequence: string): string | undefined {
     // The label carries "(subscription)" for the settings UI; a toast names the product.
     const name = cloud.provider === CLAUDE_CODE ? "Claude Code" : cloud.label;
     return `Column 80: could not reach ${name}, ${consequence}. ${check}`;
+  }
+  // Before the remote-Ollama read: a leftover apiBase is not the backend here.
+  const localOpenAi = readLocalOpenAiConfig();
+  if (localOpenAi !== undefined) {
+    return localOpenAiUnreachableToast(localOpenAi.baseUrl, consequence);
   }
   const host = readFnGenConfig().apiBase;
   if (isRemoteApiBase(host)) {
@@ -1444,6 +1426,12 @@ export async function buildFnGenService(
   if (cloud) {
     return buildCloudFnGenService(cloud, log);
   }
+  // A local OpenAI-compatible server is decided BEFORE the remote-Ollama read,
+  // so a leftover `column80.apiBase` naming another box never hijacks it.
+  const localOpenAi = readLocalOpenAiConfig();
+  if (localOpenAi) {
+    return buildLocalOpenAiFnGenService(localOpenAi, output, log, claudeCode?.listLocalModels);
+  }
   // A remote Ollama is the third off-table backend, and it is checked AFTER the
   // two cloud arms so a configured cloud provider still wins. Roadmap item 19:
   // the transport was always there (apiBase is the base of every ollama
@@ -1556,6 +1544,120 @@ async function buildRemoteFnGenService(
   return { service: new FnGenService(config, undefined, log), tier: { id: "remote", fnGenEnabled: true, provisional: false }, config };
 }
 
+/**
+ * The `local-openai` arm: an OpenAI-compatible server on THIS machine
+ * (llama-server, Basalt, LM Studio). Off the tier table like the remote arm -
+ * no hardware probe, no carve - but local, so it keeps the local window.
+ *
+ * FAIL CLOSED at every step, and in an order that matters. The two checks that
+ * need no network (a blank base, a base that is not loopback) run first and
+ * dial nothing, so a misconfiguration can never become a request off the
+ * machine. Only then is `/models` read, bounded. `unreachable` and `no-models`
+ * are the two outcomes a server started a moment later fixes, so only those
+ * arm the background re-check.
+ *
+ * `[carve]` lines go to `output`, not `log`: the background re-check hands a
+ * buffering sink as `output`, which is what keeps a failed retry quiet.
+ */
+async function buildLocalOpenAiFnGenService(
+  localOpenAi: LocalOpenAiFnGenConfig,
+  output: vscode.OutputChannel,
+  log: (line: string) => void,
+  listLocalModelsFn: typeof listOpenAiModels = listOpenAiModels,
+): Promise<{ service: FnGenService; tier: TierSelection; config: FnGenConfig; recheck?: true }> {
+  const carveLog = (line: string): void => output.appendLine(line);
+  const baseUrl = localOpenAi.baseUrl;
+  const baseConfig = readFnGenConfig();
+  const explicit = readTierConfig().explicitFnGenModel;
+  const config: FnGenConfig = { ...baseConfig, apiBase: baseUrl };
+  // numGpu is an Ollama carve; the server owns its own offload. numCtx STAYS:
+  // a local server has a real window, and the service arbitrates against it.
+  delete config.numGpu;
+  const closed = (message: string, recheck: boolean) => ({
+    service: inertFnGenService(config, message, log),
+    tier: { id: "local-openai" as const, fnGenEnabled: false, provisional: false, message },
+    config,
+    ...(recheck ? { recheck: true as const } : {}),
+  });
+
+  if (baseUrl === "") {
+    carveLog("[carve] tier=local-openai fnGen=disabled reason=missing-endpoint");
+    return closed(
+      "Function generation is disabled: the local-openai backend needs a loopback endpoint (column80.localApiBase, e.g. http://127.0.0.1:8080/v1).",
+      false,
+    );
+  }
+  if (!isLocalOpenAiBase(baseUrl)) {
+    carveLog(`[carve] tier=local-openai host=${baseUrl} fnGen=disabled reason=non-loopback`);
+    return closed(
+      'Function generation is disabled: column80.localApiBase must be a local loopback http(s) URL (localhost, 127.0.0.1, or [::1]). For off-machine servers, set column80.fnGenProvider to "openai-compatible".',
+      false,
+    );
+  }
+
+  const models = await boundedList(listLocalModelsFn, baseUrl);
+  if (models === undefined) {
+    carveLog(`[carve] tier=local-openai host=${baseUrl} fnGen=disabled reason=unreachable`);
+    return closed(
+      `Function generation is disabled: the local OpenAI-compatible server at ${baseUrl} did not answer. Start the server, then run "Column 80: Select Hardware Tier" if it started after activation.`,
+      true,
+    );
+  }
+  if (models.length === 0) {
+    carveLog(`[carve] tier=local-openai host=${baseUrl} fnGen=disabled reason=no-models`);
+    return closed(
+      `Function generation is disabled: the local OpenAI-compatible server at ${baseUrl} reports no loaded models.`,
+      true,
+    );
+  }
+
+  const sample = models.slice(0, 3).join(", ") + (models.length > 3 ? ", ..." : "");
+  // ADOPTED when the user never chose a model and the server serves exactly
+  // one: llama-server and Basalt load one model per process, and its id is the
+  // server's own name for it, not an Ollama tag the user could have typed.
+  let adopted = false;
+  if (explicit) {
+    if (!models.includes(config.model)) {
+      carveLog(
+        `[carve] tier=local-openai host=${baseUrl} model=${config.model} fnGen=disabled reason=model-missing available=${sample}`,
+      );
+      return closed(
+        `Function generation is disabled: ${baseUrl} does not serve model "${config.model}" (available: ${sample}).`,
+        false,
+      );
+    }
+  } else if (!models.includes(config.model)) {
+    if (models.length === 1) {
+      config.model = models[0];
+      adopted = true;
+    } else {
+      carveLog(`[carve] tier=local-openai host=${baseUrl} fnGen=disabled reason=ambiguous-models available=${sample}`);
+      return closed(
+        `Function generation is disabled: ${baseUrl} serves multiple models (${sample}). Set column80.fnGenModel to choose one.`,
+        false,
+      );
+    }
+  }
+
+  const rawGenerate = makeLocalOpenAiInstruct({ baseUrl, log });
+  // BOUND ON THE TRANSPORT, not only on this config: Tighten Doc Comment,
+  // Review Function and Criticize call `wiring.transport()` with
+  // `readFnGenConfig().model`, which is still the default tag, and the server
+  // would refuse it. Every gesture through this service sends the adopted id.
+  const adoptedModel = config.model;
+  const generateFn: InstructGenerateFn = adopted
+    ? (params) => rawGenerate({ ...params, model: adoptedModel })
+    : rawGenerate;
+  carveLog(
+    `[carve] tier=local-openai host=${baseUrl} model=${config.model}${adopted ? " source=server-models" : ""} fnGen=enabled`,
+  );
+  return {
+    service: new FnGenService(config, generateFn, log),
+    tier: { id: "local-openai", fnGenEnabled: true, provisional: false },
+    config,
+  };
+}
+
 /** The cloud arm of buildFnGenService: a synthetic "cloud" tier (no VRAM to
  *  fit) plus the OpenAI-compatible generate fn behind the same seam. Fails the
  *  tier gate CLOSED when the key or endpoint is missing, so a half-configured
@@ -1620,6 +1722,9 @@ export interface FnGenBackendDeps extends ClaudeCodeDeps {
   /** Remote-host reachability. The same call firstRun uses to answer "is the
    *  server up", so there is one such call in the product, not two. */
   listModels?: typeof listModels;
+  /** The `local-openai` `/models` read, injectable so its oracles never need a
+   *  real server. */
+  listLocalModels?: typeof listOpenAiModels;
 }
 
 export interface ClaudeCodeDeps {
@@ -1807,6 +1912,9 @@ export interface FnGenDeps {
    *  the down-server path is testable without a live daemon. Defaults to the
    *  real listModels (undefined return = server unreachable). */
   listModels?: typeof listModels;
+  /** The `local-openai` `/models` read, for the activation build and the manual
+   *  repair pre-flight. Defaults to the real `listOpenAiModels`. */
+  listLocalModels?: typeof listOpenAiModels;
   /** The `ollama --version` PATH check for startOllamaTerminal (default: real
    *  spawn), injectable so the server-down consent path is testable without a
    *  host ollama. */
@@ -5686,6 +5794,12 @@ export interface ModelGestureWiring {
    *  carries: the first-run flow landed a model, or settled on the GGUF tag
    *  where the tier named an MLX build that is not there. */
   refreshTier: () => void;
+  /** The model the live service sends, which is the server's own id when a
+   *  local-openai server's single model was adopted. Optional so a harness
+   *  that builds the record by hand needs no change. */
+  modelTag?: () => string;
+  /** The base the live service sends to. */
+  apiBase?: () => string;
 }
 
 /** Generate Tests' own window refusal. Generation's sentence says "nothing was
@@ -5725,6 +5839,10 @@ export function registerFnGen(
     log,
   );
   let tier: TierSelection | undefined;
+  // The config the live service was built with. A backend that adopted the
+  // server's own model (local-openai) differs from what settings say, and a
+  // gesture naming its backend must name the one it actually talks to.
+  let activeConfig: FnGenConfig | undefined;
   // LATEST STARTED WINS. Builds overlap: a settings change can land while an
   // earlier build is still reading the catalogue, and the earlier one finishing
   // last would put back the service for settings the human already changed.
@@ -5752,6 +5870,7 @@ export function registerFnGen(
       // pre-flight and it did not reach here, so a test that set it believed
       // it had covered activation and had not.
       listModels: deps.claudeCode?.listModels ?? deps.listModels,
+      listLocalModels: deps.claudeCode?.listLocalModels ?? deps.listLocalModels,
     });
     if (disposed || seq !== buildSeq) {
       built.service.dispose();
@@ -5760,6 +5879,7 @@ export function registerFnGen(
     service.dispose();
     service = built.service;
     tier = built.tier;
+    activeConfig = built.config;
     return { recheck: built.recheck === true };
   };
 
@@ -5782,6 +5902,12 @@ export function registerFnGen(
       return;
     }
     if (attempt >= delays.length) {
+      if (tier?.id === "local-openai") {
+        output.appendLine(
+          '[carve] tier=local-openai still unreachable; start your local server and run "Column 80: Select Hardware Tier" to reconnect',
+        );
+        return;
+      }
       output.appendLine(
         `[carve] fn-gen model still not checked: the Ollama server has not answered; ${tier?.fnGenModel ?? "the tier's model"} stands`,
       );
@@ -6561,7 +6687,25 @@ export function registerFnGen(
       // With repair rounds switched off the press only checks, which needs no
       // model, so a down server is no reason to refuse it.
       const probe = deps.listModels ?? listModels;
+      const localOpenAi = readLocalOpenAiConfig();
+      // local-openai has its own server and its own catalogue call, bounded:
+      // probing Ollama's apiBase would answer for a server this backend never
+      // uses, and an unbounded read could hold the press on a wedged one.
       if (
+        localOpenAi !== undefined &&
+        repairTierGate.allowed &&
+        readOracleConfig().repairEnabled &&
+        readCloudConfig() === undefined &&
+        (await boundedList(deps.listLocalModels ?? listOpenAiModels, localOpenAi.baseUrl)) === undefined
+      ) {
+        output.appendLine("[repair] manual repair: local-openai server unreachable");
+        void vscode.window.showWarningMessage(
+          localOpenAiUnreachableToast(localOpenAi.baseUrl, "so the function was not repaired"),
+        );
+        return;
+      }
+      if (
+        localOpenAi === undefined &&
         repairTierGate.allowed &&
         readOracleConfig().repairEnabled &&
         readCloudConfig() === undefined &&
@@ -7633,6 +7777,8 @@ export function registerFnGen(
     refreshTier: () => {
       tierReady = rebuildLogged();
     },
+    modelTag: () => activeConfig?.model ?? readFnGenConfig().model,
+    apiBase: () => activeConfig?.apiBase ?? readFnGenConfig().apiBase,
   };
 }
 

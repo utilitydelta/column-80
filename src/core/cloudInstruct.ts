@@ -17,6 +17,12 @@
  * explicit provider setting plus an API key; the local path is untouched when
  * no provider is chosen. See ARCHITECTURE.md ("What this is NOT" / the offline
  * invariant) for the trust framing.
+ *
+ * The same wire also serves `local-openai`: a llama-server, Basalt or LM Studio
+ * on THIS machine. That door does not leave the machine, and two structural
+ * rules keep it that way: the base must pass `isLocalOpenAiBase` before any
+ * request, and redirects are refused rather than followed, so a loopback proxy
+ * cannot forward a private prompt somewhere else. It sends no key.
  */
 
 import { InstructGenerateFn, InstructGenerateParams, InstructGenerateResult } from "./ollama";
@@ -30,6 +36,7 @@ import {
   providerReason,
   readBody,
 } from "./errorBound";
+import { isLocalOpenAiBase } from "./loopback";
 
 export interface CloudProvider {
   id: string;
@@ -168,6 +175,21 @@ function errorParam(detail: string): string | undefined {
   }
 }
 
+/** Which door into the shared OpenAI-compatible engine a request came through.
+ *  It names the transport on every evidence line and typed error, and it picks
+ *  the literal throw at each site below. The throws stay literal per transport
+ *  rather than templated: their heads are markers other modules match. */
+type ChatTransport = "cloud" | typeof LOCAL_OPENAI;
+
+interface ChatEndpoint {
+  transport: ChatTransport;
+  baseUrl: string;
+  /** Sent as a Bearer header only when present and non-empty. The local
+   *  transport passes none, so no `Authorization` header is ever sent there. */
+  apiKey?: string;
+  log?: (line: string) => void;
+}
+
 /**
  * Build an InstructGenerateFn bound to one provider endpoint + key. The
  * returned fn ignores the ollama-only params (`apiBase`, `numGpu`): the base
@@ -175,11 +197,90 @@ function errorParam(detail: string): string | undefined {
  */
 export function makeCloudInstruct(config: CloudInstructConfig): InstructGenerateFn {
   return (params: InstructGenerateParams): Promise<InstructGenerateResult> =>
-    streamChat(config, params);
+    streamChat(
+      { transport: "cloud", baseUrl: config.baseUrl, apiKey: config.apiKey, log: (line) => config.log?.(line) },
+      params,
+    );
+}
+
+export interface LocalOpenAiInstructConfig {
+  /** A loopback base such as `http://127.0.0.1:8080/v1`. Anything else is
+   *  refused at call time, before a request exists. */
+  baseUrl: string;
+  /** Evidence sink, the same contract `CloudInstructConfig.log` carries. */
+  log?: (line: string) => void;
+}
+
+/**
+ * The `local-openai` transport: the shared engine against a server on this
+ * machine. Defence in depth behind the service builder's own gate, so a direct
+ * headless caller handed a remote base dials nothing either.
+ */
+export function makeLocalOpenAiInstruct(config: LocalOpenAiInstructConfig): InstructGenerateFn {
+  return async (params: InstructGenerateParams): Promise<InstructGenerateResult> => {
+    if (!isLocalOpenAiBase(config.baseUrl)) {
+      throw new Error("Local OpenAI: refused non-loopback endpoint");
+    }
+    return streamChat(
+      { transport: LOCAL_OPENAI, baseUrl: config.baseUrl.trim(), log: (line) => config.log?.(line) },
+      params,
+    );
+  };
+}
+
+/** A 3xx, or the opaque response `redirect: "manual"` yields where the runtime
+ *  follows the spec. Either way the `Location` is not followed. */
+function isRedirect(res: Response): boolean {
+  return res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400);
+}
+
+/**
+ * The models a local OpenAI-compatible server says it serves, in its order, or
+ * undefined when it could not say: unreachable, aborted, refused, redirected,
+ * or an answer that is not the `{ data: [{ id }] }` shape.
+ *
+ * The caller bounds it. The optional `signal` is the caller's, the way
+ * `listModels` in ollama.ts takes one; a timeout built here would reject with a
+ * TimeoutError that reads as a failure rather than a cancel.
+ */
+export async function listOpenAiModels(baseUrl: string, signal?: AbortSignal): Promise<string[] | undefined> {
+  if (!isLocalOpenAiBase(baseUrl)) {
+    return undefined;
+  }
+  try {
+    const res = await fetch(new URL("models", withTrailingSlash(baseUrl.trim())), {
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+      signal,
+    });
+    if (isRedirect(res) || !res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const json = (await res.json()) as { data?: unknown } | null;
+    const data = json?.data;
+    if (!Array.isArray(data)) {
+      return undefined;
+    }
+    const ids: string[] = [];
+    for (const entry of data) {
+      const id = (entry as { id?: unknown } | null)?.id;
+      if (typeof id !== "string") {
+        continue;
+      }
+      const trimmed = id.trim();
+      if (trimmed !== "" && !ids.includes(trimmed)) {
+        ids.push(trimmed);
+      }
+    }
+    return ids;
+  } catch {
+    return undefined;
+  }
 }
 
 async function streamChat(
-  config: CloudInstructConfig,
+  config: ChatEndpoint,
   params: InstructGenerateParams,
 ): Promise<InstructGenerateResult> {
   const { res, started } = await postChat(config, params);
@@ -189,7 +290,10 @@ async function streamChat(
     // SERVICE_REJECT_TOASTS, which matches the transport class with
     // startsWith. Rewording past the marker silently demotes the toast to
     // the catch-all, which puts API vocabulary in front of the user.
-    throw new Error("Cloud: response has no body");
+    if (config.transport === "cloud") {
+      throw new Error("Cloud: response has no body");
+    }
+    throw new Error("Local OpenAI: response has no body");
   }
 
   let text = "";
@@ -247,7 +351,10 @@ async function streamChat(
     // something is wrong with the reply, and this product's expensive failure
     // is proposing a body the user then has to unpick.
     if (evt.error) {
-      throw new Error(`Cloud reported an error mid-reply: ${boundBody(providerReason(evt.error))}`);
+      if (config.transport === "cloud") {
+        throw new Error(`Cloud reported an error mid-reply: ${boundBody(providerReason(evt.error))}`);
+      }
+      throw new Error(`Local OpenAI reported an error mid-reply: ${boundBody(providerReason(evt.error))}`);
     }
     const choice = evt.choices?.[0];
     const chunk = choice?.delta?.content;
@@ -321,8 +428,11 @@ async function streamChat(
     // How far the provider got, before the throw discards it. Word for word the
     // local arm's treatment, through the same renderer: one format, so a
     // support reader does not have to learn two (scrap S58-6).
-    config.log?.(cutStreamLine("cloud", text));
-    throw new Error("Cloud: the stream ended before any terminal signal, so the reply is incomplete");
+    config.log?.(cutStreamLine(config.transport, text));
+    if (config.transport === "cloud") {
+      throw new Error("Cloud: the stream ended before any terminal signal, so the reply is incomplete");
+    }
+    throw new Error("Local OpenAI: the stream ended before any terminal signal, so the reply is incomplete");
   }
 
   const end = Date.now() - started;
@@ -336,12 +446,13 @@ async function streamChat(
  * produced it, so a rejected probe never inflates the reported TTFT.
  */
 async function postChat(
-  config: CloudInstructConfig,
+  config: ChatEndpoint,
   params: InstructGenerateParams,
 ): Promise<{ res: Response; started: number }> {
   const url = new URL("chat/completions", withTrailingSlash(config.baseUrl));
   const key = `${config.baseUrl}\n${params.model}`;
   let dialect = learnedDialects.get(key) ?? DEFAULT_DIALECT;
+  const local = config.transport === LOCAL_OPENAI;
 
   for (;;) {
     const started = Date.now();
@@ -349,12 +460,22 @@ async function postChat(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        // Bearer is the shared scheme across all four compat surfaces.
-        Authorization: `Bearer ${config.apiKey}`,
+        // Bearer is the shared scheme across all four compat surfaces. Only
+        // sent when there is a key: the local transport has none.
+        ...(config.apiKey !== undefined && config.apiKey !== "" ? { Authorization: `Bearer ${config.apiKey}` } : {}),
       },
       body: JSON.stringify(chatBody(params, dialect)),
       signal: params.signal,
+      // NOT FOLLOWED on the local transport: a loopback proxy answering 3xx
+      // would otherwise carry the prompt to wherever `Location` points.
+      // "manual" rather than "error", because undici reports "error" as
+      // `TypeError: fetch failed`, which reads as a server that did not answer.
+      ...(local ? { redirect: "manual" as const } : {}),
     });
+    if (local && isRedirect(res)) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new Error("Local OpenAI: refused HTTP redirect from loopback endpoint");
+    }
     if (res.ok) {
       return { res, started };
     }
@@ -376,11 +497,18 @@ async function postChat(
       // successful dialect probe would be noise, not diagnostics.
       config.log?.(
         body.read
-          ? channelBodyLine("cloud", res.status, body.text)
-          : channelUnreadLine("cloud", res.status),
+          ? channelBodyLine(config.transport, res.status, body.text)
+          : channelUnreadLine(config.transport, res.status),
       );
       // Surface the provider's own message (invalid key, unknown model, quota):
       // it is the actionable half. The key is never in the body we send back.
+      if (local) {
+        throw new HttpStatusError(
+          LOCAL_OPENAI,
+          res.status,
+          `Local OpenAI ${res.status} ${boundBody(res.statusText)}: ${boundBody(detail)}`,
+        );
+      }
       throw new HttpStatusError(
         "cloud",
         res.status,

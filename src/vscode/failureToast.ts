@@ -119,6 +119,10 @@ const SERVICE_REJECT_TOASTS: ReadonlyArray<RejectToast> = [
       // is the defect item 66 closed.
       "Ollama: the stream ended before its done frame",
       "Cloud: the stream ended before any terminal signal",
+      // The local OpenAI-compatible transport shares the cloud engine and has
+      // the same two silent-server throws, under its own name.
+      "Local OpenAI: response has no body",
+      "Local OpenAI: the stream ended before any terminal signal",
     ],
     anchored: true,
     toast: (v) =>
@@ -294,7 +298,9 @@ function httpStatusSentence(transport: string, status: number, voice: SurfaceVoi
     // variant names no setting at all, deliberately - a 401 from ollama means
     // something in front of it wants auth, and that is the user's own
     // deployment.
-    return transport === "ollama"
+    // `local-openai` is a server on this machine with no key setting either,
+    // so it takes the local sentence: `column80.cloudApiKey` cannot help it.
+    return transport === "ollama" || transport === "local-openai"
       ? `Column 80: the model server refused the request as unauthorised, ${voice.consequence}. ` +
           "Check the server's authentication. The full message is in the output channel."
       : `Column 80: the model provider refused the API key, ${voice.consequence}. Check ` +
@@ -420,6 +426,11 @@ const PAYLOAD_CARRIERS: readonly string[] = [
   // find it named rather than have to notice it falls under a prefix.
   "Cloud reported an error mid-reply:",
   "Cloud ",
+  // The local OpenAI-compatible transport's two server-text heads: its error
+  // frame and its HTTP failure (`Local OpenAI <status> ...`). Its own
+  // `Local OpenAI:` throws carry no server text and are not covered.
+  "Local OpenAI reported an error mid-reply:",
+  "Local OpenAI ",
 ];
 
 /** The crafted sentence for a known service reject, or undefined for anything
@@ -484,4 +495,54 @@ export function generationFailedToast(err: unknown, gesture: string): string {
   return detail === ""
     ? `Column 80: ${gesture} failed. The full message is in the output channel.`
     : `Column 80: ${gesture} failed: ${detail}. The full message is in the output channel.`;
+}
+
+/** Moved here from fnGen.ts so Tighten Doc Comment can ask it: that module
+ *  cannot import fnGen.ts, which imports it.
+ *
+ *  Connection-level codes that mean the server was not reached at all. The
+ *  timeout and host-unreachable pair are the remote-host arm's failures: a
+ *  LAN or tunnelled ollama that is down answers with silence, not a refusal.
+ *
+ *  undici's connect timeout joins them by name, NOT by a `UND_ERR_` prefix.
+ *  The prefix was too wide: only a connect-phase failure proves the server was
+ *  never reached, and `UND_ERR_SOCKET` means the opposite - a real mid-stream
+ *  socket close arrives as one, and the server had already answered and
+ *  streamed a token. Offering "Start ollama serve" for a server that is
+ *  running is worse than falling through to the plain failure wording. */
+const UNREACHABLE_CODES = [
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+];
+
+function isUnreachableCode(code: unknown): boolean {
+  return typeof code === "string" && UNREACHABLE_CODES.includes(code);
+}
+
+/** True when a generate error is the Ollama server being unreachable rather
+ *  than a real generation fault. Node's fetch reports a refused/reset
+ *  connection as a TypeError "fetch failed" carrying a cause with the errno
+ *  code, so the message, the nested cause and the error's own code are all
+ *  checked. Top-level and nested are matched against the SAME list on purpose:
+ *  a code that means "unreachable" under `cause` means it at the top too, and
+ *  a raw `err.code` is what a non-fetch caller (or a wrapper that flattens the
+ *  cause) hands over. */
+export function isServerUnreachable(err: unknown): boolean {
+  const e = err as { code?: unknown; cause?: { code?: unknown } } | undefined;
+  if (isUnreachableCode(e?.code) || isUnreachableCode(e?.cause?.code)) {
+    return true;
+  }
+  return err instanceof TypeError && /fetch failed/i.test(err.message);
+}
+
+/** The `local-openai` server did not answer. Names the setting, never offers to
+ *  start Ollama: this backend does not use it. Here rather than in fnGen.ts
+ *  because Tighten Doc Comment needs it and cannot import fnGen.ts. */
+export function localOpenAiUnreachableToast(baseUrl: string, consequence: string): string {
+  return `Column 80: the local OpenAI-compatible server at ${baseUrl || "(unset)"} did not answer, ${consequence}. Check that it is running and column80.localApiBase.`;
 }
