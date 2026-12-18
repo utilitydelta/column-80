@@ -557,7 +557,8 @@ export class Dictation implements vscode.Disposable {
       void vscode.window.setStatusBarMessage("Column 80: this file is read-only, so dictation cannot write to it.", REFUSAL_STATUS_MS);
       return;
     }
-    if (!readConfig().enabled) {
+    const fimCfg = readConfig();
+    if (fimCfg.fimMode !== "off" && !fimCfg.enabled) {
       // Keystroke FIM off, dictation on: the provider serves a dictated request regardless.
       this.log("[dictate] keystroke FIM is off (column80.enabled); the dictated request is served anyway");
     }
@@ -573,10 +574,11 @@ export class Dictation implements vscode.Disposable {
       binaryPresent: existsSync(this.paths.capture) && existsSync(this.paths.server),
       modelPresent: existsSync(this.paths.model),
       recogniserAlive: this.recogniser?.alive === true,
-      served: fimServesLanguage(document.languageId, readConfig().fimLanguages),
+      served: fimServesLanguage(document.languageId, fimCfg.fimLanguages),
       commentRow: syntax !== undefined,
       inComment,
       prose: isProseLanguage(document.languageId),
+      fimDisabled: fimCfg.fimMode === "off",
       platform: `${process.platform}-${process.arch}`,
     };
     if (!ready.recogniserAlive && ready.modelPresent && ready.binaryPresent) {
@@ -1057,6 +1059,12 @@ export class Dictation implements vscode.Disposable {
   }
 
   private armAndTrigger(editor: vscode.TextEditor, site: Site, comment: string): void {
+    // A re-record press skips the readiness check, and the setting can flip during the
+    // take; arming now would leave the gesture waiting on a provider that serves nothing.
+    if (readConfig().fimMode === "off") {
+      this.dispatch({ type: "error", message: "tab completion is off (column80.fimMode)", refusal: { kind: "fim-disabled" } });
+      return;
+    }
     if (site.line >= editor.document.lineCount) {
       this.dispatch({ type: "error", message: "the dictated line is gone" });
       return;

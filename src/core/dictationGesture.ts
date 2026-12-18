@@ -53,6 +53,9 @@ export interface Readiness {
   commentRow: boolean;
   inComment: boolean;
   prose?: boolean;
+  /** `column80.fimMode` is off: a code-line take has no model to ride. Optional so a
+   *  readiness built before the setting existed reads as FIM on. */
+  fimDisabled?: boolean;
   platform?: string;
 }
 
@@ -135,6 +138,11 @@ function refusalFor(ready: Readiness, languageId: string): Extract<Action, { typ
     // column80.fimLanguages) cannot help a language dictation has no comment for.
     if (!ready.commentRow) {
       return { type: "refuse", kind: "no-comment-row", detail: languageId };
+    }
+    // Before not-served and the machine checks: neither column80.fimLanguages nor a
+    // speech model download can make a code-line take work with FIM off.
+    if (!ready.inComment && ready.fimDisabled === true) {
+      return { type: "refuse", kind: "fim-disabled" };
     }
     if (!ready.served && !ready.inComment) {
       // A comment site inserts text and needs no tab completion, so fimLanguages does not gate it.

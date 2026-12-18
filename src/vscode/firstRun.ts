@@ -12,6 +12,7 @@ import { hasModel, listModels, pullModel } from "../core/ollama";
 import {
   TIER_TABLE,
   TierId,
+  TierMemoryOptions,
   TierSelection,
   appleSiliconFallback,
   applyTier,
@@ -21,7 +22,7 @@ import {
   tierLogLine,
 } from "../core/tiers";
 import { isRemoteApiBase } from "../core/config";
-import { readCloudConfig, readConfig, readFnGenConfig, readTierConfig } from "./config";
+import { readCloudConfig, readConfig, readFnGenConfig, readLocalOpenAiConfig, readTierConfig } from "./config";
 import { firstLine } from "./toastText";
 // The failure translator, a leaf beside `toastText.ts`. `pullModel` throws the
 // same `HttpStatusError` the generation transports throw, so the download toast
@@ -69,13 +70,20 @@ const TIER_DESCRIPTIONS: Record<TierId, string> = {
   "below-12gb": "Below 12GB or no GPU: tab completion only, function generation disabled",
 };
 
+// With fimMode off no FIM model sits beside the generation model, so the one row
+// that names it says so. The 30B still overflows a 16GB card: partly on the GPU.
+const TIER_DESCRIPTIONS_FIM_OFF: Record<TierId, string> = {
+  ...TIER_DESCRIPTIONS,
+  "16gb-large-ram": "16GB VRAM, 32GB+ RAM: the 30B generation model, partly on the GPU (tab completion off)",
+};
+
 // A tier forced by the hardwareTier setting: the row supplies the model
 // facts; the message names the SETTING as the reason, because the honest
 // explanation for a disabled override is the human's own choice, not a
 // hardware claim computeTier never made. The row's think flag and, on a Mac,
 // its MLX build come with it: a forced tier is still this machine.
-function overrideSelection(id: TierId, unifiedMemory: boolean | undefined): TierSelection {
-  const selection = selectionForTier(id, { unifiedMemory });
+function overrideSelection(id: TierId, opts?: TierMemoryOptions): TierSelection {
+  const selection = selectionForTier(id, opts);
   if (selection.fnGenEnabled) {
     return selection;
   }
@@ -106,16 +114,19 @@ export async function resolveTier(
   // renders real values even when an override skips it for selection.
   const probe = await probeHardware({ ...probeOpts, log: (line) => output.appendLine(line) });
   const tierConfig = readTierConfig();
+  // fimMode off releases the carve: no FIM model needs room beside the 30B.
+  const fimEnabled = readConfig().fimMode !== "off";
+  const memory: TierMemoryOptions = { unifiedMemory: probe.unifiedMemory, fimEnabled };
   if (tierConfig.hardwareTier === "auto") {
     // The probe's own verdict on whether the model shares one pool with the
     // toolchain rides through, for the one thing that hangs on it: no CUDA layer
     // carve on Metal.
-    const selection = computeTier(probe.vramMB, probe.ramMB, { unifiedMemory: probe.unifiedMemory });
-    output.appendLine(tierLogLine(selection, probe.vramMB, probe.ramMB, "auto"));
+    const selection = computeTier(probe.vramMB, probe.ramMB, memory);
+    output.appendLine(tierLogLine(selection, probe.vramMB, probe.ramMB, "auto", { fimEnabled }));
     return { probe, ...(await installedTag(selection, output, list)) };
   }
-  const selection = overrideSelection(tierConfig.hardwareTier, probe.unifiedMemory);
-  output.appendLine(tierLogLine(selection, probe.vramMB, probe.ramMB, "override"));
+  const selection = overrideSelection(tierConfig.hardwareTier, memory);
+  output.appendLine(tierLogLine(selection, probe.vramMB, probe.ramMB, "override", { fimEnabled }));
   return { probe, ...(await installedTag(selection, output, list)) };
 }
 
@@ -174,11 +185,49 @@ export async function runFirstRunFlow(
   deps: FirstRunDeps = {},
 ): Promise<void> {
   void context;
-  const probe = await probeHardware({ ...deps.probe, log: (line) => output.appendLine(line) });
-  const computed = computeTier(probe.vramMB, probe.ramMB, { unifiedMemory: probe.unifiedMemory });
-  output.appendLine(tierLogLine(computed, probe.vramMB, probe.ramMB, "auto"));
+  const fimConfig = readConfig();
+  const fimEnabled = fimConfig.fimMode !== "off";
+  const cloud = readCloudConfig();
+  const localOpenAi = readLocalOpenAiConfig();
+  // Only when nothing above claimed fn-gen: a leftover remote apiBase under
+  // local-openai or a cloud provider is not the backend, and logging it as one
+  // would name two backends on one run.
+  const remoteHost =
+    !cloud && localOpenAi === undefined && isRemoteApiBase(readFnGenConfig().apiBase)
+      ? readFnGenConfig().apiBase
+      : undefined;
+  // The evidence line for a fn-gen backend that is not local Ollama; undefined
+  // means fn-gen runs on this box's Ollama and this flow owns its model.
+  const backend: string | undefined =
+    cloud
+      ? // "no local fn-gen model pull", not "no local pull": on the FIM-on arm the
+        // FIM model is still pulled. Every backend line carries the same wording
+        // deliberately, so the reading stays stable.
+        `[carve] fn-gen backend=cloud provider=${cloud.provider} (no local fn-gen model pull)`
+      : localOpenAi !== undefined
+        ? `[carve] fn-gen backend=local-openai host=${localOpenAi.baseUrl || "(unset)"} (no local fn-gen model pull)`
+        : remoteHost !== undefined
+          ? `[carve] fn-gen backend=remote host=${remoteHost} (no local fn-gen model pull)`
+          : undefined;
 
-  const picked = await pickTier(computed);
+  // FIM off and fn-gen served by something other than local Ollama: this flow
+  // has nothing to probe, pick or pull, so it touches neither nvidia-smi nor
+  // the Ollama server. The re-resolve still runs, so "Select Hardware Tier"
+  // after starting a local server reconnects the session.
+  if (!fimEnabled && backend !== undefined) {
+    output.appendLine("[carve] fim=off (no FIM model pull)");
+    output.appendLine(backend);
+    output.appendLine("[carve] no local Ollama models needed; skipping hardware tier picker and Ollama readiness check");
+    deps.fnGenModelChanged?.();
+    return;
+  }
+
+  const probe = await probeHardware({ ...deps.probe, log: (line) => output.appendLine(line) });
+  const memory: TierMemoryOptions = { unifiedMemory: probe.unifiedMemory, fimEnabled };
+  const computed = computeTier(probe.vramMB, probe.ramMB, memory);
+  output.appendLine(tierLogLine(computed, probe.vramMB, probe.ramMB, "auto", { fimEnabled }));
+
+  const picked = await pickTier(computed, fimEnabled);
   if (picked === undefined) {
     return; // dismissed: change nothing, ask nothing
   }
@@ -191,52 +240,66 @@ export async function runFirstRunFlow(
     // An explicit pick persists; accepting the computed default keeps
     // hardwareTier "auto" so a hardware change re-adapts.
     await writeTierSetting(picked, output);
-    selection = overrideSelection(picked, probe.unifiedMemory);
-    output.appendLine(tierLogLine(selection, probe.vramMB, probe.ramMB, "override"));
+    selection = overrideSelection(picked, memory);
+    output.appendLine(tierLogLine(selection, probe.vramMB, probe.ramMB, "override", { fimEnabled }));
   }
 
-  // A cloud fn-gen backend detaches function generation from local hardware:
-  // the VRAM tier still governs FIM (always local), but the "needs 12GB" story
-  // is false for the cloud arm, so suppress the local disabled message and pull
-  // no fn-gen model. The provider's key check lives in buildFnGenService.
-  const cloud = readCloudConfig();
-  if (cloud) {
-    // "no local fn-gen model pull", not "no local pull". The FIM model is still
-    // pulled on this arm and always was, so the shorter phrasing was never true
-    // literally. Both carve lines carry the same wording deliberately: that
-    // sameness is what keeps the reading stable.
-    output.appendLine(`[carve] fn-gen backend=cloud provider=${cloud.provider} (no local fn-gen model pull)`);
+  // A non-local fn-gen backend detaches function generation from local
+  // hardware: the VRAM tier still governs FIM, but the "needs 12GB" story is
+  // false for it, so the local disabled message is suppressed and no fn-gen
+  // model is pulled. The provider's own checks live in buildFnGenService.
+  //
+  // A remote Ollama is one of those, and for a sharper reason: this flow is
+  // where "no usable GPU detected" actually reaches the user. buildFnGenService
+  // grew its remote arm and this function did not, so a laptop pointed at an
+  // answering GPU server was told the tier was disabled while the service came
+  // up enabled. Roadmap item 19 is that sentence.
+  if (backend !== undefined) {
+    output.appendLine(backend);
   }
+  const localFnGen = backend === undefined;
 
-  // A remote Ollama detaches fn-gen from local hardware the same way, and for a
-  // sharper reason: this flow is where "no usable GPU detected" actually
-  // reaches the user. buildFnGenService grew its remote arm and this function
-  // did not, so a laptop pointed at an answering GPU server was told the tier
-  // was disabled while the service came up enabled. Roadmap item 19 is that
-  // sentence, and suppressing it here is most of the item.
-  const remoteHost = isRemoteApiBase(readFnGenConfig().apiBase) ? readFnGenConfig().apiBase : undefined;
-  if (remoteHost !== undefined) {
-    output.appendLine(`[carve] fn-gen backend=remote host=${remoteHost} (no local fn-gen model pull)`);
-  }
-
-  if (!cloud && remoteHost === undefined && !selection.fnGenEnabled) {
+  if (localFnGen && !selection.fnGenEnabled) {
     // Channel only: the pick row already said generation is off, and Generate Function Body
     // refuses with the tier sentence when pressed.
     output.appendLine(`[carve] fn-gen disabled: ${selection.message}`);
   }
+  if (!fimEnabled) {
+    output.appendLine("[carve] fim=off (no FIM model pull)");
+  }
+
+  // What this flow can check or pull, decided before any server is asked, so a
+  // run that needs nothing never dials Ollama.
+  //
+  // Every entry is local, in every arm. A non-local backend pushes no fn-gen
+  // row: `applyTier` would name the LOCAL VRAM row's model, and `offerModelPull`
+  // targets the host it is given, so a remote arm used to offer to download
+  // this box's tier model onto somebody else's server. FIM's entry is right on
+  // every arm because FIM's host is local whatever apiBase says (goal amendment
+  // A), so on the remote arm the FIM entry is the only pull this flow makes.
+  const fnGenConfig = applyTier(readFnGenConfig(), selection, readTierConfig().explicitFnGenModel);
+  const needed: { model: string; why: string; fnGen: boolean }[] = [];
+  if (fimEnabled) {
+    needed.push({ model: fimConfig.model, why: "tab completion needs its model", fnGen: false });
+  }
+  if (localFnGen && selection.fnGenEnabled) {
+    needed.push({
+      model: fnGenConfig.model,
+      why: "function generation needs its model",
+      fnGen: true,
+    });
+  }
+  if (needed.length === 0) {
+    output.appendLine("[carve] no local Ollama models needed; skipping Ollama readiness check");
+    if (localOpenAi !== undefined) {
+      deps.fnGenModelChanged?.();
+    }
+    return;
+  }
 
   // Model availability. One listModels call answers both "is the server up"
-  // and "what is pulled" (the donor's readiness-check shape). FIM is local on
-  // every tier, so this readiness pass runs even when fn-gen is cloud.
-  //
-  // The list is aimed at the FIM host, and that is not the same host it used to
-  // read. Walk the arms: cloud pushes no fn-gen row, remote pushes no fn-gen
-  // row, and the arm that DOES push one is by definition the local one. So
-  // every model this flow can check or pull is local, in every arm, and reading
-  // the remote server's catalogue to decide whether a LOCAL model is installed
-  // was answering the question against the wrong machine.
-  const fimConfig = readConfig();
-  const fnGenConfig = applyTier(readFnGenConfig(), selection, readTierConfig().explicitFnGenModel);
+  // and "what is pulled" (the donor's readiness-check shape), aimed at the FIM
+  // host because every model above is local.
   const list = deps.listModels ?? listModels;
   const models = await list(fimConfig.apiBase);
   if (models === undefined) {
@@ -255,28 +318,6 @@ export async function runFirstRunFlow(
     return;
   }
 
-  const needed: { model: string; why: string; fnGen: boolean }[] = [
-    { model: fimConfig.model, why: "tab completion needs its model", fnGen: false },
-  ];
-  // The cloud backend serves fn-gen from the provider, so no local fn-gen
-  // model is ever pulled; FIM above is the only local model a cloud user needs.
-  // A remote host is excluded for a different reason: `applyTier` would name
-  // the LOCAL VRAM row's model here, and `offerModelPull` targets the host it
-  // is given, so this used to offer to download this box's tier model onto
-  // somebody else's server, citing this box's tier as the reason.
-  //
-  // FIM's entry above still runs, and the reason it is right CHANGED under goal
-  // amendment A. It used to be right because FIM rode the same apiBase; now it
-  // is right because FIM does not, and its host is local whatever that setting
-  // says. On the remote arm the FIM entry is the only pull this flow makes, so
-  // aiming it correctly is the whole of the fix here.
-  if (!cloud && remoteHost === undefined && selection.fnGenEnabled) {
-    needed.push({
-      model: fnGenConfig.model,
-      why: "function generation needs its model",
-      fnGen: true,
-    });
-  }
   for (const need of needed) {
     if (hasModel(models, need.model)) {
       continue;
@@ -346,20 +387,21 @@ async function ggufStandsIn(
 
 // The computed tier leads as the preselected default; every tier stays
 // pickable as an override, described honestly (24gb says provisional).
-async function pickTier(computed: TierSelection): Promise<TierId | "auto" | undefined> {
+async function pickTier(computed: TierSelection, fimEnabled: boolean): Promise<TierId | "auto" | undefined> {
   type Item = vscode.QuickPickItem & { value: TierId | "auto" };
+  const descriptions = fimEnabled ? TIER_DESCRIPTIONS : TIER_DESCRIPTIONS_FIM_OFF;
   const items: Item[] = [
     {
       label: `$(check) Use detected tier: ${computed.id}`,
       // computeTier only ever emits a TierId; the "cloud" selection is
       // synthesized past this local-only flow and never reaches pickTier.
-      detail: TIER_DESCRIPTIONS[computed.id as TierId],
+      detail: descriptions[computed.id as TierId],
       description: "recommended: stays on auto, so a hardware change is picked up",
       value: "auto",
     },
     ...TIER_TABLE.map((row) => ({
       label: row.id,
-      detail: TIER_DESCRIPTIONS[row.id],
+      detail: descriptions[row.id],
       description: row.id === computed.id ? "detected" : "override",
       value: row.id,
     })),

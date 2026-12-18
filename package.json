@@ -454,7 +454,20 @@
         "column80.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Show tab completion suggestions from a local model as you type. On by default. Needs the tab completion model (offered on first run) and a running Ollama server; without them no suggestion appears. Dictation works with this off."
+          "description": "Show tab completion suggestions from a local model as you type. On by default. Needs the tab completion model (offered on first run) and a running Ollama server; without them no suggestion appears. Dictation works with this off. To turn FIM off completely, including code-line dictation and the VRAM carve, set column80.fimMode to \"off\"."
+        },
+        "column80.fimMode": {
+          "type": "string",
+          "enum": [
+            "on",
+            "off"
+          ],
+          "default": "on",
+          "description": "Whether the local tab completion (FIM) model is part of this install at all. \"off\" is fn-gen-only mode: no tab completion, no code-line dictation, no FIM model check or download, and the GPU is left whole for function generation. Comment and markdown/plain-text dictation keep working.",
+          "enumDescriptions": [
+            "Default. Runs local Ollama tab completion (qwen2.5-coder:1.5b-base), code-line dictation, and applies the 16 GB VRAM co-residency carve (num_gpu=30).",
+            "Fn-gen-only mode. Disables tab completion and code-line dictation completely, skips downloading or checking the FIM model, and releases the 16 GB VRAM carve so function generation gets the whole GPU. Comment and markdown/plain-text dictation still work."
+          ]
         },
         "column80.fimUsageExamples": {
           "type": "boolean",

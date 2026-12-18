@@ -44,6 +44,10 @@ export interface CloudProvider {
  *  Groq, DeepSeek, a local vLLM), where the base URL comes from the user. */
 export const OPENAI_COMPATIBLE = "openai-compatible";
 
+/** A local OpenAI-compatible server on this machine (llama-server, Basalt, ...).
+ *  Loopback only and offline, so it is not a cloud provider. */
+export const LOCAL_OPENAI = "local-openai";
+
 // Named providers carry only the base URL. Anthropic and Gemini point at their
 // OpenAI-compat surfaces, so all four are the same code path.
 export const CLOUD_PROVIDERS: Record<string, CloudProvider> = {

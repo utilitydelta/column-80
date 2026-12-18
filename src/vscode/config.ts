@@ -6,7 +6,7 @@ import {
   FnGenConfig,
   fimApiBase,
 } from "../core/config";
-import { CLOUD_PROVIDERS, OPENAI_COMPATIBLE } from "../core/cloudInstruct";
+import { CLOUD_PROVIDERS, LOCAL_OPENAI, OPENAI_COMPATIBLE } from "../core/cloudInstruct";
 import { CLAUDE_CODE } from "../core/claudeCodeInstruct";
 import {
   ContextStop,
@@ -18,8 +18,14 @@ import {
   providerKnown,
 } from "../core/budgetProfile";
 
+/** `off` is fn-gen-only mode: no keystroke ghosts, no code-line dictation, no
+ *  FIM model check or pull, and no VRAM carve held back for a FIM model. Unlike
+ *  `enabled: false`, which only silences keystroke ghosts. */
+export type FimMode = "on" | "off";
+
 export interface ExtensionConfig extends FimConfig {
   enabled: boolean;
+  fimMode: FimMode;
   /** Language ids to serve FIM in ON TOP of the ones the product understands
    *  (`FIM_LANGUAGES`). Widens only; it can never take a language away. Lives
    *  on the vscode-side config rather than in `FimConfig` because the gate runs
@@ -39,8 +45,14 @@ function str(c: vscode.WorkspaceConfiguration, key: string, fallback: string): s
 export function readConfig(): ExtensionConfig {
   const c = vscode.workspace.getConfiguration("column80");
   const d = DEFAULT_FIM_CONFIG;
+  // Only an explicit "off" turns FIM off: an unknown, empty or non-string value
+  // (hand-edited settings.json) keeps the default rather than silently dropping
+  // the carve and the FIM model.
+  const rawFimMode = c.get<unknown>("fimMode", "on");
+  const fimMode: FimMode = typeof rawFimMode === "string" && rawFimMode.trim().toLowerCase() === "off" ? "off" : "on";
   return {
     enabled: c.get<boolean>("enabled", true),
+    fimMode,
     // An array setting a human types into: a non-array (a hand-edited string in
     // settings.json) reads as no widening rather than as a crash on a keystroke
     // path. Entries are trimmed and case-folded where they are compared, in
@@ -367,10 +379,20 @@ export interface CloudFnGenConfig {
   apiKey: string;
 }
 
+/** A string setting read without trusting settings.json to hold a string: a
+ *  hand-edited number or object reads as unset rather than throwing on `.trim`. */
+function stringSetting(c: vscode.WorkspaceConfiguration, key: string, fallback: string): string {
+  const raw = c.get<unknown>(key, fallback);
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
 export function readCloudConfig(): CloudFnGenConfig | undefined {
   const c = vscode.workspace.getConfiguration("column80");
-  const provider = c.get<string>("fnGenProvider", "ollama").trim();
-  if (provider === "" || provider === "ollama") {
+  const provider = stringSetting(c, "fnGenProvider", "ollama");
+  // local-openai is matched case-insensitively here: a "Local-OpenAI" typo must
+  // never fall through to the unknown-provider branch below, which would carry a
+  // leftover cloudApiBase and send source off the machine.
+  if (provider === "" || provider === "ollama" || provider.toLowerCase() === LOCAL_OPENAI) {
     return undefined;
   }
   const apiKey = c.get<string>("cloudApiKey", "").trim();
@@ -398,4 +420,20 @@ export function readCloudConfig(): CloudFnGenConfig | undefined {
   }
   // The override wins when set (a proxy or a moved host); otherwise the preset.
   return { provider, label: preset.label, baseUrl: override !== "" ? override : preset.baseUrl, apiKey };
+}
+
+/** The loopback OpenAI-compatible fn-gen backend (`fnGenProvider: "local-openai"`).
+ *  A blank `baseUrl` is kept, not filtered: the service builder fails closed with
+ *  a message naming `column80.localApiBase`, the same pattern `readCloudConfig`
+ *  uses for a half-configured cloud provider. */
+export interface LocalOpenAiFnGenConfig {
+  baseUrl: string;
+}
+
+export function readLocalOpenAiConfig(): LocalOpenAiFnGenConfig | undefined {
+  const c = vscode.workspace.getConfiguration("column80");
+  if (stringSetting(c, "fnGenProvider", "ollama").toLowerCase() !== LOCAL_OPENAI) {
+    return undefined;
+  }
+  return { baseUrl: stringSetting(c, "localApiBase", "") };
 }

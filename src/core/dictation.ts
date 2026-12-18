@@ -416,7 +416,8 @@ export type DictationRefusal =
   | "empty-transcript"
   | "remote"
   | "no-comment-row"
-  | "server-down";
+  | "server-down"
+  | "fim-disabled";
 
 /** The product's voice on every refusal: what stopped, in one sentence the user can act on. */
 export function refusalSentence(kind: DictationRefusal, detail?: string): string {
@@ -437,6 +438,8 @@ export function refusalSentence(kind: DictationRefusal, detail?: string): string
       return `Column 80: dictation does not know how to write a comment in ${typeof detail === "string" && detail !== "" ? detail : "this language"}, so it cannot run here.`;
     case "server-down":
       return "Column 80: the speech recogniser was not running. Dictate again in a moment.";
+    case "fim-disabled":
+      return 'Column 80: code-line dictation needs tab completion, and column80.fimMode is off. Set column80.fimMode to "on", or dictate inside a comment or markdown file.';
     default:
       return "Column 80: dictation refused.";
   }

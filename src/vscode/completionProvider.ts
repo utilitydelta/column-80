@@ -246,6 +246,10 @@ export class FimCompletionProvider implements vscode.InlineCompletionItemProvide
   // language ledger above and the in-comment dark sites below.
   private disabledReported = false;
 
+  // The same once-per-off ledger for `column80.fimMode: "off"`, kept apart from
+  // `disabledReported` because the two settings move independently.
+  private fimOffReported = false;
+
   // The whole scope/sticky/window/revert decision, owned by the pure machine.
   // The provider translates editor types into its events and mirrors two of
   // its outputs into the world: the window timer (below) and the context key
@@ -476,6 +480,19 @@ export class FimCompletionProvider implements vscode.InlineCompletionItemProvide
     // moved inside the report path would still be holding the first refusal and
     // the second one would be silent.
     this.syncUnservedEpoch(config.fimLanguages);
+    // fimMode off is FIM off for everything, dictated requests included, so it
+    // sits before the intent check below. An intent armed in the race where the
+    // setting flipped mid-take is answered here, or the gesture would wait in
+    // `requesting` for a serve that never comes.
+    if (config.fimMode === "off") {
+      const pending = this.pendingIntent;
+      if (pending !== undefined) {
+        this.pendingIntent = undefined;
+        pending.onServed(false);
+      }
+      return this.reportFimOff();
+    }
+    this.fimOffReported = false;
     // FIM off is keystroke FIM off. A DICTATED request is the human asking, and it is served
     // with the setting off; the automatic request on the fresh line after it is refused here
     // like any other keystroke.
@@ -1388,6 +1405,17 @@ export class FimCompletionProvider implements vscode.InlineCompletionItemProvide
     return undefined;
   }
 
+  private reportFimOff(): undefined {
+    if (this.fimOffReported) {
+      return undefined;
+    }
+    this.fimOffReported = true;
+    this.output.appendLine(
+      "[fim] no ghost: column80.fimMode is off (fn-gen-only mode); said once, and again if turned back on",
+    );
+    return undefined;
+  }
+
   // A language FIM does not serve, said once per language and then never again.
   // The line names the setting, because "no ghost in my .cpp" is otherwise
   // indistinguishable from the extension being broken, and the answer is one
@@ -1542,9 +1570,26 @@ export class FimCompletionProvider implements vscode.InlineCompletionItemProvide
    *
    *  The re-render the caller is about to ask for is disowned here, the same
    *  way an expiry disowns its own: the developer pressed Escape, not
-   *  Ctrl+Space, and neither should cost a manual fan-out. */
-  dropScope(): boolean {
+   *  Ctrl+Space, and neither should cost a manual fan-out.
+   *
+   *  `"fim-off"` is the config flip to column80.fimMode "off", not an Escape:
+   *  it drops the scope and its timer without the refusal record, the session
+   *  reset or the re-render disowning, and empties the injection cache. While
+   *  off the edit hook skips onDocumentChanged, so nothing evicts other
+   *  files' blocks; emptying here keeps them from being served stale when
+   *  fimMode comes back on. */
+  dropScope(reason: "escape" | "fim-off" = "escape"): boolean {
     const name = heldScopeName(this.scope);
+    if (reason === "fim-off") {
+      this.injectionCache.clear();
+      if (name === undefined) {
+        return false;
+      }
+      dropHeldScope(this.scope);
+      this.syncScopeMirrors();
+      this.output.appendLine(`[fim] scope for ${name} dropped: column80.fimMode is off`);
+      return true;
+    }
     if (!scopeSecondEscape(this.scope).reached) {
       return false;
     }

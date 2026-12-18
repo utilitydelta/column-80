@@ -108,6 +108,15 @@ export const TIER_TABLE: readonly TierRow[] = [
   { id: "below-12gb", minVramMB: 0, minRamMB: 0, provisional: false },
 ];
 
+/** What the memory a tier draws on looks like. `unifiedMemory`: one pool shared
+ *  with the toolchain (Apple Silicon). `fimEnabled: false`: no FIM model sits
+ *  beside the generation model (`column80.fimMode: "off"`), so the layer carve
+ *  that keeps room for it is released. */
+export interface TierMemoryOptions {
+  unifiedMemory?: boolean;
+  fimEnabled?: boolean;
+}
+
 export interface TierSelection {
   // "cloud" and "claude-code" are the off-table selections for the optional
   // non-local fn-gen backends: no VRAM tier applies (there is no local model to
@@ -168,7 +177,7 @@ const MIN_FNGEN_VRAM_GB = MIN_FNGEN_VRAM_MB / 1024;
 export function computeTier(
   vramMB: number | undefined,
   ramMB: number | undefined,
-  opts?: { unifiedMemory?: boolean },
+  opts?: TierMemoryOptions,
 ): TierSelection {
   if (vramMB === undefined) {
     // A machine whose GPU cannot be seen is treated as a machine without
@@ -199,20 +208,23 @@ export function computeTier(
 /** The row's selection as the hardwareTier override names it, before the
  *  caller words a disabled message. The same memory rule as computeTier: the
  *  probe still reports unified memory when the tier is forced. */
-export function selectionForTier(id: TierId, opts?: { unifiedMemory?: boolean }): TierSelection {
+export function selectionForTier(id: TierId, opts?: TierMemoryOptions): TierSelection {
   return forMemory(selectionFromRow(TIER_TABLE.find((r) => r.id === id) as TierRow), opts);
 }
 
 /** Unified memory: strip the carve and run the row's MLX build when it has one.
- *  A layer cap tuned for a 16GB CUDA card is not a thing to hand to Metal. */
-function forMemory(selection: TierSelection, opts?: { unifiedMemory?: boolean }): TierSelection {
-  if (opts?.unifiedMemory !== true) {
+ *  A layer cap tuned for a 16GB CUDA card is not a thing to hand to Metal.
+ *  FIM off: strip the carve only. The cap exists to leave room for the FIM
+ *  model, and with none resident the generation model gets the whole GPU. */
+function forMemory(selection: TierSelection, opts?: TierMemoryOptions): TierSelection {
+  const unified = opts?.unifiedMemory === true;
+  if (!unified && opts?.fimEnabled !== false) {
     return selection;
   }
   const out: TierSelection = { ...selection };
   delete out.fnGenNumGpu;
   const mlx = rowOf(selection)?.appleSiliconModel;
-  if (mlx !== undefined && out.fnGenEnabled) {
+  if (unified && mlx !== undefined && out.fnGenEnabled) {
     out.fnGenModel = mlx;
   }
   return out;
@@ -251,6 +263,7 @@ export function tierLogLine(
   vramMB: number | undefined,
   ramMB: number | undefined,
   reason: "auto" | "override",
+  opts?: { fimEnabled?: boolean },
 ): string {
   // MB render as integers; a fractional input floors. Hardware reports
   // whole MB, so floor is identity on real probes.
@@ -258,7 +271,7 @@ export function tierLogLine(
   const numGpu = sel.fnGenNumGpu === undefined ? "-" : String(sel.fnGenNumGpu);
   const fnGen = sel.fnGenEnabled ? (sel.fnGenModel as string) : "disabled";
   const mlx = sel.fnGenEnabled && rowOf(sel)?.appleSiliconModel === sel.fnGenModel ? " apple-silicon" : "";
-  return `[carve] tier=${sel.id} reason=${reason} vram=${mb(vramMB)} ram=${mb(ramMB)} numGpu=${numGpu} fnGen=${fnGen} provisional=${sel.provisional}${mlx}`;
+  return `[carve] tier=${sel.id} reason=${reason} vram=${mb(vramMB)} ram=${mb(ramMB)} numGpu=${numGpu} fnGen=${fnGen} provisional=${sel.provisional}${mlx}${opts?.fimEnabled === false ? " fim=off" : ""}`;
 }
 
 /** Fold a tier into an FnGenConfig: the tier decides the model and the

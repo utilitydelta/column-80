@@ -201,8 +201,10 @@ export function activate(context: vscode.ExtensionContext): void {
     // change no completable surface, and since v29 neither does a markdown or
     // JSON buffer, which passes the scheme half (documentSchemes.ts).
     vscode.workspace.onDidChangeTextDocument((e) => {
+      // fimMode off: no FIM cache or scope exists to evict, so the edit costs nothing.
       if (
         e.contentChanges.length > 0 &&
+        readConfig().fimMode !== "off" &&
         canMintEntries(e.document.uri.scheme, e.document.languageId, () => readConfig().fimLanguages)
       ) {
         const uri = e.document.uri.toString();
@@ -227,6 +229,13 @@ export function activate(context: vscode.ExtensionContext): void {
         service.dispose();
         service = newService();
         output.appendLine("[fim] config changed, service rebuilt");
+        // A passive scope armed before fimMode went off would otherwise fire its
+        // hide + trigger later against a provider that no longer serves. Not an
+        // Escape: "fim-off" also empties the injection cache, which the edit
+        // hook stops evicting while off.
+        if (readConfig().fimMode === "off") {
+          provider.dropScope("fim-off");
+        }
       }
     }),
     // Real document schemes only: `pattern: "**"` alone matches every
@@ -341,6 +350,15 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand("column80.toggle", async () => {
+      // Flipping column80.enabled under fimMode off would change nothing the
+      // user can see, so the toggle names the setting that actually decides.
+      if (readConfig().fimMode === "off") {
+        output.appendLine("[fim] toggle refused: column80.fimMode is off");
+        void vscode.window.showInformationMessage(
+          'Column 80: tab completion is disabled by column80.fimMode ("off"). Set column80.fimMode to "on" to re-enable it.',
+        );
+        return;
+      }
       const c = vscode.workspace.getConfiguration("column80");
       // Write to the scope that currently controls the effective value —
       // a Global write under a workspace override is a silent no-op.
@@ -440,6 +458,10 @@ export async function warnIfFimNotReady(
   list: typeof listModels = listModels,
   ollamaCheck: ProbeCommandFn = probeCommandRunner(DEFAULT_PROBE_TIMEOUT_MS),
 ): Promise<boolean> {
+  // fimMode off: there is no FIM model to be ready, and no server to offer to start.
+  if (readConfig().fimMode === "off") {
+    return false;
+  }
   const issue = await fimReadiness(list);
   if (issue === null) {
     return false;
@@ -473,6 +495,9 @@ export async function resolveToggleWhileEnabled(
   list: typeof listModels = listModels,
   ollamaCheck: ProbeCommandFn = probeCommandRunner(DEFAULT_PROBE_TIMEOUT_MS),
 ): Promise<"disable" | "leave-enabled"> {
+  if (readConfig().fimMode === "off") {
+    return "leave-enabled";
+  }
   const issue = await fimReadiness(list);
   if (issue === null) {
     return "disable"; // functioning normally → a toggle press means turn it off

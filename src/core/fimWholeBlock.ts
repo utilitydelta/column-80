@@ -1171,6 +1171,9 @@ export interface FileVersionInjectionCache {
    *  entry (the version key owns that), but every other file's cached block
    *  may name surface the edit just changed - drop them. */
   retainOnly(uri: string): void;
+  /** Drop every entry: the edit eviction stopped running (fimMode off), so
+   *  no cached block can be trusted when it resumes. */
+  clear(): void;
 }
 
 export function createInjectionCache(): FileVersionInjectionCache {
@@ -1191,6 +1194,9 @@ export function createInjectionCache(): FileVersionInjectionCache {
           store.delete(key);
         }
       }
+    },
+    clear(): void {
+      store.clear();
     },
   };
 }
