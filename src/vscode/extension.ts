@@ -223,7 +223,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   registerOracleSurface(context, output);
   // Set Up Models (session-v97 M1, B8): the command; the first run's tier
-  // picker carries a "Set up the fastest models" item when something beats the
+  // picker carries a "Set up the smartest models" item when something beats the
   // configuration; an install past its first run gets a one-time status-bar
   // nudge instead. No toast at activation. The nudge registers before
   // the first run marks itself done. The probe names the remote host when there

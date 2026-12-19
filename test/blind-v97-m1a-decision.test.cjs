@@ -12,7 +12,9 @@
 // vs unmeasured rows; FIM variant cost (fits, over threshold, short context,
 // unknown tok/s, exact boundaries).
 //
-// Amended contract: m1-surface.md "Amendments (A1-A8)" (goal.md wins).
+// Amended contract: m1-surface.md "Amendments (A1-A8)" and G1-G4 (goal.md wins;
+// G1-G3 win over §3 and A1: rank is intelligence, sort groups are runtime
+// trust, why leads with intelligence).
 //
 // Run: SKIP_LIVE=1 node --test test/blind-v97-m1a-decision.test.cjs
 
@@ -763,7 +765,7 @@ test("autocompleteCost: synthetic boundaries (no FIM, <15%, exactly 15%, ctx exa
   assert.strictEqual(autocompleteCost(unknownShort).fits, false, "§3: unknown tok/s with ctx < 16384 does not fit");
 });
 
-test("recommend (a, A1): Linux x64 RTX 5080 CC 12.0 -> Gemma leads with j2 (375 vs 286), then Qwen3.8, then Basalt's awaiting pair", () => {
+test("recommend (a, G1/G2): Linux x64 RTX 5080 CC 12.0 -> Qwen3.8 leads with j2 (ctx 16384 vs 8192), then Gemma's pair, then Basalt's awaiting pair", () => {
   const m = linux5080();
   const rec = recommend(m);
   const B = basaltRow();
@@ -771,33 +773,37 @@ test("recommend (a, A1): Linux x64 RTX 5080 CC 12.0 -> Gemma leads with j2 (375 
   const Q = qwen38Row();
   assert.strictEqual(rec.summary, machineSummary(m), "§3: summary = machineSummary");
   assert.strictEqual(rec.remote, undefined, "§3: no remote line when local");
-  assert.ok(rec.options.length >= 6, "§3(a): Gemma, Qwen3.8, Basalt each produce a pair");
+  assert.strictEqual(rec.options.length, 6, `G1/G2(a): Qwen3.8, Gemma, Basalt each produce a pair; got ${JSON.stringify(rec.options.map((o) => o.row.id))}`);
 
   const [o0, o1] = rec.options;
-  assert.strictEqual(o0.row.id, G.id, "A1(a): Gemma leads while Basalt awaits its live check");
-  assert.strictEqual(o1.row.id, G.id, "§3: the pair is two options of the same row");
+  assert.strictEqual(o0.row.id, Q.id, "G1/G2(a): Qwen3.8 leads (smartest not awaiting a live check)");
+  assert.strictEqual(o1.row.id, Q.id, "§3: the pair is two options of the same row");
   assert.strictEqual(o0.autocomplete, false, "§3: without first");
   assert.strictEqual(o1.autocomplete, true, "§3: then with");
-  assert.strictEqual(o0.tokS, 375, "§3: option tok/s is THIS option's (without FIM)");
-  assert.strictEqual(o1.tokS, 286, "§3: option tok/s is THIS option's (with FIM)");
-  assert.strictEqual(o0.ctx, 16384, "§3: option ctx without FIM");
-  assert.strictEqual(o1.ctx, 16384, "§3: option ctx with FIM");
+  assert.strictEqual(o0.tokS, Q.measured.tokS, "§3: option tok/s is THIS option's (without FIM)");
+  assert.strictEqual(o1.tokS, Q.fim.tokS, "§3: option tok/s is THIS option's (with FIM)");
+  assert.strictEqual(o0.ctx, 16384, "§3/G: Qwen3.8 without FIM ctx 16384");
+  assert.strictEqual(o1.ctx, 8192, "§3/G: Qwen3.8 with FIM ctx 8192 (< J2_MIN_CTX: the price is context)");
   assert.strictEqual(o0.estimate, false, "§3: measured row is not an estimate");
-  assert.ok(/375/.test(o0.label) && /no autocomplete/i.test(o0.label), `§3 label: "Gemma 4 26B + MTP — 375 tok/s, no autocomplete", got ${o0.label}`);
-  assert.ok(/286/.test(o1.label) && /autocomplete/i.test(o1.label) && !/no autocomplete/i.test(o1.label), `§3 label of the with option names 286 and autocomplete, got ${o1.label}`);
-  assert.ok(!/not yet verified/i.test(o0.label), "A1: only awaiting rows carry the not-yet-verified label");
+  assert.ok(o0.label.includes(String(Q.measured.tokS)) && /no autocomplete/i.test(o0.label), `§3 label names ${Q.measured.tokS} tok/s and no autocomplete, got ${o0.label}`);
+  assert.ok(o1.label.includes(String(Q.fim.tokS)) && /autocomplete/i.test(o1.label) && !/no autocomplete/i.test(o1.label), `§3 label of the with option names ${Q.fim.tokS} and autocomplete, got ${o1.label}`);
+  for (const o of [o0, o1]) assert.ok(!/not yet verified/i.test(o.label), "A1: only awaiting rows carry the not-yet-verified label");
 
-  assert.ok(rec.j2, "A1(a): j2 present on the leading (Gemma) pair");
+  assert.ok(rec.j2, "G(a): j2 present on the leading (Qwen3.8) pair");
   assert.deepStrictEqual(rec.j2.without, o0, "§3: j2.without is the leading without option");
   assert.deepStrictEqual(rec.j2.with, o1, "§3: j2.with is the leading with option");
 
-  assert.strictEqual(rec.options[2].row.id, Q.id, "A1(a): Qwen3.8 next");
-  assert.strictEqual(rec.options[2].autocomplete, false, "§3: Qwen3.8 pair, without first");
-  assert.strictEqual(rec.options[3].row.id, Q.id, "§3: Qwen3.8 pair adjacent");
-  assert.strictEqual(rec.options[3].ctx, 8192, "§3: Qwen3.8 with-FIM option ctx 8192");
-  assert.strictEqual(rec.options[3].tokS, 223, "§3: Qwen3.8 with-FIM option 223 tok/s");
+  assert.strictEqual(rec.options[2].row.id, G.id, "G1(a): Gemma next");
+  assert.strictEqual(rec.options[3].row.id, G.id, "§3: Gemma pair adjacent");
+  assert.strictEqual(rec.options[2].autocomplete, false, "§3: Gemma without first");
+  assert.strictEqual(rec.options[2].tokS, 375, "§3: Gemma without 375");
+  assert.strictEqual(rec.options[2].ctx, 16384, "§3: Gemma without ctx 16384");
+  assert.strictEqual(rec.options[3].autocomplete, true, "§3: Gemma with second");
+  assert.strictEqual(rec.options[3].tokS, 286, "§3: Gemma with 286");
+  assert.strictEqual(rec.options[3].ctx, 16384, "§3: Gemma with ctx 16384");
+  assert.ok(/375/.test(rec.options[2].label) && /no autocomplete/i.test(rec.options[2].label), `§3 label: "Gemma 4 26B + MTP — 375 tok/s, no autocomplete", got ${rec.options[2].label}`);
 
-  assert.strictEqual(rec.options[4].row.id, B.id, "A1(a): Basalt offered after Qwen3.8");
+  assert.strictEqual(rec.options[4].row.id, B.id, "G2(a): Basalt offered after the rows not awaiting a live check");
   assert.strictEqual(rec.options[5].row.id, B.id, "A1(a): Basalt pair adjacent");
   assert.strictEqual(rec.options[4].autocomplete, false, "A1(a): Basalt without 542 first");
   assert.strictEqual(rec.options[4].tokS, 542, "A1(a): Basalt without 542");
@@ -812,22 +818,26 @@ test("recommend (a, A1): Linux x64 RTX 5080 CC 12.0 -> Gemma leads with j2 (375 
   }
 });
 
-test("A1: the Basalt row is awaitingLiveCheck; ordering is measured -> measured awaiting -> unmeasured, rank within each", () => {
+test("A1/G2: the Basalt row is awaitingLiveCheck; ordering is not-awaiting -> awaiting, rank within each, catalogue order on a tie; measured and tok/s never sort", () => {
   assert.strictEqual(basaltRow().awaitingLiveCheck, true, "A1: Basalt rows set awaitingLiveCheck until M3");
   assert.ok(!gemmaRow().awaitingLiveCheck, "A1: Gemma is not awaiting");
+  assert.ok(!qwen38Row().awaitingLiveCheck, "A1: Qwen3.8 is not awaiting");
   const ms = { source: "s.md", date: "2026-12-19" };
   const rows = [
     synth("unmeasured-r1", { measured: undefined, fim: undefined, rank: 1 }),
     synth("awaiting-r2", { measured: { tokS: 900, ...ms }, fim: undefined, rank: 2, awaitingLiveCheck: true }),
     synth("measured-r9", { measured: { tokS: 100, ...ms }, fim: undefined, rank: 9 }),
     synth("awaiting-r1", { measured: { tokS: 800, ...ms }, fim: undefined, rank: 1, awaitingLiveCheck: true }),
+    synth("awaiting-unmeasured-r0", { measured: undefined, fim: undefined, rank: 0, awaitingLiveCheck: true }),
     synth("measured-r3", { measured: { tokS: 50, ...ms }, fim: undefined, rank: 3 }),
+    synth("tie-r5-slow-first", { measured: { tokS: 10, ...ms }, fim: undefined, rank: 5 }),
+    synth("tie-r5-fast-second", { measured: { tokS: 5000, ...ms }, fim: undefined, rank: 5 }),
   ];
   const rec = recommend(linux5080({ gpu: gpu4090 }), rows);
   assert.deepStrictEqual(
     rec.options.map((o) => o.row.id),
-    ["measured-r3", "measured-r9", "awaiting-r1", "awaiting-r2", "unmeasured-r1"],
-    "A1: measured-not-awaiting, then measured-awaiting, then unmeasured; rank ascending within each; never by tok/s"
+    ["unmeasured-r1", "measured-r3", "tie-r5-slow-first", "tie-r5-fast-second", "measured-r9", "awaiting-unmeasured-r0", "awaiting-r1", "awaiting-r2"],
+    "G2: not awaiting first, then awaiting; rank ascending within each; catalogue order breaks a tie; never by measured, never by tok/s"
   );
   for (const o of rec.options) {
     assert.strictEqual(
@@ -835,20 +845,22 @@ test("A1: the Basalt row is awaitingLiveCheck; ordering is measured -> measured 
       o.row.awaitingLiveCheck === true,
       `A1: the not-yet-verified label iff awaiting (${o.row.id}: ${o.label})`
     );
+    assert.strictEqual(o.estimate, o.row.measured === undefined, `G2: an unmeasured option still says estimate (${o.row.id})`);
   }
 });
 
-test("recommend: measured options always precede unmeasured ones (catalogue, 5080 and 4090)", () => {
-  for (const m of [linux5080(), linux5080({ gpu: gpu4090 }), win5080()]) {
+test("G2: on every catalogue machine, awaiting options follow the rest; rank ascending within each group; estimate iff UNMEASURED", () => {
+  const gpu5090 = { name: "NVIDIA GeForce RTX 5090", computeCap: { major: 12, minor: 0 }, driverVersion: "580.95.05", vramMB: 32607 };
+  for (const m of [linux5080(), linux5080({ gpu: clone(RTX4080) }), linux5080({ gpu: gpu4090 }), linux5080({ gpu: gpu5090 }), win5080(), mac48()]) {
     const rec = recommend(m);
-    const firstEstimate = rec.options.findIndex((o) => o.estimate);
-    if (firstEstimate >= 0) {
-      assert.ok(rec.options.slice(firstEstimate).every((o) => o.estimate), "§3: measured rows before unmeasured");
+    const where = `${m.platform} ${m.gpu ? m.gpu.name : "no GPU"}`;
+    for (const o of rec.options) assert.strictEqual(o.estimate, o.row.measured === undefined, `§3: estimate iff row UNMEASURED (${o.row.id}, ${where})`);
+    const key = (o) => [o.row.awaitingLiveCheck ? 1 : 0, o.row.rank];
+    for (let i = 1; i < rec.options.length; i++) {
+      const [ga, ra] = key(rec.options[i - 1]);
+      const [gb, rb] = key(rec.options[i]);
+      assert.ok(ga < gb || (ga === gb && ra <= rb), `G2 (${where}): ${rec.options[i - 1].row.id} must not precede ${rec.options[i].row.id}; got ${JSON.stringify(rec.options.map((o) => o.row.id))}`);
     }
-    for (const o of rec.options) assert.strictEqual(o.estimate, o.row.measured === undefined, `§3: estimate iff row UNMEASURED (${o.row.id})`);
-    const group = (o) => (o.row.measured === undefined ? 2 : o.row.awaitingLiveCheck ? 1 : 0);
-    const groups = rec.options.map(group);
-    assert.deepStrictEqual(groups, groups.slice().sort((a, b) => a - b), "A1: measured, then measured-awaiting, then unmeasured");
   }
 });
 
@@ -865,20 +877,137 @@ test("recommend: other-platform rows never appear in excluded (linux and mac)", 
   }
 });
 
-test("recommend (b): CC 8.9 (RTX 4080) -> Basalt excluded on compute capability, Gemma leads with j2", () => {
+test("recommend (b): CC 8.9 (RTX 4080) -> Basalt excluded on compute capability, Qwen3.8 leads with j2, Gemma next", () => {
   const rec = recommend(linux5080({ gpu: clone(RTX4080) }));
   const B = basaltRow();
   const G = gemmaRow();
+  const Q = qwen38Row();
   assert.ok(!rec.options.some((o) => o.row.id === B.id), "§3(b): Basalt not offered on CC 8.9");
   const ex = exclusionFor(rec, B.id);
   assert.strictEqual(ex.length, 1, "§3: one Exclusion per excluded row");
   assertOneSentence(ex[0].reason, "§3(b) Basalt exclusion");
   assert.ok(/compute|RTX 50|Blackwell/i.test(ex[0].reason), `§3(b): reason names the compute-capability gate, got ${ex[0].reason}`);
   assert.ok(/8\.9/.test(ex[0].reason), `§3: reason names the machine's value 8.9, got ${ex[0].reason}`);
-  assert.strictEqual(rec.options[0].row.id, G.id, "§3(b): Gemma leads");
-  assert.ok(rec.j2, "§3(b): Gemma leads with j2");
-  assert.strictEqual(rec.j2.without.tokS, 375, "§3(b): j2.without 375");
-  assert.strictEqual(rec.j2.with.tokS, 286, "§3(b): j2.with 286");
+  assert.strictEqual(rec.options[0].row.id, Q.id, "G(b): Qwen3.8 leads on an RTX 4080");
+  assert.ok(rec.j2, "G(b): Qwen3.8 leads with j2");
+  assert.strictEqual(rec.j2.without.row.id, Q.id, "G(b): j2 is Qwen3.8's pair");
+  assert.strictEqual(rec.j2.without.tokS, Q.measured.tokS, `G(b): j2.without ${Q.measured.tokS}`);
+  assert.strictEqual(rec.j2.without.ctx, 16384, "G(b): j2.without ctx 16384");
+  assert.strictEqual(rec.j2.with.tokS, Q.fim.tokS, `G(b): j2.with ${Q.fim.tokS}`);
+  assert.strictEqual(rec.j2.with.ctx, 8192, "G(b): j2.with ctx 8192");
+  const firstOther = rec.options.find((o) => o.row.id !== Q.id);
+  assert.ok(firstOther && firstOther.row.id === G.id, `G(b): Gemma next, got ${firstOther && firstOther.row.id}`);
+});
+
+test("G2 (RTX 4090, CC 8.9, 24 GB): qwen38-27b-q4kxl-dflash2-24gb leads, ahead of every other row offered, measured or not", () => {
+  const rec = recommend(linux5080({ gpu: gpu4090 }));
+  const ids = rec.options.map((o) => o.row.id);
+  assert.strictEqual(ids[0], "qwen38-27b-q4kxl-dflash2-24gb", `G2: the smarter 24 GB quant leads on a 4090, got ${JSON.stringify(ids)}`);
+  assert.strictEqual(rec.options[0].estimate, true, "G2: it still says estimate (UNMEASURED)");
+  const lead = rec.options[0].row;
+  for (const o of rec.options.filter((x) => x.row.id !== lead.id)) {
+    assert.ok(o.row.rank > lead.rank || o.row.awaitingLiveCheck, `G1: ${o.row.id} offered on a 4090 must rank below the Qwen3.8 Q4 row`);
+  }
+  assert.ok(ids.includes("gemma4-26b-mtp-24gb"), `G: Gemma 26B (24 GB) is still offered on a 4090, got ${JSON.stringify(ids)}`);
+  assert.ok(ids.indexOf("gemma4-26b-mtp-24gb") > ids.lastIndexOf(lead.id), "G1: Gemma 26B follows Qwen3.8 on a 4090");
+  // Measured 16 GB rows, if the 4090 is ever offered them, sort after the smarter 24 GB quant.
+  const measuredIdx = rec.options.findIndex((o) => o.row.measured !== undefined);
+  if (measuredIdx >= 0) assert.ok(measuredIdx > ids.lastIndexOf(lead.id), "G2: a measured row does not lead the smarter unmeasured row it shares a card with");
+  assert.ok(!ids.some((id) => CATALOGUE.find((r) => r.id === id).runtime === "basalt"), "§3: no Basalt row on CC 8.9");
+});
+
+test("G1/G2 (RTX 5090, CC 12.0, 32 GB): Qwen3.8 Q6 leads the rows not awaiting a live check; awaiting Basalt rows follow, NVFP4 before STQ-3", () => {
+  const gpu5090 = { name: "NVIDIA GeForce RTX 5090", computeCap: { major: 12, minor: 0 }, driverVersion: "580.95.05", vramMB: 32607 };
+  const rec = recommend(linux5080({ gpu: gpu5090 }));
+  const ids = rec.options.map((o) => o.row.id);
+  const notAwaiting = rec.options.filter((o) => !o.row.awaitingLiveCheck);
+  const awaiting = rec.options.filter((o) => o.row.awaitingLiveCheck);
+  assert.ok(notAwaiting.length > 0, `fixture: a 5090 gets rows not awaiting a live check, got ${JSON.stringify(ids)}`);
+  assert.strictEqual(notAwaiting[0].row.id, "qwen38-27b-q6k-dflash2-32gb", `G1: Qwen3.8 Q6 leads on a 5090, got ${JSON.stringify(ids)}`);
+  assert.strictEqual(rec.options[0].row.id, "qwen38-27b-q6k-dflash2-32gb", "G2: the leading option overall is not awaiting a live check");
+  assert.ok(awaiting.length > 0, `G: the awaiting Basalt rows are still offered on a 5090, got ${JSON.stringify(ids)}`);
+  const firstAwaiting = rec.options.findIndex((o) => o.row.awaitingLiveCheck);
+  assert.ok(rec.options.slice(firstAwaiting).every((o) => o.row.awaitingLiveCheck), "G2: every awaiting option follows every not-awaiting one");
+  for (const o of awaiting) assert.strictEqual(o.row.runtime, "basalt", `A1: the awaiting rows are Basalt (${o.row.id})`);
+  assert.ok(ids.includes("basalt-qwen4-35b-nvfp4-32gb"), "G1: the NVFP4 Basalt pack is offered on a 32 GB Blackwell");
+  const iN = ids.indexOf("basalt-qwen4-35b-nvfp4-32gb");
+  const iS = ids.indexOf("basalt-qwen4-35b-16gb");
+  if (iS >= 0) assert.ok(iN < iS, "G1: NVFP4 (rank 1) before STQ-3 (rank 3)");
+  const rankOf = (id) => CATALOGUE.find((r) => r.id === id).rank;
+  assert.ok(rankOf("basalt-qwen4-35b-nvfp4-32gb") < rankOf("basalt-qwen4-35b-16gb"), "G1: NVFP4 ranks above STQ-3");
+});
+
+test("G1: the authored NVIDIA and Mac rank orders", () => {
+  const rankOf = (id) => {
+    const r = CATALOGUE.find((x) => x.id === id);
+    assert.ok(r, `G1: catalogue carries ${id}`);
+    return r.rank;
+  };
+  const nvidia = [
+    "basalt-qwen4-35b-nvfp4-32gb",
+    "qwen38-27b-q6k-dflash2-32gb",
+    "basalt-qwen4-35b-16gb",
+    "qwen38-27b-q4kxl-dflash2-24gb",
+    "qwen38-27b-dflash2-16gb",
+    "gemma4-26b-mtp-24gb",
+    "gemma4-26b-mtp-16gb",
+    "gemma4-12b-mtp-12gb",
+    "gemma4-12b-mtp-8gb",
+  ];
+  for (let i = 1; i < nvidia.length; i++) {
+    assert.ok(rankOf(nvidia[i - 1]) < rankOf(nvidia[i]), `G1: ${nvidia[i - 1]} ranks above ${nvidia[i]}`);
+  }
+  const mac = CATALOGUE.filter((r) => forPlat(r, "darwin-arm64")).sort((a, b) => a.rank - b.rank).map((r) => r.name);
+  const fam = (n) => (/^Qwen4/.test(n) ? 0 : /^Qwen3\.8/.test(n) ? 1 : /^Gemma 4 26B/.test(n) ? 2 : /^Gemma 4 12B/.test(n) ? 3 : 9);
+  assert.deepStrictEqual(mac.map(fam), mac.map(fam).slice().sort((a, b) => a - b), `G1: Mac order Qwen4, Qwen3.8, Gemma 26B, Gemma 12B; got ${JSON.stringify(mac)}`);
+});
+
+test("G3: no catalogue row's why opens with 'Fastest'; every Gemma 4 26B row's why says 'less accurate'", () => {
+  for (const r of CATALOGUE) {
+    assert.ok(!/^\s*fastest\b/i.test(r.why), `G3: ${r.id}'s why opens with "Fastest": ${r.why}`);
+  }
+  const gemma26 = CATALOGUE.filter((r) => /Gemma 4 26B/.test(r.name));
+  assert.ok(gemma26.length >= 2, "fixture: Gemma 4 26B rows exist");
+  const missing = gemma26.filter((r) => !/less accurate/i.test(r.why)).map((r) => `${r.id}: ${r.why}`);
+  assert.deepStrictEqual(missing, [], "G3: a faster, less accurate row says so");
+});
+
+test("G3: a why that mentions speed states benchmark or compile-test standing before it", () => {
+  const speed = /tok\/s|\bfast(er|est)?\b|\bspeed\b/i;
+  const standing = /benchmark|LiveCodeBench|compile test|of 23\b/i;
+  const bad = [];
+  for (const r of CATALOGUE) {
+    // G3 mandates the words "faster, less accurate"; that phrase is the
+    // admission, not a speed claim.
+    const why = r.why.replace(/faster,\s*less accurate/i, "");
+    const sp = why.search(speed);
+    if (sp < 0) continue;
+    const st = why.search(standing);
+    if (st < 0 || st > sp) bad.push(`${r.id}: ${r.why}`);
+  }
+  assert.deepStrictEqual(bad, [], "G3: standing on published coding benchmarks or our compile test comes before speed");
+});
+
+test("G1 invariant: same family, same runtime -> more weight bits ranks strictly higher (lower rank)", () => {
+  const family = (r) => {
+    const m = /^(Qwen\d+(?:\.\d+)?|Gemma \d+) (\d+B)/.exec(r.name);
+    return m ? `${m[1]} ${m[2]}|${r.runtime}` : undefined;
+  };
+  const weightBytes = (r) => {
+    if (r.artifacts.length === 0) return r.downloadBytes;
+    return Math.max(...r.artifacts.filter((a) => !a.platform).map((a) => a.sizeBytes));
+  };
+  let pairs = 0;
+  for (const a of CATALOGUE) {
+    for (const b of CATALOGUE) {
+      if (a === b || family(a) === undefined || family(a) !== family(b)) continue;
+      if (weightBytes(a) > weightBytes(b)) {
+        pairs++;
+        assert.ok(a.rank < b.rank, `G1: ${a.id} (${weightBytes(a)} B weights) must rank above ${b.id} (${weightBytes(b)} B)`);
+      }
+    }
+  }
+  assert.ok(pairs >= 4, `fixture: at least four same-family pairs differ in bits (Qwen4 Basalt, Qwen3.8 x3, Gemma 12B), got ${pairs}`);
 });
 
 test("recommend (c): Windows x64 RTX 5080 -> Basalt and Gemma offered with setUp steps", () => {
@@ -997,12 +1126,19 @@ test("recommend (synthetic): j2 only for the leading row; no-FIM row is one opti
   assert.strictEqual(rec2.options[0].row.id, "nofim-rank1", "§3: never a sort by autocomplete; rank decides");
 });
 
-test("recommend (synthetic): measured before unmeasured regardless of rank", () => {
+test("recommend (synthetic, G2): rank decides between a measured and an unmeasured row; tok/s never sorts", () => {
   const unmeasured = synth("unmeasured-rank1", { measured: undefined, fim: undefined, rank: 1 });
-  const measured = synth("measured-rank9", { measured: { tokS: 100, source: "s.md", date: "2026-12-19" }, fim: undefined, rank: 9 });
-  const rec = recommend(linux5080({ gpu: gpu4090 }), [unmeasured, measured]);
-  assert.deepStrictEqual(rec.options.map((o) => o.row.id), ["measured-rank9", "unmeasured-rank1"], "§3: measured rows before unmeasured; then rank");
-  assert.strictEqual(rec.options[1].estimate, true, "§3: unmeasured option is an estimate");
+  const measured = synth("measured-rank9", { measured: { tokS: 9999, source: "s.md", date: "2026-12-19" }, fim: undefined, rank: 9 });
+  const rec = recommend(linux5080({ gpu: gpu4090 }), [measured, unmeasured]);
+  assert.deepStrictEqual(rec.options.map((o) => o.row.id), ["unmeasured-rank1", "measured-rank9"], "G2: rank ascending; measured no longer sorts; tok/s never");
+  assert.strictEqual(rec.options[0].estimate, true, "G2: the unmeasured option still says estimate");
+  assert.strictEqual(rec.options[0].tokS, undefined, "A8: tokS undefined for an estimate");
+  assert.strictEqual(rec.options[1].estimate, false, "§3: the measured option is not an estimate");
+
+  const fastLow = synth("fast-rank4", { measured: { tokS: 900, source: "s.md", date: "2026-12-19" }, fim: undefined, rank: 4 });
+  const slowHigh = synth("slow-rank2", { measured: { tokS: 90, source: "s.md", date: "2026-12-19" }, fim: undefined, rank: 2 });
+  const rec2 = recommend(linux5080({ gpu: gpu4090 }), [fastLow, slowHigh]);
+  assert.deepStrictEqual(rec2.options.map((o) => o.row.id), ["slow-rank2", "fast-rank4"], "G1/G2: the smarter (lower-rank) row leads a faster one");
 });
 
 test("recommend (synthetic): an excluded row's reason names the VRAM gate and the machine's value", () => {

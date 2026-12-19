@@ -376,24 +376,25 @@ test("autocompleteCost prices the measured rows (A6)", () => {
   assert.equal(autocompleteCost(synth(100, undefined, 16384)).fits, true);
 });
 
-test("worked example (a), amended by A1: Gemma leads with J2, then Qwen3.8, then Basalt's pair", () => {
+test("worked example (a), amended by G1/G2: Qwen3.8 leads with J2, then Gemma's pair, then Basalt's pair", () => {
   const r = recommend(rtx5080());
   assert.deepEqual(
     r.options.map((o) => [o.row.id, o.autocomplete, o.tokS]),
     [
-      [GEMMA, false, 375],
-      [GEMMA, true, 286],
       [QWEN38, false, 224],
       [QWEN38, true, 223],
+      [GEMMA, false, 375],
+      [GEMMA, true, 286],
       [BASALT, false, 542],
       [BASALT, true, 444],
     ],
   );
   assert.equal(r.j2.without, r.options[0]);
   assert.equal(r.j2.with, r.options[1]);
-  assert.equal(r.options[0].label, "Gemma 4 26B + MTP — 375 tok/s, no autocomplete");
-  assert.equal(r.options[1].label, "Gemma 4 26B + MTP + autocomplete — 286 tok/s");
-  assert.match(r.options[3].label, /8K window/);
+  assert.equal(r.options[0].label, "Qwen3.8 27B + DFlash2 — 224 tok/s, no autocomplete");
+  assert.equal(r.options[1].label, "Qwen3.8 27B + DFlash2 + autocomplete — 223 tok/s, 8K window");
+  assert.equal(r.options[2].label, "Gemma 4 26B + MTP — 375 tok/s, no autocomplete");
+  assert.equal(r.options[3].label, "Gemma 4 26B + MTP + autocomplete — 286 tok/s");
   assert.match(r.options[4].label, /\(not yet verified on this machine type\)$/);
   assert.ok(r.options.every((o) => o.setUp === "automatic" && !o.estimate));
   // Every other NVIDIA band row is excluded on VRAM, once each.
@@ -407,7 +408,7 @@ test("worked example (a), amended by A1: Gemma leads with J2, then Qwen3.8, then
 
 test("worked example (b): an RTX 4080 excludes Basalt on compute capability", () => {
   const r = recommend(withGpu(rtx5080(), { name: "NVIDIA GeForce RTX 4080", computeCap: { major: 8, minor: 9 }, vramMB: 16376 }));
-  assert.equal(r.options[0].row.id, GEMMA);
+  assert.deepEqual([...new Set(r.options.map((o) => o.row.id))], [QWEN38, GEMMA], "Qwen3.8 leads, Gemma next (G1)");
   assert.ok(r.j2);
   assert.equal(r.excluded[0].rowId, BASALT);
   assert.ok(!r.excluded.some((e) => e.rowId === GEMMA || e.rowId === QWEN38));
@@ -416,7 +417,7 @@ test("worked example (b): an RTX 4080 excludes Basalt on compute capability", ()
 
 test("worked example (c): Windows gets the same options, as steps", () => {
   const r = recommend(rtx5080({ platform: "win32", glibc: undefined }));
-  assert.deepEqual([...new Set(r.options.map((o) => o.row.id))], [GEMMA, QWEN38, BASALT]);
+  assert.deepEqual([...new Set(r.options.map((o) => o.row.id))], [QWEN38, GEMMA, BASALT]);
   assert.ok(r.options.every((o) => o.setUp === "steps"));
 });
 
@@ -486,7 +487,7 @@ test("every NVIDIA band gets its own rows; band edges are exact; no J2 where aut
   assert.deepEqual(ids(at(8188)), [["gemma4-12b-mtp-8gb", false]], "8 GB: no FIM variant");
   assert.deepEqual(ids(at(12282)), [["gemma4-12b-mtp-12gb", true]]);
   assert.deepEqual(ids(at(24564)), [["qwen38-27b-q4kxl-dflash2-24gb", true], ["gemma4-26b-mtp-24gb", true]], "Qwen3.8 ranks first on 24 GB");
-  assert.deepEqual(ids(at(32607, 12)), [["qwen38-27b-q6k-dflash2-32gb", true], ["basalt-qwen4-35b-nvfp4-32gb", true]], "the unverified pack does not lead");
+  assert.deepEqual(ids(at(32607, 12)), [["qwen38-27b-q6k-dflash2-32gb", true], ["basalt-qwen4-35b-nvfp4-32gb", true]], "the smarter pack (rank 1) waits behind while it awaits its live check (G2)");
   for (const v of [8188, 12282, 24564]) {
     const r = at(v);
     assert.equal(r.j2, undefined);
@@ -497,8 +498,9 @@ test("every NVIDIA band gets its own rows; band edges are exact; no J2 where aut
   assert.equal(at(10999).options[0].row.id, "gemma4-12b-mtp-8gb");
   assert.equal(at(11000).options[0].row.id, "gemma4-12b-mtp-12gb");
   assert.equal(at(14999).options[0].row.id, "gemma4-12b-mtp-12gb");
-  assert.equal(at(15000).options[0].row.id, GEMMA);
-  assert.equal(at(21999).options[0].row.id, GEMMA);
+  assert.equal(at(15000).options[0].row.id, QWEN38, "Qwen3.8 is the smarter 16 GB row (G1)");
+  assert.equal(at(21999).options[0].row.id, QWEN38);
+  assert.deepEqual([...new Set(at(15000).options.map((o) => o.row.id))], [QWEN38, GEMMA], "a 16 GB 40-series: Qwen3.8, then Gemma");
   assert.equal(at(22000).options[0].row.id, "qwen38-27b-q4kxl-dflash2-24gb");
   assert.equal(at(29999).options[0].row.id, "qwen38-27b-q4kxl-dflash2-24gb");
   assert.equal(at(30000).options[0].row.id, "qwen38-27b-q6k-dflash2-32gb");
@@ -539,7 +541,7 @@ test("a Mac under Rosetta gets the Mac rows", () => {
 
 // Property: over a grid of machines, recommend never throws, never offers a
 // gated-out or foreign-platform row, accounts for every same-platform row
-// exactly once, keeps the A1 order, and sets j2 exactly when the leader pairs.
+// exactly once, keeps the G2 order (runtime trust, then rank, never tok/s), and sets j2 exactly when the leader pairs.
 test("property: recommend over a machine grid keeps every gate and the order", () => {
   const platforms = [["linux", "x64"], ["win32", "x64"], ["darwin", "arm64"], ["darwin", "x64"], ["linux", "arm64"]];
   const gpus = [
@@ -557,6 +559,7 @@ test("property: recommend over a machine grid keeps every gate and the order", (
   const disks = [undefined, 5 * 1024, 20 * 1024, 40 * 1024];
   const remotes = [undefined, "wsl"];
   let count = 0;
+  let slowerFirst = 0;
   for (const [platform, arch] of platforms)
     for (const gpu of gpus)
       for (const ramMB of rams)
@@ -589,18 +592,26 @@ test("property: recommend over a machine grid keeps every gate and the order", (
               for (const id of excluded) assert.ok(!offered.has(id));
               const samePlatform = CATALOGUE.filter((c) => c.gates.platforms.includes(key)).map((c) => c.id);
               assert.deepEqual([...offered, ...excluded].sort(), [...samePlatform].sort(), "every same-platform row accounted for");
-              const group = (o) => (o.row.measured ? (o.row.awaitingLiveCheck ? 1 : 0) : 2);
+              // G2: runtime trust (not awaiting, then awaiting), then rank (G1),
+              // then catalogue order. Measurement and tok/s play no part.
+              const group = (o) => (o.row.awaitingLiveCheck ? 1 : 0);
+              const at = (o) => CATALOGUE.indexOf(o.row);
               for (let i = 1; i < r.options.length; i++) {
                 const a = r.options[i - 1];
                 const b = r.options[i];
-                assert.ok(group(a) < group(b) || (group(a) === group(b) && a.row.rank <= b.row.rank), "order");
+                const inOrder =
+                  group(a) < group(b) ||
+                  (group(a) === group(b) && (a.row.rank < b.row.rank || (a.row.rank === b.row.rank && at(a) <= at(b))));
+                assert.ok(inOrder, `order: ${a.row.id} before ${b.row.id}`);
                 if (a.row === b.row) assert.ok(!a.autocomplete && b.autocomplete, "pair: without first");
+                else if (a.tokS !== undefined && b.tokS !== undefined && a.tokS < b.tokS) slowerFirst++;
               }
               const lead = r.options[0];
               const paired = lead !== undefined && r.options[1] !== undefined && r.options[1].row === lead.row;
               assert.equal(r.j2 !== undefined, paired);
             }
   assert.equal(count, 5 * 8 * 8 * 4 * 4 * 2);
+  assert.ok(slowerFirst > 0, "the grid must show a slower, smarter row leading a faster one, or 'never by tok/s' is untested");
 });
 
 test("recommend survives malformed rows", () => {

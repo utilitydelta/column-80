@@ -125,7 +125,7 @@ const AUTOCOMPLETE_ON = "Turn autocomplete on";
 const WHY_MISSING = "Why are some models missing?";
 const SET_IT_UP_FOR_ME = "Set it up for me";
 const SHOW_ME_THE_STEPS = "Show me the steps";
-const OFFER_ITEM_LABEL = "$(rocket) Set up the fastest models for this machine";
+const OFFER_ITEM_LABEL = "$(rocket) Set up the smartest models for this machine";
 const DRIVER_SECTION = "Needs a newer NVIDIA driver";
 // F7: a managed setup's own items, after the options.
 const MANAGED_SECTION = "Model server";
@@ -1701,7 +1701,7 @@ async function worthOffering(
 }
 
 function offerText(surface: Surface): string {
-  return `Column 80 found ${hardwareName(surface.machine, surface.recommendation.summary)}. Set up the fastest models for it?`;
+  return `Column 80 found ${hardwareName(surface.machine, surface.recommendation.summary)}. Set up the smartest models for it?`;
 }
 
 /** The first-run seam's production value (`FirstRunDeps.managedOffer`, B8):

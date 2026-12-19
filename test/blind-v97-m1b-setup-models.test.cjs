@@ -1,8 +1,9 @@
 // Blind oracle, session-v97 milestone M1b: the VS Code surface "Column 80: Set
 // Up Models" and the first-run seam.
 //
-// CONTRACT. session-v97/m1-surface.md §5, §6 and "M1b amendments" B1-B6 (the
-// amendments win over §5/§6); goal.md M1, Invariants 2, 3, 6, 8; journeys J1,
+// CONTRACT. session-v97/m1-surface.md §5, §6 and "M1b amendments" B1-B8, plus
+// G1-G4 (intelligence order; the offer says "smartest") (the amendments win
+// over §5/§6); goal.md M1, Invariants 2, 3, 6, 8; journeys J1,
 // J2, J3 where M1 can satisfy them (M1 has no managed installer, so a managed
 // option's "set up" is its guide, B5). Every row names the clause it pins.
 //
@@ -819,8 +820,8 @@ test("§5: production activation registers column80.setUpModels AND column80.sel
 
 test("§5/J1/J2 RTX 5080 Linux: summary separator, options in recommend() order with exact labels, the J2 pair first, fixed items once", async () => {
   const { rec } = await expected("linux5080");
-  assert.ok(rec.j2, "RIG (A1 worked example a): the 5080's leading row has a J2 pair");
-  assert.equal(rec.options[0].row.id, "gemma4-26b-mtp-16gb", "RIG (A1): Gemma leads on the 5080 until Basalt's live J1");
+  assert.ok(rec.j2, "RIG (G worked example a): the 5080's leading row has a J2 pair");
+  assert.equal(rec.options[0].row.id, "qwen38-27b-dflash2-16gb", "RIG (G1/G2): Qwen3.8 leads on the 5080 (smartest not awaiting a live check)");
 
   const world = newHost();
   const { mc } = await runSurface(world, { machineName: "linux5080", picks: [dismissPick] });
@@ -838,10 +839,10 @@ test("§5/J1/J2 RTX 5080 Linux: summary separator, options in recommend() order 
 
   const labels = optionItems(items).map((i) => i.label);
   assert.deepEqual(labels, rec.options.map((o) => o.label), "§5/B6: option items are Option.label, in recommend() order (best first)");
-  assert.equal(labels[0], rec.j2.without.label, "J2: the faster option without autocomplete comes first");
+  assert.equal(labels[0], rec.j2.without.label, "J2: the option without autocomplete comes first");
   assert.equal(labels[1], rec.j2.with.label, "J2: the autocomplete option is the second item, shown as its own pick");
-  assert.match(labels[0], /375 tok\/s, no autocomplete/, "J2: the pair is stated in the developer's terms (speed, autocomplete)");
-  assert.match(labels[1], /\+ autocomplete — 286 tok\/s/, "J2: the with-autocomplete price is visible");
+  assert.ok(labels[0].includes(`${rec.j2.without.tokS} tok/s, no autocomplete`), `J2: the pair is stated in the developer's terms (speed, autocomplete); got ${labels[0]}`);
+  assert.ok(labels[1].includes(`+ autocomplete — ${rec.j2.with.tokS} tok/s`), `J2: the with-autocomplete price is visible; got ${labels[1]}`);
   assert.ok(!labels.some((l) => l.endsWith("(current)")), "B6: the default Ollama tier matches no row, so nothing is marked current");
 
   const sel = selectable(items).map((i) => i.label);
@@ -855,8 +856,9 @@ test("§5/J1/J2 RTX 5080 Linux: summary separator, options in recommend() order 
   assertHermetic(world, mc.calls, "browsing the options");
 });
 
-test("§5/A1 Windows RTX 4080: Basalt is absent (compute 8.9), Gemma leads with its J2 pair, labels match recommend()", async () => {
+test("§5/G Windows RTX 4080: Basalt is absent (compute 8.9), Qwen3.8 leads with its J2 pair, labels match recommend()", async () => {
   const { rec } = await expected("win4080");
+  assert.equal(rec.options[0].row.id, "qwen38-27b-dflash2-16gb", "RIG (G, worked example b): Qwen3.8 leads on a 4080");
   const world = newHost();
   await runSurface(world, { machineName: "win4080", picks: [dismissPick] });
   const labels = optionItems(surfacePicks(world)[0].items).map((i) => i.label);
@@ -1332,11 +1334,12 @@ test("B4: opening Set Up Models and dismissing it writes nothing, opens nothing,
 // firstRun-only bundle, and the seam-set run must match it except for the one
 // extra item.
 
-const ROCKET = "$(rocket) Set up the fastest models for this machine";
-const OFFER_SENTENCE_5080 = /^Column 80 found (an? )?(NVIDIA )?(GeForce )?RTX 5080\. Set up the fastest models for it\?$/;
+// G4: the offer says "smartest" (every place that said "fastest models").
+const ROCKET = "$(rocket) Set up the smartest models for this machine";
+const OFFER_SENTENCE_5080 = /^Column 80 found (an? )?(NVIDIA )?(GeForce )?RTX 5080\. Set up the smartest models for it\?$/;
 const tooltipText = (it) => (typeof it.tooltip === "string" ? it.tooltip : (it.tooltip && it.tooltip.value) || "");
-const nudges = (world) => world.__state.statusItems.filter((i) => i.shown && /Set up the fastest models/.test(tooltipText(i) + " " + i.text));
-const toasts = (world) => world.__state.messages.filter((m) => /Set up the fastest models/.test(m.message) || m.actions.includes("Show options"));
+const nudges = (world) => world.__state.statusItems.filter((i) => i.shown && /Set up the (smartest|fastest) models/.test(tooltipText(i) + " " + i.text));
+const toasts = (world) => world.__state.messages.filter((m) => /Set up the (smartest|fastest) models/.test(m.message) || m.actions.includes("Show options"));
 const rocketItems = (world) => world.__state.quickPicks.flatMap((q) => q.items.filter((i) => i.label === ROCKET));
 const notSetup = (lines) => lines.filter((l) => !l.startsWith("[setup]"));
 

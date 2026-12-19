@@ -59,7 +59,7 @@ export interface FirstRunDeps {
   fnGenModelChanged?: () => void;
   /** The Set Up Models entry the FIRST RUN's tier picker carries (session-v97
    *  S42, m1-surface.md B8). Asked once, after the probe and before the picker;
-   *  an item puts "Set up the fastest models for this machine" at the top of the
+   *  an item puts "Set up the smartest models for this machine" at the top of the
    *  same QuickPick, so the first run still asks exactly once. Unset, or
    *  resolving to undefined: the picker is today's, byte for byte. Production
    *  wires `makeManagedOffer` from setupModels.ts. The Select Hardware Tier

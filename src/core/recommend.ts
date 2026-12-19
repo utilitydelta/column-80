@@ -183,10 +183,10 @@ export function firstFailingGate(row: CatalogueRow, m: Machine): string | undefi
   return undefined;
 }
 
+// G2: the group is runtime trust, not measurement. `rank` is the intelligence
+// order (G1), so a smarter unmeasured row leads a measured weaker one it sits
+// beside; only a row whose runtime awaits its live check waits behind.
 function sortGroup(row: CatalogueRow): number {
-  if (row.measured === undefined) {
-    return 2;
-  }
   return row.awaitingLiveCheck ? 1 : 0;
 }
 
@@ -264,9 +264,9 @@ export function recommend(machine: Machine, rows: readonly CatalogueRow[] = CATA
         eligible.push({ row, order });
       }
     });
-    // Measured and verified, then measured and awaiting a live check, then
-    // unmeasured (A1); `rank` within each; catalogue order breaks a tie.
-    // Never by autocomplete.
+    // Runtime trusted, then awaiting a live check (G2); `rank`, the
+    // intelligence order, within each (G1); catalogue order breaks a tie.
+    // Never by tok/s, never by autocomplete.
     eligible.sort((a, b) => sortGroup(a.row) - sortGroup(b.row) || a.row.rank - b.row.rank || a.order - b.order);
 
     const managedAuto = MANAGED_AUTOMATION[key] === true && !machine.remoteName;

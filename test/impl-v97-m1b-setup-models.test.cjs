@@ -401,7 +401,7 @@ const tierDeps = () => {
 };
 const settle = () => new Promise((r) => setTimeout(r, 30));
 
-const ROCKET = "$(rocket) Set up the fastest models for this machine";
+const ROCKET = "$(rocket) Set up the smartest models for this machine";
 const item = (open = async () => {}) => ({ label: ROCKET, description: "Lead — 375 tok/s", detail: "RTX 5080 · 16 GB", open });
 
 /** Runs the first run through registerFirstRun and waits for it to settle. */
@@ -500,7 +500,7 @@ test("makeManagedOffer: the item for a 5080 names the leading option and the mac
   const out = channel();
   const it = await M.makeManagedOffer(c, out, { probe: probe().opts })();
   assert.equal(it.label, ROCKET);
-  assert.match(it.description, /^Gemma 4 26B \+ MTP — 375 tok\/s/);
+  assert.match(it.description, /^Qwen3\.8 27B \+ DFlash2 — 224 tok\/s/, "the smartest verified row leads (G1/G2)");
   assert.match(it.detail, /^RTX 5080 · 16 GB/);
   assert.equal(c.globalState.store["column80.setupOfferShown"], true);
   let tier = 0;
@@ -565,7 +565,7 @@ test("upgrade nudge: one status-bar item, no toast, key set, opens Set Up Models
   const it = S.statusItems[0];
   assert.equal(it.visible, true);
   assert.equal(it.command, "column80.setUpModels");
-  assert.equal(it.tooltip, "Column 80 found an RTX 5080. Set up the fastest models for it?");
+  assert.equal(it.tooltip, "Column 80 found an RTX 5080. Set up the smartest models for it?");
   assert.equal(S.messages.length, 0, "the nudge never toasts");
   assert.equal(c.globalState.store["column80.setupOfferShown"], true);
   assert.ok(setupLines(out).some((l) => l.startsWith("[setup] upgrade nudge shown")));
@@ -575,8 +575,8 @@ test("upgrade nudge: one status-bar item, no toast, key set, opens Set Up Models
 
 test("upgrade nudge tooltip article: 'a GTX 1080 Ti', 'an Apple M4 Pro'", async () => {
   for (const [p, want] of [
-    [{ gpu: "NVIDIA GeForce GTX 1080 Ti, 6.1, 580.95.05, 11264" }, "Column 80 found a GTX 1080 Ti. Set up the fastest models for it?"],
-    [MAC, "Column 80 found an Apple M4 Pro. Set up the fastest models for it?"],
+    [{ gpu: "NVIDIA GeForce GTX 1080 Ti, 6.1, 580.95.05, 11264" }, "Column 80 found a GTX 1080 Ti. Set up the smartest models for it?"],
+    [MAC, "Column 80 found an Apple M4 Pro. Set up the smartest models for it?"],
   ]) {
     fresh();
     M.registerUpgradeOffer(ctx({ "column80.firstRunDone": true }), channel(), { probe: probe(p).opts });
@@ -867,13 +867,14 @@ test("l2 item 4: a blank workspace value is not an override: no warning, the app
   assert.ok(setupLines(out).some((l) => l.startsWith("[setup] connect fnGenProvider=local-openai")));
 });
 
-test("item 8: the driver group follows recommend() order: verified Gemma before Basalt awaiting its live check", async () => {
+test("item 8: the driver group follows recommend() order: Qwen3.8, then Gemma, then Basalt awaiting its live check", async () => {
   fresh();
   await M.runSetupModels(ctx({}), channel(), { probe: probe({ gpu: "NVIDIA GeForce RTX 5080, 12.0, 560.35.03, 16303" }).opts });
   const driver = S.quickPicks[0].items.filter((i) => i.label.includes("update the driver to")).map((i) => i.label);
-  assert.match(driver[0], /^Gemma 4 26B \+ MTP/);
+  assert.match(driver[0], /^Qwen3\.8 27B \+ DFlash2/, JSON.stringify(driver));
+  const gemma = driver.findIndex((l) => /^Gemma 4 26B \+ MTP/.test(l));
   const basalt = driver.findIndex((l) => /Qwen4/.test(l));
-  assert.ok(basalt > 0, JSON.stringify(driver));
+  assert.ok(gemma > 0 && basalt > gemma, JSON.stringify(driver));
   assert.equal(new Set(driver.map((l) => l.split(" — ")[0])).size, driver.length, "one item per row");
 });
 

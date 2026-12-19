@@ -125,7 +125,9 @@ export interface CatalogueRow {
    *  one platform's figure. */
   downloadBytes: number;
   hosts: string[];
-  /** Lower = better. Authored. */
+  /** Intelligence order (G1), lower = smarter: published coding benchmarks
+   *  first, more bits first for one model, speed only to break a tie. Authored;
+   *  the evidence is in `why`. `recommend` sorts on it within a trust group. */
   rank: number;
   /** One line, authored from evidence. */
   why: string;
@@ -345,7 +347,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
   {
     id: "basalt-qwen4-35b-16gb",
     name: "Qwen4 35B-A3B on Basalt",
-    what: "The fastest local generation measured: Qwen4 35B on Basalt, RTX 50-series only",
+    what: "Qwen4 35B on Basalt, RTX 50-series only",
     runtime: "basalt",
     gates: {
       platforms: NVIDIA_PLATFORMS,
@@ -382,14 +384,14 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     peakMiB: 15329,
     downloadBytes: sum(BASALT_ARTIFACTS),
     hosts: [...GITHUB_HOSTS, ...PYPI_HOSTS, ...HF_HOSTS, OLLAMA_REGISTRY],
-    rank: 1,
-    why: "Fastest measured on an RTX 5080 (542 tok/s, 444 with autocomplete); 16-18 of 23 on our compile test",
+    rank: 3,
+    why: "Qwen4 leads Qwen3.8 on published coding benchmarks, but this 3-bit pack ties it on our compile test (16-18 of 23); first by speed, the fastest measured on an RTX 5080 (542 tok/s, 444 with autocomplete)",
     licence: "Apache-2.0 (model), MIT (Basalt)",
   },
   {
     id: "gemma4-26b-mtp-16gb",
     name: "Gemma 4 26B + MTP",
-    what: "Fast Gemma 4 26B on llama-server, any recent NVIDIA card with 16 GB",
+    what: "Gemma 4 26B with an MTP draft on llama-server, any recent NVIDIA card with 16 GB",
     runtime: "llama-server",
     gates: {
       platforms: NVIDIA_PLATFORMS,
@@ -426,8 +428,8 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     peakMiB: 14593,
     downloadBytes: sum(GEMMA_ARTIFACTS),
     hosts: [...GITHUB_HOSTS, ...HF_HOSTS, OLLAMA_REGISTRY],
-    rank: 2,
-    why: "Fastest measured on any recent NVIDIA 16 GB card (375 tok/s, 286 with autocomplete on an RTX 5080); 16 of 23 on our compile test",
+    rank: 7,
+    why: "Faster, less accurate: behind Qwen3.8 on published coding benchmarks and on our compile test (16 of 23 against 18), at 375 tok/s (286 with autocomplete) on an RTX 5080",
     licence: "Apache-2.0",
   },
   {
@@ -464,8 +466,8 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     peakMiB: 15019,
     downloadBytes: sum(QWEN38_ARTIFACTS),
     hosts: [...GITHUB_HOSTS, ...HF_HOSTS, OLLAMA_REGISTRY],
-    rank: 3,
-    why: "Best on Rust in our test (18 of 23, the only model to compile rs-pop-pair); autocomplete costs it half its window, not speed",
+    rank: 5,
+    why: "Ahead of Gemma 4 on published coding benchmarks (LiveCodeBench v6 90.3 vs 77.1) and on our compile test (18 of 23, the only one to compile rs-pop-pair), tying the 3-bit Basalt Qwen4 pack; autocomplete costs it half its window, not speed",
     licence: "Apache-2.0",
   },
 
@@ -500,17 +502,17 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     downloadBytes: sum(QWEN38_24GB_ARTIFACTS),
     hosts: [...GITHUB_HOSTS, ...HF_HOSTS, OLLAMA_REGISTRY],
     rank: 4,
-    why: "Estimate: research's first pick for 24 GB, the best-on-Rust model at 4-bit (about 195 tok/s on a 4090 by bandwidth arithmetic); not run on a 24 GB card yet",
+    why: "Estimate: Qwen3.8, ahead of Gemma 4 on published coding benchmarks and best on Rust in our test, at 4-bit (about 195 tok/s on a 4090 by bandwidth arithmetic); not run on a 24 GB card yet",
     licence: "Apache-2.0",
   },
-  // Kept beside Qwen3.8 on 24 GB as the faster, slightly weaker choice, ranked
-  // after it as research ranks quality first: the measured 16 GB Gemma weights
+  // Kept beside Qwen3.8 on 24 GB as the faster, less accurate choice, ranked
+  // after it by the intelligence order (G1): the measured 16 GB Gemma weights
   // and launch, which a 24 GB card holds beside FIM with no `-ncmoe` (14,593 MiB
   // alone plus the 1,360 MiB FIM server, spikes S1/S2).
   {
     id: "gemma4-26b-mtp-24gb",
     name: "Gemma 4 26B + MTP",
-    what: "Fast Gemma 4 26B on llama-server with autocomplete beside it, for 24 GB NVIDIA cards",
+    what: "Gemma 4 26B with an MTP draft on llama-server, with autocomplete beside it, for 24 GB NVIDIA cards",
     runtime: "llama-server",
     gates: {
       platforms: NVIDIA_PLATFORMS,
@@ -531,8 +533,8 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     },
     downloadBytes: sum(GEMMA_ARTIFACTS),
     hosts: [...GITHUB_HOSTS, ...HF_HOSTS, OLLAMA_REGISTRY],
-    rank: 5,
-    why: "Estimate: the configuration measured at 375 tok/s on a 16 GB RTX 5080, which a 24 GB card holds with autocomplete and no offload; 16 of 23 against Qwen3.8's 18",
+    rank: 6,
+    why: "Estimate, faster, less accurate: behind Qwen3.8 on published coding benchmarks and 16 of 23 against its 18 on our compile test; the configuration measured at 375 tok/s on a 16 GB RTX 5080, which a 24 GB card holds with autocomplete and no offload",
     licence: "Apache-2.0",
   },
   {
@@ -558,8 +560,8 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     },
     downloadBytes: sum(QWEN38_32GB_ARTIFACTS),
     hosts: [...GITHUB_HOSTS, ...HF_HOSTS, OLLAMA_REGISTRY],
-    rank: 6,
-    why: "Estimate: the best-on-Rust model at near-full precision, on the runtime every llama-server number here was measured on; not run on a 32 GB card yet",
+    rank: 2,
+    why: "Estimate: Qwen3.8, ahead of Gemma 4 on published coding benchmarks and best on Rust in our test, at near-full precision on the runtime every llama-server number here was measured on; not run on a 32 GB card yet",
     licence: "Apache-2.0",
   },
   {
@@ -592,9 +594,10 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     fim: { tokS: undefined, ctx: 16384, launch: basaltLaunch(BASALT_PACK_NVFP4) },
     downloadBytes: sum(BASALT_32GB_ARTIFACTS),
     hosts: [...GITHUB_HOSTS, ...PYPI_HOSTS, ...HF_HOSTS, OLLAMA_REGISTRY],
-    // After Qwen3.8 Q6: an unmeasured pack whose format is unverified should not lead.
-    rank: 7,
-    why: "Estimate: the same model as the fastest measured row at higher precision; this pack is unmeasured and its format is not verified against Basalt v0.8.0",
+    // Smartest by the intelligence order (G1); it still sorts after Qwen3.8 Q6
+    // while `awaitingLiveCheck` holds (G2), so the unverified pack does not lead.
+    rank: 1,
+    why: "Estimate: Qwen4, ahead of Qwen3.8 on published coding benchmarks, at 4-bit NVFP4 where its lead should survive; this pack is unmeasured and its format is not verified against Basalt v0.8.0",
     licence: "Apache-2.0 (model), MIT (Basalt)",
   },
   {
@@ -671,7 +674,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     downloadBytes: 36_680_000_000,
     hosts: [OLLAMA_REGISTRY],
     rank: 10,
-    why: "Estimate: the newest model as a stock Ollama tag; at 36.7 GB it is borderline on a 48 GB Mac, so 64 GB and up",
+    why: "Estimate: Qwen4, ahead of Qwen3.8 on published coding benchmarks, as a stock Ollama tag; at 36.7 GB it is borderline on a 48 GB Mac, so 64 GB and up",
     licence: "Apache-2.0",
   },
   {
@@ -690,7 +693,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     downloadBytes: 19_440_000_000,
     hosts: [OLLAMA_REGISTRY],
     rank: 11,
-    why: "Estimate: the model that was best on Rust in our NVIDIA test, with the speculative draft today's Mac tag lacks",
+    why: "Estimate: Qwen3.8, ahead of Gemma 4 on published coding benchmarks and best on Rust in our NVIDIA test, with the speculative draft today's Mac tag lacks",
     licence: "Apache-2.0",
   },
   {
@@ -708,7 +711,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     downloadBytes: 16_150_000_000,
     hosts: [OLLAMA_REGISTRY],
     rank: 12,
-    why: "Estimate: a mixture-of-experts model with 3.8B active, so fast, and 16 GB fits a 24 GB Mac where today's 19.4 GB tag may not",
+    why: "Estimate, faster, less accurate: behind Qwen3.8 on published coding benchmarks; a mixture-of-experts model with 3.8B active, and 16 GB fits a 24 GB Mac where today's 19.4 GB tag may not",
     licence: "Apache-2.0",
   },
   {
@@ -727,7 +730,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     downloadBytes: 7_710_000_000,
     hosts: [OLLAMA_REGISTRY],
     rank: 13,
-    why: "Estimate: a 2026 model that leaves room for autocomplete on a 16 GB Mac; the chip's bandwidth sets its speed more than RAM does",
+    why: "Estimate: the smartest model that fits a 16 GB Mac with room for autocomplete (LiveCodeBench v6 72.0 on its card); the chip's bandwidth sets its speed more than RAM does",
     licence: "Apache-2.0",
   },
 ];
