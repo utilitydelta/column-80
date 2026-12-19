@@ -65,6 +65,11 @@ export interface FirstRunDeps {
    *  wires `makeManagedOffer` from setupModels.ts. The Select Hardware Tier
    *  command never carries it. */
   managedOffer?: () => Promise<ManagedOfferItem | undefined>;
+  /** Called once a tier is picked (or the flow needs no picker), before the
+   *  flow writes a tier or a model. Set Up Models' "Use Ollama" leaves a
+   *  managed setup here (session-v97 F11): after the pick, so Escape changes
+   *  nothing, and before the writes. */
+  beforeTierWrites?: () => Promise<void>;
 }
 
 /** The extra first-run picker item (B8). `open` runs Set Up Models, which owns
@@ -257,6 +262,7 @@ export async function runFirstRunFlow(
     output.appendLine("[carve] fim=off (no FIM model pull)");
     output.appendLine(backend);
     output.appendLine("[carve] no local Ollama models needed; skipping hardware tier picker and Ollama readiness check");
+    await deps.beforeTierWrites?.();
     deps.fnGenModelChanged?.();
     return;
   }
@@ -277,6 +283,7 @@ export async function runFirstRunFlow(
   if (picked === undefined) {
     return "dismissed"; // dismissed: change nothing, ask nothing
   }
+  await deps.beforeTierWrites?.();
   let selection = computed;
   if (picked === "auto" && readTierConfig().hardwareTier !== "auto") {
     // The detected row says it stays on auto, so an earlier override goes back to auto.

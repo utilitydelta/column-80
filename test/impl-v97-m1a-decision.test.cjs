@@ -349,7 +349,8 @@ test("constants are the ratifiable defaults", () => {
   assert.equal(J2_COST_THRESHOLD, 0.15);
   assert.equal(J2_MIN_CTX, 16384);
   assert.deepEqual({ ...MANAGED_AUTOMATION }, { "linux-x64": true });
-  assert.equal(MANAGED_INSTALLER_BUILT, false);
+  // M2c built the managed installer (session-v97 m2-surface.md M2c).
+  assert.equal(MANAGED_INSTALLER_BUILT, true);
   assert.equal(core.mod.RAM_REPORTING_SLACK, 0.95);
   assert.equal(core.mod.UNKNOWN_DISK_PASSES, true);
 });

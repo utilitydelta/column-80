@@ -260,12 +260,15 @@ test("B4: browsing, opening a guide and dismissing make no network request and r
   fresh();
   const p = probe();
   let n = 0;
-  S.respond.quickPick = (items) => (n++ === 0 ? items.find((i) => i.description === "recommended") : undefined);
+  // M2c built the installer: a managed row on linux-x64 asks Set it up for me /
+  // Show me the steps; the steps open its guide and nothing else runs.
+  S.respond.quickPick = (items) =>
+    n++ === 0 ? items.find((i) => i.description === "recommended") : items.find((i) => i.label === "Show me the steps");
   const { calls } = await countingFetch(() => M.runSetupModels(ctx({}), channel(), { probe: p.opts }));
   assert.deepEqual(calls, []);
   assert.deepEqual(p.ran.map((c) => c.split(" ")[0]), ["nvidia-smi"]);
-  assert.equal(S.docs.length, 1, "a managed row goes straight to its guide (B5)");
-  assert.equal(S.quickPicks.length, 1, "no Set it up / Show me the steps pick for a managed row while the installer is unbuilt");
+  assert.equal(S.docs.length, 1, "Show me the steps opens the guide");
+  assert.equal(S.quickPicks.length, 2, "the surface, then Set it up for me / Show me the steps");
 });
 
 // ---------------------------------------------------------------------------
@@ -814,7 +817,7 @@ test("l2 item 3a: the fn-gen settings rebuild goes through afterTransition, and 
   const fngen = fs.readFileSync(path.join(__dirname, "..", "src", "vscode", "fnGen.ts"), "utf8");
   assert.match(fngen, /afterTransition\("fngen-rebuild", \(\) => \{\s*tierReady = rebuildLogged\(\);/);
   const setup = fs.readFileSync(path.join(__dirname, "..", "src", "vscode", "setupModels.ts"), "utf8");
-  assert.equal((setup.match(/runTransition\(/g) || []).length, 3, "set up, connect, use ollama");
+  assert.equal((setup.match(/runTransition\(/g) || []).length, 4, "set up, connect, use ollama, managed set up");
 });
 
 for (const [what, pick] of [

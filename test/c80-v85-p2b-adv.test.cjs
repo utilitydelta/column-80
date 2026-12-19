@@ -228,8 +228,9 @@ test("P2b-F1: src/cli/commands/stats.ts must not emit a quote-anchored lower-cas
     `src/cli/* must not introduce quote-anchored lower-case channel-tag literals (mirrors src/cli/c80d.ts:74-75); found: ${cliMatches.join(", ")}`,
   );
   assert.ok(
-    emitted.size < 23,
-    `repo channel-tag emitter bound (< 23 in test/adversarial-v58-p1.test.cjs, moved by session-v97's [setup]) exceeded: size=${emitted.size}, tags=${JSON.stringify([...emitted].sort())}`,
+    // Session-v97 M2a added `[runtime]` and `[store]`, so 23 became 25.
+    emitted.size < 25,
+    `repo channel-tag emitter bound (< 25 in test/adversarial-v58-p1.test.cjs, moved by session-v97's [setup], [runtime] and [store]) exceeded: size=${emitted.size}, tags=${JSON.stringify([...emitted].sort())}`,
   );
 });
 

@@ -19,9 +19,10 @@ export const J2_MIN_CTX = 16384;
  *  where a live J1 with a working spill check has passed (goal Invariant 6). */
 export const MANAGED_AUTOMATION: Readonly<Record<string, boolean>> = { "linux-x64": true };
 
-/** The managed installer arrives in M2. Until then the VS Code surface shows
- *  "Show me the steps" for managed rows even where `setUp` is "automatic". */
-export const MANAGED_INSTALLER_BUILT = false;
+/** The managed llama-server installer (session-v97 M2c). With it, a managed
+ *  llama-server option whose `setUp` is "automatic" offers "Set it up for me";
+ *  false puts every managed option back on "Show me the steps". */
+export const MANAGED_INSTALLER_BUILT = true;
 
 /** Reported RAM sits a few percent under nominal (a 64 GB box reports about
  *  60 GiB), so a RAM gate passes at this fraction of its nominal figure. A
@@ -222,6 +223,18 @@ function makeOption(row: CatalogueRow, autocomplete: boolean, setUp: Option["set
     setUp,
     label,
   };
+}
+
+/** F15: the option for `row` with or without autocomplete, whether or not
+ *  recommend() listed that half on this machine (where autocomplete fits, only
+ *  the autocomplete half is listed, and a managed setup must still be able to
+ *  turn it off). Undefined for autocomplete on a row without a FIM model. */
+export function optionFor(row: CatalogueRow, autocomplete: boolean, setUp: Option["setUp"]): Option | undefined {
+  if (autocomplete && !row.fim) {
+    return undefined;
+  }
+  const paired = row.fim !== undefined && !autocompleteCost(row).fits;
+  return makeOption(row, autocomplete, setUp, paired);
 }
 
 function remoteLine(name: string): string {

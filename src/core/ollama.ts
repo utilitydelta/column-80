@@ -38,7 +38,7 @@ export interface FimGenerateParams {
    *  cosmetic early return. */
   stopWhen?: (textSoFar: string) => boolean;
   /** Evidence sink, the same one `InstructGenerateParams` declares and for the
-   *  same reason: the shared `streamGenerate` writes the RAW server body here on
+   *  same reason: the shared `streamEvents` writes the RAW server body here on
    *  an HTTP failure, before the 400-char bound builds the throw.
    *
    *  It used to be absent, and the absence was invisible: one throw statement
@@ -96,7 +96,8 @@ export interface FimGenerateResult {
 
 export type FimGenerateFn = (params: FimGenerateParams) => Promise<FimGenerateResult>;
 
-interface StreamEvent {
+/** One parsed stream event, in Ollama's field names; another server's wire maps onto it. */
+export interface StreamEvent {
   response?: string;
   /** A failure delivered INSIDE a 200. `unknown`, because that is the truth:
    *  this field is declared here and guaranteed by nobody. ollama documents a
@@ -126,7 +127,7 @@ const KEEP_ALIVE_S = 1800;
  * into a broken one, which is worse than a rare hang. The watchdog is re-armed
  * on every line instead.
  */
-interface SilenceBound {
+export interface SilenceBound {
   /** Nothing at all on the stream yet: no line, empty or otherwise. Generous on
    *  purpose, because this covers a model load and FIM shares the server with
    *  fn-gen, so a request can queue behind a generation. */
@@ -149,7 +150,51 @@ interface SilenceBound {
  * scenario worth surviving, a FIM request queued behind an fn-gen generation.
  * 60s is a judgement call and is recorded as one in docs/constants.md.
  */
-const FIM_SILENCE: SilenceBound = { firstDataMs: 60_000, stallMs: 20_000 };
+export const FIM_SILENCE: SilenceBound = { firstDataMs: 60_000, stallMs: 20_000 };
+
+/**
+ * What differs between two servers' streams, and nothing else: where the POST goes, what the
+ * transport is called in an error, and how one line becomes an event. The read loop, the
+ * silence watchdog, `stopWhen` and the raw-body-to-channel order are shared, so the FIM path on
+ * llama-server (`llamaInfill.ts`) cannot drift from the one on Ollama.
+ */
+export interface StreamWire {
+  /** Resolved against the apiBase with a trailing slash. */
+  path: string;
+  /** The transport name `HttpStatusError` and the channel lines carry ("ollama"). */
+  transport: string;
+  /** The name a message leads with ("Ollama"). */
+  label: string;
+  /** One line, CR and LF already split off the end or not; `undefined` = not an event
+   *  (a blank line, an SSE comment). May throw on a malformed line, as JSON.parse does. */
+  parse(line: string): StreamEvent | undefined;
+  /** The transport. Absent = the global `fetch`, read at call time. */
+  fetch?: typeof fetch;
+  /** End the read at the done event and release the connection, even if the
+   *  server holds the socket open (llama-server's `stop: true`). Absent for
+   *  Ollama, whose stream ends after its done line, so its read is unchanged. */
+  endOnDone?: boolean;
+  /** Passed to fetch. A loopback-only wire sets "error": a redirect must not
+   *  carry the prompt off the machine. Absent = fetch's default. */
+  redirect?: "follow" | "error" | "manual";
+  /** The message a silence-bound cut throws. */
+  cut(cutBy: string, apiBase: string): string;
+  /** The message a 2xx with no body throws. */
+  noBody: string;
+}
+
+/** Ollama's newline-delimited JSON. */
+export const OLLAMA_WIRE: StreamWire = {
+  path: "api/generate",
+  transport: "ollama",
+  label: "Ollama",
+  parse: (line) => (line.trim() ? (JSON.parse(line) as StreamEvent) : undefined),
+  // COUPLING: the vscode toast translation (fnGen.ts, SERVICE_REJECT_TOASTS)
+  // matches "Ollama stream cut:" and the HEAD of the no-body message.
+  // Rewording past either marker silently demotes the toast to the catch-all.
+  cut: (cutBy, apiBase) => `Ollama stream cut: ${cutBy} (${apiBase})`,
+  noBody: "Ollama: response has no body",
+};
 
 export async function generateFim(params: FimGenerateParams): Promise<FimGenerateResult> {
   const body = {
@@ -293,7 +338,7 @@ export async function generateInstruct(
     params.log,
   );
   // THE TERMINAL CHECK, and it lives here rather than in the reader loop on
-  // purpose. `streamGenerate` is shared with generateFim, and roadmap item 67
+  // purpose. `streamEvents` is shared with generateFim, and roadmap item 67
   // is about a half FUNCTION being proposed as complete - a half ghost is a
   // different, smaller failure the next keystroke discards. Tracking the signal
   // in the reader and spending it here is what keeps the check off the
@@ -322,7 +367,7 @@ export async function generateInstruct(
       throw abortError();
     }
     // How far the server got, before the throw discards it. INSTRUCT ONLY: the
-    // FIM reader shares `streamGenerate` and a per-keystroke channel write of
+    // FIM reader shares `streamEvents` and a per-keystroke channel write of
     // partial ghosts is a different cost question, so this lives at the
     // instruct caller rather than in the shared reader (the same boundary the
     // FIM sink draws).
@@ -342,8 +387,23 @@ export async function generateInstruct(
   };
 }
 
+/** The Ollama stream: the shared reader over `OLLAMA_WIRE`. generateFim and
+ *  generateInstruct are its only two callers. */
+async function streamGenerate(
+  apiBase: string,
+  body: unknown,
+  signal: AbortSignal,
+  onChunk?: (text: string) => void,
+  stopWhen?: (textSoFar: string) => boolean,
+  silence?: SilenceBound,
+  log?: (line: string) => void,
+): ReturnType<typeof streamEvents> {
+  return streamEvents(OLLAMA_WIRE, apiBase, body, signal, onChunk, stopWhen, silence, log);
+}
+
 /**
- * One POST, newline-delimited JSON stream. `text` concatenates `response`
+ * One POST, one line-framed stream (`wire` says how a line reads; Ollama's
+ * is newline-delimited JSON). `text` concatenates `response`
  * chunks; ttftMs lands at the first non-empty chunk, totalMs at the done
  * line. Non-2xx or a streamed `error` field rejects; abort rejects with an
  * abort error. Only non-empty chunks reach onChunk, and none after the
@@ -354,7 +414,8 @@ export async function generateInstruct(
  * AbortError, and the connection is released so the server stops generating.
  * That is a different outcome from `signal`, which still rejects.
  */
-async function streamGenerate(
+export async function streamEvents(
+  wire: StreamWire,
   apiBase: string,
   body: unknown,
   signal: AbortSignal,
@@ -372,6 +433,10 @@ async function streamGenerate(
    *  `doneReason`, which the server may omit on a perfectly complete stream.
    *  Required, for the reason spelled out at the inner annotation. */
   sawDone: boolean;
+  /** The same fact for a direct caller of the reader (verifySetup): the
+   *  terminal frame arrived. Its own name, so `sawDone` stays spent only at
+   *  generateInstruct. Required, for the same reason as `sawDone`. */
+  complete: boolean;
 }> {
   // The silence watchdog owns the signal handed to fetch, so a bound that fires
   // cuts the socket. The caller's own signal is forwarded into it rather than
@@ -430,7 +495,7 @@ async function streamGenerate(
       // SERVICE_REJECT_TOASTS) matches this reject on the substring
       // "Ollama stream cut:". Rewording past that marker silently demotes
       // the toast to the catch-all.
-      throw new Error(`Ollama stream cut: ${cutBy} (${apiBase})`);
+      throw new Error(wire.cut(cutBy, apiBase));
     }
     throw err;
   } finally {
@@ -454,12 +519,16 @@ async function streamGenerate(
     // Required at both annotations plus a plain `sawDone,` in the return makes
     // that a compile error at both ends.
     sawDone: boolean;
+    // Filled from the same source as `sawDone`, for direct callers of the
+    // reader. Required here too, on the function that fills it.
+    complete: boolean;
   }> {
-    const url = new URL("api/generate", withTrailingSlash(apiBase));
+    const url = new URL(wire.path, withTrailingSlash(apiBase));
 
     const started = Date.now();
-    const res = await fetch(url, {
+    const res = await (wire.fetch ?? fetch)(url, {
       method: "POST",
+      ...(wire.redirect !== undefined ? { redirect: wire.redirect } : {}),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: effectiveSignal,
@@ -473,14 +542,14 @@ async function streamGenerate(
       const body = await readBody(res);
       log?.(
         body.read
-          ? channelBodyLine("ollama", res.status, body.text)
-          : channelUnreadLine("ollama", res.status),
+          ? channelBodyLine(wire.transport, res.status, body.text)
+          : channelUnreadLine(wire.transport, res.status),
       );
       const raw = body.read ? body.text : "<no body>";
       throw new HttpStatusError(
-      "ollama",
+      wire.transport,
       res.status,
-      `Ollama ${res.status} ${boundBody(res.statusText)}: ${boundBody(raw)}`,
+      `${wire.label} ${res.status} ${boundBody(res.statusText)}: ${boundBody(raw)}`,
     );
     }
     if (!res.body) {
@@ -488,7 +557,7 @@ async function streamGenerate(
       // SERVICE_REJECT_TOASTS, which matches the transport class with
       // startsWith. Rewording past the marker silently demotes the toast to
       // the catch-all, which puts API vocabulary in front of the user.
-      throw new Error("Ollama: response has no body");
+      throw new Error(wire.noBody);
     }
 
     let text = "";
@@ -516,10 +585,10 @@ async function streamGenerate(
       if (silence !== undefined) {
         arm(silence.stallMs, `silent for ${silence.stallMs}ms after ${text.length} chars`);
       }
-      if (!line.trim()) {
+      const evt = wire.parse(line);
+      if (evt === undefined) {
         return;
       }
-      const evt = JSON.parse(line) as StreamEvent;
       if (evt.error) {
         // A 200 whose stream carries its failure inside the JSON. This never
         // passed through an HTTP error body, so the bound never saw it, and the
@@ -537,7 +606,7 @@ async function streamGenerate(
         // the catch-all put JS internals on screen. Same fix, same helper, as
         // the cloud and Anthropic arms took (scrap S58-9). A plain string comes
         // back unchanged, so the ordinary case is byte-identical.
-        throw new Error(`Ollama error: ${boundBody(providerReason(evt.error))}`);
+        throw new Error(`${wire.label} error: ${boundBody(providerReason(evt.error))}`);
       }
       if (evt.response) {
         if (ttftMs === undefined) {
@@ -570,6 +639,7 @@ async function streamGenerate(
       }
     };
 
+    const ended = (): boolean => wire.endOnDone === true && sawDone;
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -584,17 +654,17 @@ async function streamGenerate(
         buffer = lines.pop() ?? "";
         for (const line of lines) {
           handleLine(line);
-          if (stopped) {
+          if (stopped || ended()) {
             break;
           }
         }
-        if (stopped) {
+        if (stopped || ended()) {
           break;
         }
       }
       // The trailing partial line is only ever completed by more reading, and
       // there is none once the bound is satisfied.
-      if (!stopped) {
+      if (!stopped && !ended()) {
         handleLine(buffer);
       }
     } catch (err) {
@@ -603,7 +673,7 @@ async function streamGenerate(
       void reader.cancel().catch(() => undefined);
       throw err;
     }
-    if (stopped) {
+    if (stopped || ended()) {
       // Releasing the reader closes the connection, and closing the connection
       // is what makes ollama abandon the rest of the generation. Without it the
       // server keeps decoding tokens nobody will read and the next keystroke
@@ -632,6 +702,7 @@ async function streamGenerate(
       // is invisible to excess-property checking, so the compiler would not
       // notice it going missing.
       sawDone,
+      complete: sawDone,
     };
   }
 }
@@ -805,7 +876,7 @@ export async function pullModel(
     }
     handleLine(buffer);
   } catch (err) {
-    // Same discipline as streamGenerate: an error thrown mid-stream leaves
+    // Same discipline as streamEvents: an error thrown mid-stream leaves
     // the connection open; release it so later requests do not queue behind
     // a dead stream.
     void reader.cancel().catch(() => undefined);
@@ -813,7 +884,7 @@ export async function pullModel(
   }
 }
 
-function withTrailingSlash(base: string): string {
+export function withTrailingSlash(base: string): string {
   return base.endsWith("/") ? base : base + "/";
 }
 

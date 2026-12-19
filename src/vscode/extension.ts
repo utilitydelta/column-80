@@ -16,6 +16,9 @@ import { registerCriticizeAdvise } from "./criticizeAdviseCommand";
 import { registerFnGen, resolveFunctionAtCursor, resolvePrefill } from "./fnGen";
 import { extractorFor } from "./extractors";
 import { registerOracleSurface } from "./oracleSurface";
+import { managedRuntime } from "./managedRuntime";
+import { MANAGED_NOT_READY, managedFimGenerate } from "../core/managedRoute";
+import { generateInfill } from "../core/llamaInfill";
 
 export function activate(context: vscode.ExtensionContext): void {
   const channel = vscode.window.createOutputChannel("Column 80");
@@ -52,7 +55,44 @@ export function activate(context: vscode.ExtensionContext): void {
   // itself whenever the human touched a knob would be useless at exactly the
   // moment they are reading it. The provider counts its in-comment suppressions
   // against the same ledger.
-  const newService = () => new CompletionService(readConfig(), generateFim, log, sessionSuppressions);
+  // A managed setup with autocomplete (session-v97 M2c, F6): FIM goes to the
+  // supervisor's FIM server through llama-server `/infill`, with the same
+  // sampler, silence bounds and stopWhen, after a bounded wait while it loads.
+  // The record is loaded before any service is built, so nothing routes to
+  // settings first.
+  managedRuntime.activate(context, output);
+  // F13: another window of this editor may have set up, switched or cleared
+  // the managed setup; its settings writes reach this window as a config
+  // change. Registered BEFORE the fn-gen and FIM rebuild listeners, so they
+  // rebuild on the record this window now holds. Focus re-reads it too.
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("column80")) {
+        managedRuntime.sync("settings changed");
+      }
+    }),
+  );
+  if (typeof vscode.window.onDidChangeWindowState === "function") {
+    context.subscriptions.push(
+      vscode.window.onDidChangeWindowState((s) => {
+        if (s.focused) {
+          managedRuntime.sync("window focused");
+        }
+      }),
+    );
+  }
+  const managedFim = managedFimGenerate({
+    route: () => managedRuntime.route(),
+    waitReady: (ms, signal) => managedRuntime.waitReady(ms, signal),
+    infill: generateInfill,
+  });
+  const newService = () =>
+    new CompletionService(
+      readConfig(),
+      managedRuntime.fimActive() ? managedFim : generateFim,
+      log,
+      sessionSuppressions,
+    );
 
   // The service snapshots its config at construction, so a settings change
   // must swap in a fresh instance or the old model/apiBase would stick until
@@ -192,6 +232,22 @@ export function activate(context: vscode.ExtensionContext): void {
     probe: { remoteName: vscode.env.remoteName },
     fnGenModelChanged: modelGestures.refreshTier,
   };
+  // A managed record's record, state or ports changed: fn-gen re-resolves its
+  // endpoint and FIM picks its transport again.
+  // FIM follows what runs (F13): a rebuild when the managed FIM route starts or
+  // stops applying.
+  let lastFim = managedRuntime.fimActive();
+  const unsubscribeManaged = managedRuntime.onDidChange(() => {
+    modelGestures.refreshTier();
+    const fim = managedRuntime.fimActive();
+    if (fim !== lastFim) {
+      lastFim = fim;
+      service.dispose();
+      service = newService();
+      output.appendLine("[fim] managed setup changed, service rebuilt");
+    }
+  });
+  context.subscriptions.push({ dispose: unsubscribeManaged });
   registerSetupModels(context, output, setupDeps);
   registerSetupNudge(context, output, setupDeps);
   registerFirstRun(context, output, {
@@ -450,12 +506,34 @@ export function activate(context: vscode.ExtensionContext): void {
 export function deactivate(): void {}
 
 /** Why enabled FIM autocomplete still produces no ghost text: the server is
- *  down, or it is up but the FIM model is not pulled. null means ready. */
-type FimIssue = { kind: "server-down" } | { kind: "model-missing"; model: string };
+ *  down, or it is up but the FIM model is not pulled, or (a managed setup with
+ *  autocomplete, F15) its FIM server is not ready. null means ready. */
+type FimIssue = { kind: "server-down" } | { kind: "model-missing"; model: string } | { kind: "managed-not-ready" };
+
+const OPEN_SET_UP_MODELS = "Open Set Up Models";
+
+/** The managed not-ready wording; a stopped server says so. */
+function managedNotReadyText(): string {
+  return managedRuntime.currentState() === "stopped" ? "the model server is stopped" : MANAGED_NOT_READY;
+}
+
+/** F15: with a managed setup serving autocomplete, readiness is its route's,
+ *  and Ollama is never asked. Undefined when no managed setup serves FIM. */
+function managedFimReadiness(): FimIssue | null | undefined {
+  if (!managedRuntime.fimActive()) {
+    return undefined;
+  }
+  const route = managedRuntime.route();
+  return route.state === "ready" && route.fimApiBase !== undefined ? null : { kind: "managed-not-ready" };
+}
 
 /** One listModels call answers both "is the server up" and "is the FIM model
  *  pulled" — the readiness the ghost-text path depends on. */
 async function fimReadiness(list: typeof listModels): Promise<FimIssue | null> {
+  const managed = managedFimReadiness();
+  if (managed !== undefined) {
+    return managed;
+  }
   const cfg = readConfig();
   const models = await list(cfg.apiBase);
   if (models === undefined) {
@@ -481,6 +559,17 @@ export async function warnIfFimNotReady(
   const issue = await fimReadiness(list);
   if (issue === null) {
     return false;
+  }
+  if (issue.kind === "managed-not-ready") {
+    output.appendLine("[fim] enabled but the managed model server is not ready; offering Set Up Models");
+    const choice = await vscode.window.showWarningMessage(
+      `Column 80: tab completion is on, but ${managedNotReadyText()}, so no suggestions appear until it is ready.`,
+      OPEN_SET_UP_MODELS,
+    );
+    if (choice === OPEN_SET_UP_MODELS) {
+      await vscode.commands.executeCommand("column80.setUpModels");
+    }
+    return true;
   }
   if (issue.kind === "server-down") {
     output.appendLine("[fim] enabled but server unreachable; offering start");
@@ -517,6 +606,19 @@ export async function resolveToggleWhileEnabled(
   const issue = await fimReadiness(list);
   if (issue === null) {
     return "disable"; // functioning normally → a toggle press means turn it off
+  }
+  if (issue.kind === "managed-not-ready") {
+    output.appendLine("[fim] toggled while the managed model server is not ready; offering Set Up Models or disable");
+    const choice = await vscode.window.showWarningMessage(
+      `Column 80: tab completion is on, but ${managedNotReadyText()}, so no suggestions appear yet. Open Set Up Models, or turn tab completion off?`,
+      OPEN_SET_UP_MODELS,
+      "Turn off tab completion",
+    );
+    if (choice === OPEN_SET_UP_MODELS) {
+      await vscode.commands.executeCommand("column80.setUpModels");
+      return "leave-enabled";
+    }
+    return choice === "Turn off tab completion" ? "disable" : "leave-enabled";
   }
   if (issue.kind === "server-down") {
     output.appendLine("[fim] toggled while on-but-server-down; offering start or disable");

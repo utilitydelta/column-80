@@ -726,7 +726,8 @@
     ]
   },
   "scripts": {
-    "vscode:prepublish": "npm run build",
+    "vscode:prepublish": "node esbuild.mjs --release",
+    "vscode:uninstall": "node ./dist/uninstall.js",
     "build": "node esbuild.mjs",
     "build:cli": "node esbuild.cli.mjs",
     "pack:cli": "npm run build:cli && node scripts/stage-cli-pkg.mjs",

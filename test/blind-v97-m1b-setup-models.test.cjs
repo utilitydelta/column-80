@@ -412,6 +412,51 @@ export * as setup from "../src/vscode/setupModels";
 export { __state } from "vscode";
 `,
 );
+// For the B2/B5 RTX 5080 row only (revised 2026-12-19, awaiting ratification
+// as S43): the same surface with recommend.ts's MANAGED_INSTALLER_BUILT
+// rewritten to false, the technique test/blind-v97-m2c-managed.test.cjs uses.
+// esbuild plugins need the async API; the call starts esbuild's service before
+// child_process is replaced below.
+const SM_M1_HITS = { n: 0 };
+const SM_M1_ENTRY = path.join(__dirname, `.blind-v97-m1b-${RUN}-setup-m1.entry.ts`);
+const SM_M1_OUT = path.join(__dirname, `.blind-v97-m1b-${RUN}-setup-m1.bundle.cjs`);
+BUILT.push(SM_M1_ENTRY, SM_M1_OUT);
+fs.writeFileSync(
+  SM_M1_ENTRY,
+  `export * as firstRun from "../src/vscode/firstRun";
+export * as setup from "../src/vscode/setupModels";
+export { __state } from "vscode";
+`,
+);
+const SM_M1_P = esbuild
+  .build({
+    entryPoints: [SM_M1_ENTRY],
+    bundle: true,
+    outfile: SM_M1_OUT,
+    format: "cjs",
+    platform: "node",
+    logLevel: "silent",
+    alias: { vscode: STUB },
+    plugins: [
+      {
+        name: "blind-v97-m1b-installer-off",
+        setup(b) {
+          b.onLoad({ filter: /src[\\/]core[\\/]recommend\.ts$/ }, (args) => {
+            const src = fs.readFileSync(args.path, "utf8").replace(
+              /(export\s+const\s+MANAGED_INSTALLER_BUILT\b[^=]*=\s*)(true|false)\b/,
+              (_m, head) => {
+                SM_M1_HITS.n += 1;
+                return `${head}false`;
+              },
+            );
+            return { contents: src, loader: "ts" };
+          });
+        },
+      },
+    ],
+  })
+  .then(() => ({ outfile: SM_M1_OUT }))
+  .catch((err) => ({ error: String(err && err.message ? err.message : err) }));
 
 let ACT;
 try {
@@ -977,11 +1022,20 @@ test("B1: \"Why are some models missing?\" opens a markdown tab that lists every
 // B2/B5: a managed option opens its guide; no set-up pick in M1
 // ===========================================================================
 
+// B5 is an M1-only rule: "managed rows go straight to the guide in M1", i.e.
+// while MANAGED_INSTALLER_BUILT is false. M2c flips the flag to true (goal.md
+// M2), so this row now runs against a variant bundle that forces it false;
+// every assertion is unchanged. The flag-true behaviour on linux-x64 is pinned
+// by test/blind-v97-m2c-managed.test.cjs (F3 rows). Revised 2026-12-19,
+// awaiting ratification as S43.
 test("B2/B5 RTX 5080: every managed option opens an untitled markdown tab equal to renderGuide, with no \"Set it up for me\" step", async () => {
+  const SM_M1 = await SM_M1_P;
+  assert.ok(SM_M1.outfile, `B6: src/vscode/setupModels.ts must bundle with MANAGED_INSTALLER_BUILT forced false. Build error: ${SM_M1.error}`);
+  assert.equal(SM_M1_HITS.n, 1, "RIG (S43): recommend.ts declares `export const MANAGED_INSTALLER_BUILT = true|false` once; the variant forces it false");
   const { m, rec } = await expected("linux5080");
   for (const option of rec.options) {
     assert.notEqual(option.row.runtime, "ollama", "RIG: every 5080 option is a managed row");
-    const world = newHost();
+    const world = newHost(SM_M1);
     const { st, mc, out, rec: r } = await runSurface(world, { machineName: "linux5080", picks: [option.label] });
     assert.ok(
       !st.quickPicks.some(isSetupChoice),

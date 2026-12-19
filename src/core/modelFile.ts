@@ -54,6 +54,68 @@ function abortError(): Error {
   return err;
 }
 
+export interface WriteBodyOptions {
+  signal?: AbortSignal;
+  /** Open the file for append instead of truncating it (a resumed download). */
+  append?: boolean;
+  /** Each chunk, after it is handed to the file and before the next read. */
+  onChunk?: (chunk: Uint8Array) => void;
+}
+
+/**
+ * Streams a response body into a file with backpressure, and resolves once the file is
+ * closed. Rejects on abort (an AbortError), on a body read failure and on a write failure;
+ * the file is left as it is, so the caller decides whether a partial file is garbage
+ * (`downloadFile`) or a resume point (the model store).
+ */
+export async function writeBody(body: ReadableStream<Uint8Array>, file: string, opts: WriteBodyOptions = {}): Promise<void> {
+  const out = createWriteStream(file, { flags: opts.append ? "a" : "w" });
+  // A stream that fails to open never drains, so every wait below races the stream's own end:
+  // the phase 3 review hung a download into a missing directory forever this way.
+  let streamError: Error | undefined;
+  const closed = new Promise<void>((resolve, reject) => {
+    out.on("finish", resolve);
+    out.on("error", (err) => {
+      streamError = err;
+      reject(err);
+    });
+  });
+  closed.catch(() => undefined);
+  const failed = closed.then(
+    () => undefined,
+    (err) => {
+      throw err;
+    },
+  );
+  try {
+    const reader = body.getReader();
+    for (;;) {
+      if (opts.signal?.aborted) {
+        throw abortError();
+      }
+      if (streamError !== undefined) {
+        throw streamError;
+      }
+      const { done, value } = await Promise.race([reader.read(), failed.then(() => ({ done: true, value: undefined }))]);
+      if (done || value === undefined) {
+        if (streamError !== undefined) {
+          throw streamError;
+        }
+        break;
+      }
+      if (!out.write(value)) {
+        await Promise.race([new Promise<void>((resolve) => out.once("drain", resolve)), failed]);
+      }
+      opts.onChunk?.(value);
+    }
+    out.end();
+    await closed;
+  } catch (err) {
+    out.destroy();
+    throw err;
+  }
+}
+
 export async function downloadFile(url: string, dest: string, opts: DownloadOptions = {}): Promise<void> {
   const part = `${dest}.part`;
   const fetchImpl = opts.fetchImpl ?? fetch;
@@ -80,54 +142,19 @@ export async function downloadFile(url: string, dest: string, opts: DownloadOpti
   const hash = createHash("sha256");
   let received = 0;
   await mkdir(dirname(part), { recursive: true }).catch(() => undefined);
-  const out = createWriteStream(part);
-  // A stream that fails to open never drains, so every wait below races the stream's own end:
-  // the phase 3 review hung a download into a missing directory forever this way.
-  let streamError: Error | undefined;
-  const closed = new Promise<void>((resolve, reject) => {
-    out.on("finish", resolve);
-    out.on("error", (err) => {
-      streamError = err;
-      reject(err);
-    });
-  });
-  closed.catch(() => undefined);
-  const failed = closed.then(
-    () => undefined,
-    (err) => {
-      throw err;
-    },
-  );
   try {
-    const reader = res.body.getReader();
-    for (;;) {
-      if (opts.signal?.aborted) {
-        throw abortError();
-      }
-      if (streamError !== undefined) {
-        throw streamError;
-      }
-      const { done, value } = await Promise.race([reader.read(), failed.then(() => ({ done: true, value: undefined }))]);
-      if (done || value === undefined) {
-        if (streamError !== undefined) {
-          throw streamError;
-        }
-        break;
-      }
-      received += value.byteLength;
-      hash.update(value);
-      if (!out.write(value)) {
-        await Promise.race([new Promise<void>((resolve) => out.once("drain", resolve)), failed]);
-      }
-      opts.onProgress?.(total !== undefined && total > 0 ? Math.min(1, received / total) : undefined, received);
-    }
-    out.end();
-    await closed;
+    await writeBody(res.body, part, {
+      signal: opts.signal,
+      onChunk: (value) => {
+        received += value.byteLength;
+        hash.update(value);
+        opts.onProgress?.(total !== undefined && total > 0 ? Math.min(1, received / total) : undefined, received);
+      },
+    });
     if (opts.sha256 !== undefined && hash.digest("hex") !== opts.sha256.toLowerCase()) {
       throw new Error(`download of ${url} failed its sha256 check`);
     }
   } catch (err) {
-    out.destroy();
     await cleanup();
     if (opts.signal?.aborted) {
       throw abortError();

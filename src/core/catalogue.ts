@@ -113,8 +113,14 @@ export interface CatalogueRow {
   fim?: FimVariant;
   /** Peak total VRAM of the no-FIM launch, desktop running, MiB. */
   peakMiB?: number;
-  /** M2 measurement (`-ngl 0`); absent until then. */
+  /** M2 measurement (`-ngl 0`); absent until then. Twice it is the floor a live
+   *  setup must clear (goal Invariant 5c, `verify.ts` `tokSFloor`). */
   cpuOnlyTokS?: number;
+  /** The residency floor (goal Invariant 5b): the MiB the gen server's pid must hold
+   *  in `nvidia-smi --query-compute-apps`, = the gen model plus draft artifact sizes
+   *  x 0.9. llama-server rows only: Basalt keeps experts in RAM, so its weights
+   *  overstate what it holds on the GPU; M3 sets its floor from its live J1. */
+  weightMiB?: number;
   /** Sum of every artifact, or the ollama tag's size. `downloadBytesFor` gives
    *  one platform's figure. */
   downloadBytes: number;
@@ -315,6 +321,12 @@ const BAND_16GB_MIN = 15000;
 const BAND_24GB_MIN = 22000;
 const BAND_32GB_MIN = 30000;
 
+// The residency floor of a managed row: its weights' MiB x 0.9 (m2-surface.md, verify).
+// 0.9 leaves room for a launch that keeps a few experts on the CPU (`-ncmoe 2`).
+function weightMiB(...weights: Artifact[]): number {
+  return Math.floor((sum(weights) / 1_048_576) * 0.9);
+}
+
 function sum(artifacts: readonly Artifact[]): number {
   return artifacts.reduce((s, a) => s + a.sizeBytes, 0);
 }
@@ -395,6 +407,9 @@ export const CATALOGUE: readonly CatalogueRow[] = [
       minDiskGB: 16,
     },
     artifacts: GEMMA_ARTIFACTS,
+    weightMiB: weightMiB(GEMMA4_26B_IQ4XS, GEMMA4_26B_MTP),
+    // CPU-only (`-ngl 0`), max of 3 on a Ryzen 9 9950X3D (session-v97/live/m2-cpuonly/README.md).
+    cpuOnlyTokS: 21.0,
     launch: llamaGen("gemma4-26b", GEMMA4_26B_IQ4XS, GEMMA4_26B_MTP, 16384, ["--spec-type", "draft-mtp", "--spec-draft-n-max", "5"]),
     ctx: 16384,
     measured: { tokS: 375, source: SPIKES, date: DATE },
@@ -431,6 +446,9 @@ export const CATALOGUE: readonly CatalogueRow[] = [
       minDiskGB: 16,
     },
     artifacts: QWEN38_ARTIFACTS,
+    weightMiB: weightMiB(QWEN38_27B_Q3KXL, QWEN38_27B_DFLASH2),
+    // CPU-only (`-ngl 0`), max of 3 on a Ryzen 9 9950X3D (session-v97/live/m2-cpuonly/README.md).
+    cpuOnlyTokS: 9.3,
     launch: llamaGen("qwen38-27b", QWEN38_27B_Q3KXL, QWEN38_27B_DFLASH2, 16384, ["--spec-type", "draft-dflash2", "--spec-draft-n-max", "15"]),
     ctx: 16384,
     // The same S2 bench as its 223 with-FIM figure, so the pair compares like
@@ -470,6 +488,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
       minDiskGB: 20,
     },
     artifacts: QWEN38_24GB_ARTIFACTS,
+    weightMiB: weightMiB(QWEN38_27B_Q4KXL, QWEN38_27B_DFLASH2),
     launch: llamaGen("qwen38-27b", QWEN38_27B_Q4KXL, QWEN38_27B_DFLASH2, 16384, ["--spec-type", "draft-dflash2", "--spec-draft-n-max", "15"]),
     ctx: 16384,
     // research §1: FIM fits, ESTIMATE about 21.4 of 23.5 GiB.
@@ -502,6 +521,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
       minDiskGB: 16,
     },
     artifacts: GEMMA_ARTIFACTS,
+    weightMiB: weightMiB(GEMMA4_26B_IQ4XS, GEMMA4_26B_MTP),
     launch: llamaGen("gemma4-26b", GEMMA4_26B_IQ4XS, GEMMA4_26B_MTP, 16384, ["--spec-type", "draft-mtp", "--spec-draft-n-max", "5"]),
     ctx: 16384,
     fim: {
@@ -528,6 +548,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
       minDiskGB: 26,
     },
     artifacts: QWEN38_32GB_ARTIFACTS,
+    weightMiB: weightMiB(QWEN38_27B_Q6K, QWEN38_27B_DFLASH2_Q8),
     launch: llamaGen("qwen38-27b", QWEN38_27B_Q6K, QWEN38_27B_DFLASH2_Q8, 16384, ["--spec-type", "draft-dflash2", "--spec-draft-n-max", "15"]),
     ctx: 16384,
     fim: {
@@ -590,6 +611,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
       minDiskGB: 9,
     },
     artifacts: GEMMA12_12GB_ARTIFACTS,
+    weightMiB: weightMiB(GEMMA4_12B_Q4KXL, GEMMA4_12B_MTP),
     launch: llamaGen("gemma4-12b", GEMMA4_12B_Q4KXL, GEMMA4_12B_MTP, 16384, ["--spec-type", "draft-mtp", "--spec-draft-n-max", "5"]),
     ctx: 16384,
     // research §1: FIM fits, ESTIMATE about 10.5 GB.
@@ -618,6 +640,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
       minDiskGB: 8,
     },
     artifacts: GEMMA12_8GB_ARTIFACTS,
+    weightMiB: weightMiB(GEMMA4_12B_Q3KXL, GEMMA4_12B_MTP),
     launch: llamaGen("gemma4-12b", GEMMA4_12B_Q3KXL, GEMMA4_12B_MTP, 8192, ["--spec-type", "draft-mtp", "--spec-draft-n-max", "5"]),
     ctx: 8192,
     downloadBytes: sum(GEMMA12_8GB_ARTIFACTS),
@@ -730,6 +753,12 @@ export const FIM_ROW: {
   ollamaTag: string;
   registryBlobUrl: string;
   launch: string[];
+  /** The FIM model's file name in a guide's models folder (session-v97 C3). */
+  file: string;
+  /** The FIM model as a pinned store artifact: the registry blob, by digest. The
+   *  registry redirects to a signed R2 URL (research/pins/registry-fim-blob.md);
+   *  the store re-requests this URL on every resume. */
+  artifact: Artifact;
 } = {
   id: "qwen2.5-coder-1.5b-base-q4km",
   sha256: "6a77366395772462c84f0c4d226ac404674327cbe78c01e4391cc7e0c698851e",
@@ -742,7 +771,20 @@ export const FIM_ROW: {
     "-m", "sha256-6a77366395772462c84f0c4d226ac404674327cbe78c01e4391cc7e0c698851e",
     "--alias", "fim", "-c", "4096", "-np", "1", "-ngl", "999", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
   ],
+  file: "qwen2.5-coder-1.5b-base-q4_k_m.gguf",
+  artifact: {
+    url: "https://registry.ollama.ai/v2/library/qwen2.5-coder/blobs/sha256:6a77366395772462c84f0c4d226ac404674327cbe78c01e4391cc7e0c698851e",
+    commit: "sha256:6a77366395772462c84f0c4d226ac404674327cbe78c01e4391cc7e0c698851e",
+    sizeBytes: 986_048_512,
+    sha256: "6a77366395772462c84f0c4d226ac404674327cbe78c01e4391cc7e0c698851e",
+    file: "qwen2.5-coder-1.5b-base-q4_k_m.gguf",
+  },
 };
+
+/** The llama.cpp runtime archives one platform downloads (binary first, then cudart). */
+export function llamaRuntimeArtifacts(platform: string): Artifact[] {
+  return LLAMA_RUNTIME.filter((a) => a.platform === platform);
+}
 
 /** Where the llama.cpp runtime artifacts' pins came from, and per-platform facts
  *  a guide needs. b13435 is the build every llama-server number was measured on

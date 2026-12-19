@@ -18,6 +18,8 @@ import { attachRunStart, attachedCandidateIndex, declarationHeadLine, hasDocumen
 import { TierSelection, applyTier } from "../core/tiers";
 import { CATALOGUE } from "../core/catalogue";
 import { afterTransition } from "./setupTransition";
+import { managedFnGenTarget, waitManagedReady } from "./managedRuntime";
+import { MANAGED_NOT_READY } from "../core/managedRoute";
 import {
   CloudFnGenConfig,
   LOCAL_OPENAI_LOOPBACK_RULE,
@@ -1433,6 +1435,31 @@ export async function buildFnGenService(
   // so a leftover `column80.apiBase` naming another box never hijacks it.
   const localOpenAi = readLocalOpenAiConfig();
   if (localOpenAi) {
+    // A managed setup (session-v97 M2c, F6): while its record exists the
+    // supervisor's generation server is the endpoint and `localApiBase` is not
+    // read. A loading or stopped server closes the gate; the `ready` that
+    // follows rebuilds through `refreshTier`.
+    const managed = managedFnGenTarget();
+    if (managed !== undefined) {
+      if (managed.route.state !== "ready") {
+        output.appendLine("[carve] tier=local-openai managed=loading fnGen=disabled reason=not-ready");
+        const config: FnGenConfig = { ...readFnGenConfig() };
+        delete config.numGpu;
+        const message = `Function generation is not ready: ${MANAGED_NOT_READY}. Try again in a moment, or run "Column 80: Set Up Models" if it stopped.`;
+        return {
+          service: inertFnGenService(config, message, log),
+          tier: { id: "local-openai", fnGenEnabled: false, provisional: false, message },
+          config,
+        };
+      }
+      return buildLocalOpenAiFnGenService(
+        { baseUrl: managed.route.fnGenApiBase },
+        output,
+        log,
+        claudeCode?.listLocalModels,
+        { ...(managed.ctx !== undefined ? { numCtx: managed.ctx } : {}) },
+      );
+    }
     return buildLocalOpenAiFnGenService(localOpenAi, output, log, claudeCode?.listLocalModels);
   }
   // A remote Ollama is the third off-table backend, and it is checked AFTER the
@@ -1573,12 +1600,18 @@ async function buildLocalOpenAiFnGenService(
   output: vscode.OutputChannel,
   log: (line: string) => void,
   listLocalModelsFn: typeof listOpenAiModels = listOpenAiModels,
+  /** Set for a managed server (M2c): it serves the one model it was launched
+   *  with, so its id is always adopted, and the row's `-c` is the window (G10). */
+  managed?: { numCtx?: number },
 ): Promise<{ service: FnGenService; tier: TierSelection; config: FnGenConfig; recheck?: true }> {
   const carveLog = (line: string): void => output.appendLine(line);
   const baseUrl = localOpenAi.baseUrl;
   const baseConfig = readFnGenConfig();
-  const explicit = readTierConfig().explicitFnGenModel;
+  const explicit = managed === undefined && readTierConfig().explicitFnGenModel;
   const config: FnGenConfig = { ...baseConfig, apiBase: baseUrl };
+  if (managed?.numCtx !== undefined) {
+    config.numCtx = managed.numCtx;
+  }
   // numGpu is an Ollama carve; the server owns its own offload. numCtx STAYS:
   // a local server has a real window, and the service arbitrates against it.
   delete config.numGpu;
@@ -5973,6 +6006,12 @@ export function registerFnGen(
   // rebuild rejected) is treated exactly like disabled: closed. Honesty,
   // never optimism - the same rule computeTier applies to a failed probe.
   const tierGate = async (): Promise<{ allowed: boolean; reason?: string }> => {
+    // A managed model still loading: wait for it, bounded (M2c F6). Its `ready`
+    // starts a rebuild before this resumes, so `tierReady` below is that build.
+    // Only while fn-gen is on local-openai: a record routes nothing else (F16).
+    if (readLocalOpenAiConfig() !== undefined) {
+      await waitManagedReady();
+    }
     await tierReady;
     if (tier === undefined) {
       return { allowed: false, reason: "tier-unresolved" };

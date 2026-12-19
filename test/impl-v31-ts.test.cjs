@@ -1142,9 +1142,8 @@ test("freeze: blankTestModule is byte-identical to the 1.3.0 implementation, adv
 test("freeze: the Go leg is byte-identical with all three TypeScript LiteralProfile fields removed from the shared scanner", () => {
   const dir = path.join(scratch, "nots");
   fs.mkdirSync(dir, { recursive: true });
-  for (const f of fs.readdirSync(path.join(REPO, "src", "core"))) {
-    fs.copyFileSync(path.join(REPO, "src", "core", f), path.join(dir, f));
-  }
+  // Recursive: src/core has subdirectories since session-v97 (supervisor/).
+  fs.cpSync(path.join(REPO, "src", "core"), dir, { recursive: true });
   // Undo exactly what phase 3 added to the shared scanner: single-quote strings,
   // the template-literal delimiter and the regex literal. If Go reads one byte
   // differently with them gone, the generalisation was not inert for Go.

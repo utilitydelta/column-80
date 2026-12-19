@@ -838,9 +838,10 @@ test("CLEAN [src/vscode]: every channel tag a comment names is a tag some non-co
   // the bound 20 became 21; session-v65 added `[dictate]`, so 21 became 22: the
   // scan keeps the same one slot of slack it was written with, and a loosened
   // regex still trips it. Session-v97 added `[setup]` (the Set Up Models
-  // decision surface, goal Invariant 8), so 22 became 23.
+  // decision surface, goal Invariant 8), so 22 became 23. Session-v97 M2a added
+  // `[runtime]` and `[store]` (the managed runtime's evidence, Invariant 8), so 23 became 25.
   assert.ok(
-    emitted.size < 23,
+    emitted.size < 25,
     `precondition: the emitter scan must stay tight or the row cannot fail, got ${JSON.stringify([...emitted].sort())}`,
   );
 

@@ -1,12 +1,52 @@
 import * as esbuild from "esbuild";
+import { readFileSync } from "node:fs";
 
 const watch = process.argv.includes("--watch");
+// `vscode:prepublish` (the packaged build) passes --release: the supervisor
+// bundle then ignores every COLUMN80_SUPERVISOR_TEST_* variable (m2-surface E6).
+const release = process.argv.includes("--release");
 
 const options = {
   entryPoints: ["src/vscode/extension.ts"],
   bundle: true,
   outfile: "dist/extension.js",
   external: ["vscode"],
+  format: "cjs",
+  platform: "node",
+  target: "node18",
+  sourcemap: true,
+  minify: !watch,
+  // The window side of the supervisor reads it too (rendezvous.ts): the
+  // window and the supervisor it starts must agree on test hooks.
+  define: { __RELEASE__: JSON.stringify(release) },
+};
+
+// session-v97 M2b: the per-user model-server supervisor, a detached process a
+// window starts with VS Code's own runtime (`process.execPath` +
+// ELECTRON_RUN_AS_NODE=1). Core only: it never sees `vscode`. Its `hello`
+// carries the extension version it was built from.
+const supervisor = {
+  entryPoints: ["src/core/supervisor/main.ts"],
+  bundle: true,
+  outfile: "dist/supervisor.js",
+  format: "cjs",
+  platform: "node",
+  target: "node18",
+  sourcemap: true,
+  minify: !watch,
+  define: {
+    __COLUMN80_VERSION__: JSON.stringify(JSON.parse(readFileSync("package.json", "utf8")).version),
+    __RELEASE__: JSON.stringify(release),
+  },
+};
+
+// session-v97 M2c: `vscode:uninstall` runs this with plain node once the
+// extension is removed. Core only, no `vscode`: it drops this editor's store
+// registration and collects garbage.
+const uninstall = {
+  entryPoints: ["src/core/uninstall.ts"],
+  bundle: true,
+  outfile: "dist/uninstall.js",
   format: "cjs",
   platform: "node",
   target: "node18",
@@ -83,11 +123,13 @@ const productSurface = {
 if (watch) {
   // Both bundles, or the integration tier grades a frozen copy of src/ for as
   // long as the watch runs.
-  const ctxs = await Promise.all([options, productSurface].map((o) => esbuild.context(o)));
+  const ctxs = await Promise.all([options, supervisor, uninstall, productSurface].map((o) => esbuild.context(o)));
   await Promise.all(ctxs.map((c) => c.watch()));
   console.log("watching...");
 } else {
   await esbuild.build(options);
+  await esbuild.build(supervisor);
+  await esbuild.build(uninstall);
   await esbuild.build(productSurface);
   console.log("build complete");
 }

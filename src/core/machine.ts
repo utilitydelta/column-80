@@ -6,10 +6,9 @@
 // A failing source leaves its field absent. The old probe stays for the old flow.
 // Contract: session-v97/m1-surface.md §1, docs/architecture/hardware-tiers.md.
 
-import * as fs from "fs";
 import * as os from "os";
-import * as path from "path";
 import { DEFAULT_PROBE_TIMEOUT_MS, probeCommandRunner } from "./hardware";
+import { defaultStoreDir, statfsFreeBytes } from "./store";
 import type { ProbeCommandFn } from "./hardware";
 
 export interface GpuInfo {
@@ -130,46 +129,10 @@ export function platformKey(m: Pick<Machine, "platform" | "arch" | "unifiedMemor
   return `${m.platform}-${m.arch}`;
 }
 
-/** Where the content-addressed store lives (goal M2): `COLUMN80_STORE_DIR`, else
- *  the per-user data dir for this OS. Pure over its inputs. */
-export function defaultStoreDir(
-  platform: string,
-  env: Record<string, string | undefined>,
-  home: string,
-): string {
-  const override = env.COLUMN80_STORE_DIR;
-  if (override !== undefined && override !== "") {
-    return override;
-  }
-  if (platform === "win32") {
-    const base = env.LOCALAPPDATA && env.LOCALAPPDATA !== "" ? env.LOCALAPPDATA : path.win32.join(home, "AppData", "Local");
-    return path.win32.join(base, "column80", "store");
-  }
-  if (platform === "darwin") {
-    return path.posix.join(home, "Library", "Application Support", "column80", "store");
-  }
-  const xdg = env.XDG_DATA_HOME && env.XDG_DATA_HOME !== "" ? env.XDG_DATA_HOME : path.posix.join(home, ".local", "share");
-  return path.posix.join(xdg, "column80", "store");
-}
-
-/** statfs at the nearest existing ancestor: the store dir usually does not exist
- *  before the first download, and the filesystem it will land on is the one that
- *  matters. */
-async function statfsFreeBytes(dir: string): Promise<number> {
-  let current = path.resolve(dir);
-  for (;;) {
-    try {
-      const s = await fs.promises.statfs(current);
-      return Number(s.bavail) * Number(s.bsize);
-    } catch (err) {
-      const parent = path.dirname(current);
-      if (parent === current) {
-        throw err;
-      }
-      current = parent;
-    }
-  }
-}
+// The store dir and the free-disk read live in store.ts (D3: one implementation).
+// Re-exported, so M1 callers that pass (platform, env, home) keep working: the
+// store's `defaultStoreDir` accepts either argument order.
+export { defaultStoreDir } from "./store";
 
 export interface ProbeMachineOptions {
   /** nvidia-smi and sysctl go through it. Default: the real spawn with a kill

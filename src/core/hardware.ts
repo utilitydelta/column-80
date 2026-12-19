@@ -145,10 +145,12 @@ export async function ollamaInstalled(run: ProbeCommandFn): Promise<boolean> {
  *  outlives timeoutMs, in which case it is SIGKILLed - a hung driver query
  *  must never wedge the caller. Exported so the kill behavior is unit-
  *  testable against a real hanging process. */
-export function probeCommandRunner(timeoutMs: number): ProbeCommandFn {
+export function probeCommandRunner(timeoutMs: number, env?: NodeJS.ProcessEnv): ProbeCommandFn {
   return (command, args) =>
     new Promise((resolve, reject) => {
-      const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"] });
+      // `env` for a binary that needs its own library path (llama-server's
+      // `--list-devices` beside its cudart); absent inherits, as before.
+      const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"], ...(env ? { env } : {}) });
       let stdout = "";
       let settled = false;
       const timer = setTimeout(() => {

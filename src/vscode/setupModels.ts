@@ -12,7 +12,38 @@ import {
   probeMachine,
   shortGpuName,
 } from "../core/machine";
-import { MANAGED_INSTALLER_BUILT, Option, Recommendation, firstFailingGate, recommend } from "../core/recommend";
+import { MANAGED_AUTOMATION, MANAGED_INSTALLER_BUILT, Option, Recommendation, firstFailingGate, optionFor, recommend } from "../core/recommend";
+import {
+  DiskSpaceError,
+  LockHeldError,
+  collectGarbage,
+  deleteJournal,
+  setupLockPath,
+  withFileLock,
+  writeJournal,
+  downloadArtifact,
+  editorIdFor,
+  freeBytes,
+  installFim,
+  installRuntime,
+  readRegistrations,
+  register,
+  unregister,
+} from "../core/store";
+import type { DownloadProgress, RuntimePaths } from "../core/store";
+import { verifySetup } from "../core/verify";
+import type { VerifyResult } from "../core/verify";
+import { runtimeEnv } from "../core/launch";
+import { connectExisting, connectOrSpawn } from "../core/supervisor/supervisorClient";
+import type { ConnectOptions, SupervisorSession } from "../core/supervisor/supervisorClient";
+import type { ReadyEvent } from "../core/supervisor/protocol";
+import { FIM_ROW } from "../core/catalogue";
+import type { Artifact } from "../core/catalogue";
+import type { ManagedRecord } from "../core/managedRoute";
+import { confirmText, diskNeed, diskTooSmall, doneText, gb, planManagedSetup } from "../core/managedPlan";
+import type { ManagedPlan } from "../core/managedPlan";
+import { managedRuntime, readManagedRecord, recoverJournalLocked, writeManagedRecord } from "./managedRuntime";
+import type { ManagedState } from "./managedRuntime";
 import { renderGuide } from "../core/setupGuide";
 import { isLocalOpenAiBase } from "../core/config";
 import { escapeBreaks } from "../core/errorBound";
@@ -52,7 +83,33 @@ export interface SetupModelsDeps {
   ollamaCheck?: ProbeCommandFn;
   fnGenModelChanged?: () => void;
   /** "Use Ollama (the tier picker)". Default `runFirstRunFlow`. */
-  runTierFlow?: () => Promise<TierFlowOutcome | void>;
+  /** Receives `beforeTierWrites`, which it must call after a tier is picked and
+   *  before its own writes (F12). */
+  runTierFlow?: (opts: { beforeTierWrites?: () => Promise<void> }) => Promise<TierFlowOutcome | void>;
+  /** The managed llama-server flow's effects (session-v97 M2c, F3). Each
+   *  absent field is the real module. */
+  managed?: Partial<ManagedDeps>;
+}
+
+/** F3: every effect of "Set it up for me" on a managed option. */
+export interface ManagedDeps {
+  installRuntime: typeof installRuntime;
+  downloadArtifact: typeof downloadArtifact;
+  installFim: typeof installFim;
+  register: typeof register;
+  unregister: typeof unregister;
+  collectGarbage: typeof collectGarbage;
+  freeBytes: typeof freeBytes;
+  /** F10: M2b's `connectOrSpawn`. */
+  connectSupervisor: (opts: ConnectOptions) => Promise<SupervisorSession>;
+  /** A running supervisor only, never a spawn (`connectExisting`): a journal
+   *  rollback's connection (Invariant 3). */
+  connectExisting?: (opts: ConnectOptions) => Promise<SupervisorSession>;
+  verifySetup: typeof verifySetup;
+  readRegistrations: typeof readRegistrations;
+  platformKey?: string;
+  storeDir?: string;
+  editorId?: string;
 }
 
 
@@ -70,6 +127,18 @@ const SET_IT_UP_FOR_ME = "Set it up for me";
 const SHOW_ME_THE_STEPS = "Show me the steps";
 const OFFER_ITEM_LABEL = "$(rocket) Set up the fastest models for this machine";
 const DRIVER_SECTION = "Needs a newer NVIDIA driver";
+// F7: a managed setup's own items, after the options.
+const MANAGED_SECTION = "Model server";
+const STOP_SERVER = "Stop the model server";
+const START_SERVER = "Start the model server";
+const REMOVE_MODELS = "Remove downloaded models";
+const REDETECT = "Re-detect hardware";
+const DOWNLOAD_AND_SET_UP = "Download and set up";
+const KEEP_IT = "Keep it";
+const STEP_DOWN = "Step down";
+const ALREADY_RUNNING = "A setup is already running.";
+const OTHER_WINDOW = "A setup is already running in another Column 80 window.";
+const REMOVE_WHILE_SETUP = "A setup is running; try again when it finishes.";
 
 // `QuickPickItemKind.Separator` is -1 in VS Code; the literal covers a host
 // (or a stub) that does not export the enum.
@@ -86,7 +155,11 @@ type Action =
   | { kind: "connect" }
   | { kind: "use-ollama" }
   | { kind: "autocomplete"; next: "on" | "off" }
-  | { kind: "why-missing" };
+  | { kind: "why-missing" }
+  | { kind: "stop-server" }
+  | { kind: "start-server" }
+  | { kind: "remove-models" }
+  | { kind: "redetect" };
 
 interface Surface {
   machine: Machine;
@@ -184,7 +257,10 @@ function onOllama(provider: string): boolean {
 /** The catalogue row the configuration runs now (B6): an Ollama row whose tag
  *  is `column80.fnGenModel` while fn-gen is on Ollama. A connected or managed
  *  server (`local-openai`) matches no row in M1, and nor does a cloud provider. */
-function currentRowId(rows: readonly CatalogueRow[]): string | undefined {
+function currentRowId(rows: readonly CatalogueRow[], record?: ManagedRecord): string | undefined {
+  if (record !== undefined) {
+    return rows.some((r) => r.id === record.rowId) ? record.rowId : undefined;
+  }
   if (!onOllama(providerSetting())) {
     return undefined;
   }
@@ -194,6 +270,33 @@ function currentRowId(rows: readonly CatalogueRow[]): string | undefined {
 
 function fimOn(): boolean {
   return readConfig().fimMode !== "off";
+}
+
+/** Where this editor's managed record lives (F13): the injected store and
+ *  editor id, else the defaults the flow uses. */
+function recordWhere(context: vscode.ExtensionContext, deps: SetupModelsDeps): { storeDir: string; editorId: string } {
+  return {
+    storeDir: deps.managed?.storeDir ?? defaultStoreDir(process.platform, process.env, os.homedir()),
+    editorId: deps.managed?.editorId ?? editorIdFor(context.extensionPath ?? __dirname),
+  };
+}
+
+/** The managed setup this editor recorded, as the store says it (F13). */
+function managedRecord(context: vscode.ExtensionContext, deps: SetupModelsDeps): ManagedRecord | undefined {
+  const w = recordWhere(context, deps);
+  return readManagedRecord(context, w.storeDir, w.editorId);
+}
+
+/** Writes (or clears) the record in the store and globalState; this window's
+ *  own write, so no sync reacts to it. */
+async function saveManagedRecord(
+  context: vscode.ExtensionContext,
+  deps: SetupModelsDeps,
+  record: ManagedRecord | undefined,
+  output: vscode.OutputChannel,
+): Promise<void> {
+  const w = recordWhere(context, deps);
+  await writeManagedRecord(context, w.storeDir, w.editorId, record, (l) => output.appendLine(l));
 }
 
 /** The production probe reads `vscode.env.remoteName`, so a remote window says
@@ -268,7 +371,12 @@ function optionDetail(option: Option, machine: Machine): string {
 /** The QuickPick items and the action behind each label. Labels are unique, so
  *  a pick is resolved by its label: a host that hands back a copy of the item
  *  still lands on the right action. */
-function buildItems(surface: Surface, rows: readonly CatalogueRow[]): { items: vscode.QuickPickItem[]; actions: Map<string, Action> } {
+function buildItems(
+  surface: Surface,
+  rows: readonly CatalogueRow[],
+  record?: ManagedRecord,
+  serverState: ManagedState = "none",
+): { items: vscode.QuickPickItem[]; actions: Map<string, Action> } {
   const { machine, recommendation } = surface;
   const items: vscode.QuickPickItem[] = [];
   const actions = new Map<string, Action>();
@@ -285,12 +393,14 @@ function buildItems(surface: Surface, rows: readonly CatalogueRow[]): { items: v
     items.push({ label: recommendation.remote, kind: SEPARATOR });
   }
 
-  const current = currentRowId(rows);
+  const current = currentRowId(rows, record);
   const fim = fimOn();
   recommendation.options.forEach((option, i) => {
-    // A row with a j2 pair is current only on the half that matches autocomplete.
+    // A row with a j2 pair is current only on the half that matches autocomplete
+    // (the record's, for a managed setup).
     const paired = recommendation.options.filter((o) => o.row.id === option.row.id).length > 1;
-    const isCurrent = option.row.id === current && (!paired || option.autocomplete === fim);
+    const wantFim = record !== undefined ? record.autocomplete : fim;
+    const isCurrent = option.row.id === current && (!paired || option.autocomplete === wantFim);
     const label = isCurrent ? `${option.label} (current)` : option.label;
     add(
       {
@@ -301,6 +411,18 @@ function buildItems(surface: Surface, rows: readonly CatalogueRow[]): { items: v
       { kind: "option", option },
     );
   });
+
+  // F7: a managed setup's server and downloads, right after the options.
+  if (record !== undefined) {
+    items.push({ label: MANAGED_SECTION, kind: SEPARATOR });
+    const state = serverState;
+    add({ label: STOP_SERVER, detail: "Stop the model server; it starts again when Column 80 next starts, or with Start." }, { kind: "stop-server" });
+    if (state !== "ready" && state !== "loading") {
+      add({ label: START_SERVER, detail: "Start the model server for the current setup." }, { kind: "start-server" });
+    }
+    add({ label: REMOVE_MODELS, detail: "Delete downloaded models to free disk." }, { kind: "remove-models" });
+    add({ label: REDETECT, detail: "Read this machine's hardware again and show the options for it." }, { kind: "redetect" });
+  }
 
   // Rows a driver update alone would admit, in recommend() order (A1), one
   // option per row.
@@ -398,7 +520,12 @@ function pullDeps(deps: SetupModelsDeps): FirstRunDeps {
  *  when it is not on disk, then fn-gen on Ollama with that model. A declined or
  *  failed pull writes nothing. Autocomplete's model, when the option runs it and
  *  it is missing, is offered after, as its own Download click. */
-async function setUpOllama(option: Option, output: vscode.OutputChannel, deps: SetupModelsDeps): Promise<void> {
+async function setUpOllama(
+  context: vscode.ExtensionContext,
+  option: Option,
+  output: vscode.OutputChannel,
+  deps: SetupModelsDeps,
+): Promise<void> {
   const row = option.row;
   const tag = row.ollamaTag;
   if (tag === undefined) {
@@ -441,6 +568,7 @@ async function setUpOllama(option: Option, output: vscode.OutputChannel, deps: S
     writes.push(["hardwareTier", "auto"]);
   }
   writes.push(["fnGenProvider", "ollama"]);
+  await clearManagedRecord(context, output, deps, `set up row=${row.id}`);
   if (await runTransition(() => writeAll(writes, output))) {
     output.appendLine(`[setup] applied row=${row.id} fnGenProvider=ollama fnGenModel=${tag} fimMode=${fimMode}`);
   }
@@ -456,6 +584,7 @@ async function setUpOllama(option: Option, output: vscode.OutputChannel, deps: S
  *  steps; a managed row goes straight to its guide until the M2 installer
  *  exists. */
 async function pickedOption(
+  context: vscode.ExtensionContext,
   option: Option,
   machine: Machine,
   output: vscode.OutputChannel,
@@ -463,9 +592,21 @@ async function pickedOption(
 ): Promise<void> {
   output.appendLine(`[setup] picked row=${option.row.id} autocomplete=${option.autocomplete ? "on" : "off"}`);
   const managed = option.row.runtime !== "ollama";
-  const automatic = option.setUp === "automatic" && (!managed || MANAGED_INSTALLER_BUILT);
+  // F3: the managed flow runs only with the installer built, on a platform in
+  // MANAGED_AUTOMATION, for a llama-server row (Basalt is M3). Everything else
+  // keeps M1's behaviour: an Ollama row asks, a managed row opens its guide.
+  const key = deps.managed?.platformKey ?? platformKey(machine);
+  const managedAutomatic =
+    managed && MANAGED_INSTALLER_BUILT && MANAGED_AUTOMATION[key] === true && option.row.runtime === "llama-server";
+  const automatic = managed ? option.setUp === "automatic" && managedAutomatic : option.setUp === "automatic";
   if (!automatic) {
-    const why = managed && !MANAGED_INSTALLER_BUILT ? "the managed installer is not built yet" : "this setup needs steps";
+    const why = !managed
+      ? "this setup needs steps"
+      : !MANAGED_INSTALLER_BUILT
+        ? "the managed installer is not built yet"
+        : option.row.runtime !== "llama-server"
+          ? `the managed ${option.row.runtime} installer is not built yet`
+          : "this setup needs steps";
     await openGuide(option, machine, output, why);
     return;
   }
@@ -485,14 +626,538 @@ async function pickedOption(
     return;
   }
   if (managed) {
-    // Unreachable while MANAGED_INSTALLER_BUILT is false; M2 replaces this arm.
-    await openGuide(option, machine, output, "the managed installer is not built yet");
+    await runManagedFlow(context, option, machine, output, deps);
     return;
   }
-  await setUpOllama(option, output, deps);
+  await setUpOllama(context, option, output, deps);
 }
 
-async function connect(output: vscode.OutputChannel, deps: SetupModelsDeps): Promise<void> {
+// ---- the managed flow (session-v97 M2c, F3-F5, F9, F10) ----------------------
+
+/** F4: never two flows at once in this window. */
+let managedFlowRunning = false;
+
+type ManagedStage = "confirm" | "register" | "download" | "install" | "ensure" | "verify" | "record";
+
+interface ResolvedManaged extends ManagedDeps {
+  connectExisting: (opts: ConnectOptions) => Promise<SupervisorSession>;
+  platformKey: string;
+  storeDir: string;
+  editorId: string;
+}
+
+function resolveManaged(context: vscode.ExtensionContext, machine: Machine, deps: SetupModelsDeps): ResolvedManaged {
+  const m = deps.managed ?? {};
+  const extensionPath = context.extensionPath ?? __dirname;
+  return {
+    installRuntime: m.installRuntime ?? installRuntime,
+    downloadArtifact: m.downloadArtifact ?? downloadArtifact,
+    installFim: m.installFim ?? installFim,
+    register: m.register ?? register,
+    unregister: m.unregister ?? unregister,
+    collectGarbage: m.collectGarbage ?? collectGarbage,
+    freeBytes: m.freeBytes ?? freeBytes,
+    connectSupervisor: m.connectSupervisor ?? connectOrSpawn,
+    connectExisting: m.connectExisting ?? connectExisting,
+    verifySetup: m.verifySetup ?? verifySetup,
+    readRegistrations: m.readRegistrations ?? readRegistrations,
+    platformKey: m.platformKey ?? platformKey(machine),
+    storeDir: m.storeDir ?? storeDir(machine),
+    editorId: m.editorId ?? editorIdFor(extensionPath),
+  };
+}
+
+/** Thrown inside the flow for a failed step whose reason is not an exception
+ *  (a VerifyResult that is not ok). */
+class StageFailure extends Error {
+  constructor(
+    readonly stage: ManagedStage,
+    readonly reason: string,
+  ) {
+    super(reason);
+  }
+}
+
+function isAbortLike(err: unknown, signal: AbortSignal): boolean {
+  return signal.aborted || (err instanceof Error && err.name === "AbortError");
+}
+
+function cancelled(signal: AbortSignal): Promise<never> {
+  return new Promise<never>((_, reject) => {
+    const fire = (): void => {
+      const e = new Error("cancelled");
+      e.name = "AbortError";
+      reject(e);
+    };
+    if (signal.aborted) {
+      fire();
+    } else {
+      signal.addEventListener("abort", fire, { once: true });
+    }
+  });
+}
+
+function mbText(bytes: number): string {
+  return String(Math.round(bytes / 1e6));
+}
+
+function etaText(sec: number | undefined): string {
+  if (sec === undefined || !Number.isFinite(sec) || sec < 0) {
+    return "";
+  }
+  return sec < 90 ? `, about ${Math.max(1, Math.round(sec))} s left` : `, about ${Math.round(sec / 60)} min left`;
+}
+
+async function openGuideWithReason(
+  option: Option,
+  machine: Machine,
+  output: vscode.OutputChannel,
+  stage: ManagedStage,
+  reason: string,
+): Promise<void> {
+  output.appendLine(`[setup] guide opened row=${option.row.id} autocomplete=${option.autocomplete ? "on" : "off"} (set up failed at ${stage})`);
+  const head = `> **Set it up for me stopped at the ${stage} step:** ${reason}\n>\n> The steps below do the same by hand.\n\n`;
+  await openMarkdown(head + renderGuide({ option, machine, storeDir: storeDir(machine), port: GUIDE_PORT }));
+}
+
+/** "Set it up for me" on a managed llama-server option. One flow per window;
+ *  a second click says so. The done message is shown after the guard is
+ *  released, so its Step down can open Set Up Models again. */
+async function runManagedFlow(
+  context: vscode.ExtensionContext,
+  option: Option,
+  machine: Machine,
+  output: vscode.OutputChannel,
+  deps: SetupModelsDeps,
+): Promise<void> {
+  if (managedFlowRunning) {
+    output.appendLine(`[setup] managed refused row=${option.row.id}: a setup is already running`);
+    void vscode.window.showInformationMessage(ALREADY_RUNNING);
+    return;
+  }
+  managedFlowRunning = true;
+  let after: (() => Promise<void>) | undefined;
+  try {
+    after = await managedFlow(context, option, machine, output, deps);
+  } finally {
+    managedFlowRunning = false;
+  }
+  await after?.();
+}
+
+async function managedFlow(
+  context: vscode.ExtensionContext,
+  option: Option,
+  machine: Machine,
+  output: vscode.OutputChannel,
+  deps: SetupModelsDeps,
+): Promise<(() => Promise<void>) | undefined> {
+  const row = option.row;
+  const autocomplete = option.autocomplete;
+  const tag = `row=${row.id} autocomplete=${autocomplete ? "on" : "off"}`;
+  if (!workspaceAllowsTransition(output, `managed set up ${tag}`)) {
+    return undefined;
+  }
+  const md = resolveManaged(context, machine, deps);
+  const log = (line: string): void => output.appendLine(line);
+  const started = Date.now();
+
+  // (1) What is missing, the disk, the confirm.
+  const plan = await planManagedSetup(md.storeDir, row, autocomplete, md.platformKey);
+  const free = await md.freeBytes(md.storeDir);
+  output.appendLine(
+    `[setup] managed confirm ${tag} download=${plan.downloadBytes} bytes (${gb(plan.downloadBytes)} GB, ${plan.missing.length} of ${plan.objects.length} object(s))` +
+      ` free=${free === undefined ? "unknown" : `${free} bytes`} store=${md.storeDir}`,
+  );
+  if (diskTooSmall(free, plan.downloadBytes)) {
+    const err = new DiskSpaceError(md.storeDir, free as number, diskNeed(plan.downloadBytes));
+    output.appendLine(`[setup] managed refused at confirm ${tag}: ${err.message}`);
+    void vscode.window.showWarningMessage(`Column 80: ${err.message}`);
+    return undefined;
+  }
+  const choice = await vscode.window.showInformationMessage(confirmText(row, plan, free), { modal: true }, DOWNLOAD_AND_SET_UP);
+  if (choice !== DOWNLOAD_AND_SET_UP) {
+    output.appendLine(`[setup] managed cancelled at confirm ${tag}; nothing downloaded or changed`);
+    return undefined;
+  }
+
+  // (2) F14: one setup at a time per store, from here to the record write or
+  // the end of the rollback. A holder in another window refuses this one.
+  let acquired = false;
+  try {
+    return await withFileLock(
+      setupLockPath(md.storeDir),
+      { label: "setup", what: "setting up a model", waitMs: 0, log },
+      async () => {
+        acquired = true;
+        return await managedFlowLocked(context, option, machine, output, deps, md, plan, tag, started);
+      },
+    );
+  } catch (err) {
+    if (!acquired && err instanceof LockHeldError) {
+      output.appendLine(`[setup] managed refused ${tag}: a setup is already running in another Column 80 window`);
+      void vscode.window.showInformationMessage(OTHER_WINDOW);
+      return undefined;
+    }
+    throw err;
+  }
+}
+
+/** The flow inside the setup lock: a leftover journal first, then this
+ *  setup's journal, register, download, switch, verify, and the record. */
+async function managedFlowLocked(
+  context: vscode.ExtensionContext,
+  option: Option,
+  machine: Machine,
+  output: vscode.OutputChannel,
+  deps: SetupModelsDeps,
+  md: ResolvedManaged,
+  confirmedPlan: ManagedPlan,
+  tag: string,
+  started: number,
+): Promise<(() => Promise<void>) | undefined> {
+  const row = option.row;
+  const autocomplete = option.autocomplete;
+  const log = (line: string): void => output.appendLine(line);
+  let plan = confirmedPlan;
+
+  // A setup a dead window left is rolled back before this one starts (F14).
+  // Its connection never spawns a supervisor, and one it opened is closed.
+  let opened: SupervisorSession | undefined;
+  const live = managedRuntime.hasLiveSession(context) ? managedRuntime.liveSession() : undefined;
+  let recovered: boolean;
+  try {
+    recovered = await recoverJournalLocked(md.storeDir, {
+      register: md.register,
+      unregister: md.unregister,
+      collectGarbage: md.collectGarbage,
+      log,
+      recordOf: (editorId) => readManagedRecord(context, md.storeDir, editorId),
+      session: async () => live ?? (opened ??= await md.connectExisting(managedRuntime.connectOptions(context))),
+    });
+  } finally {
+    opened?.close();
+  }
+  if (recovered) {
+    // Its garbage collection may have taken objects the confirm counted.
+    plan = await planManagedSetup(md.storeDir, row, autocomplete, md.platformKey);
+  }
+
+  // Register FIRST (D2): a garbage collection in another window never takes
+  // the objects this flow is about to fetch. The row's earlier list, if any, is
+  // what a rollback puts back.
+  let stage: ManagedStage = "register";
+  let prior: string[] | undefined;
+  try {
+    prior = (await md.readRegistrations(md.storeDir, md.editorId))[row.id];
+  } catch {
+    prior = undefined;
+  }
+  // The managed setup this flow replaces, if any: a failed switch puts it back.
+  const previous = readManagedRecord(context, md.storeDir, md.editorId);
+  const to = { rowId: row.id, autocomplete };
+  let journaled = false;
+  let ensureSent = false;
+  let session: SupervisorSession | undefined;
+  let freshSession = false;
+  let registered = false;
+  const signal = { current: undefined as AbortSignal | undefined };
+
+  const rollback = async (): Promise<void> => {
+    let restored = false;
+    if (ensureSent && session !== undefined && previous !== undefined) {
+      // A switch from a working managed setup: put that setup back, so the user
+      // is where they were. Its record was never touched.
+      try {
+        const back = await session.ensure({ rowId: previous.rowId, autocomplete: previous.autocomplete }, "switch");
+        managedRuntime.adopt(context, output, previous, session, back);
+        restored = true;
+        output.appendLine(`[setup] managed restored ${previous.rowId}`);
+      } catch (err) {
+        const why = err instanceof Error ? err.message : String(err);
+        output.appendLine(`[setup] managed restore failed: ${escapeBreaks(why)}`);
+        managedRuntime.markStopped(context, output, previous, why);
+      }
+    } else if (ensureSent && session !== undefined) {
+      // F10: a flow that started from no managed setup leaves nothing running.
+      try {
+        await session.stop();
+        output.appendLine(`[setup] managed rollback ${tag}: model server stopped`);
+      } catch (err) {
+        output.appendLine(`[setup] managed rollback ${tag}: stop failed: ${escapeBreaks(String(err))}`);
+      }
+    }
+    managedRuntime.endOwnSwitch();
+    if (session !== undefined && freshSession && !restored) {
+      session.close();
+    }
+    // Only this editor's registration of this row (F14).
+    if (registered || stage !== "register") {
+      try {
+        if (prior !== undefined) {
+          await md.register(md.storeDir, md.editorId, row.id, prior, { log });
+        } else {
+          await md.unregister(md.storeDir, md.editorId, row.id, { log });
+        }
+      } catch (err) {
+        output.appendLine(`[setup] managed rollback ${tag}: unregister failed: ${escapeBreaks(String(err))}`);
+      }
+    }
+    try {
+      const gc = await md.collectGarbage(md.storeDir, { log });
+      output.appendLine(`[setup] managed rollback ${tag}: removed ${gc.removed.length} item(s), freed ${gc.freedBytes} bytes`);
+    } catch (err) {
+      output.appendLine(`[setup] managed rollback ${tag}: garbage collection failed: ${escapeBreaks(String(err))}`);
+    }
+    if (journaled) {
+      await deleteJournal(md.storeDir).catch((err) => output.appendLine(`[setup] managed journal not deleted: ${escapeBreaks(String(err))}`));
+    }
+  };
+
+  let runtime: RuntimePaths | undefined;
+  let ready: ReadyEvent | undefined;
+  let verdict: VerifyResult | undefined;
+  let record: ManagedRecord = { rowId: row.id, autocomplete, at: "" };
+  const journal = {
+    editorId: md.editorId,
+    rowId: row.id,
+    prior: prior ?? null,
+    ...(previous !== undefined ? { from: { rowId: previous.rowId, autocomplete: previous.autocomplete } } : {}),
+    to,
+    at: new Date().toISOString(),
+    ensureSent: false,
+  };
+  try {
+    // The journal: what a rollback after a crash or a reload needs (F14).
+    await writeJournal(md.storeDir, journal);
+    journaled = true;
+    const t = Date.now();
+    await md.register(md.storeDir, md.editorId, row.id, plan.objects, { log });
+    registered = true;
+    output.appendLine(`[setup] managed register ${tag} objects=${plan.objects.length} editor=${md.editorId} ms=${Date.now() - t}`);
+
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Column 80: setting up ${row.name}`, cancellable: true },
+      async (progress, token) => {
+        const controller = new AbortController();
+        signal.current = controller.signal;
+        token?.onCancellationRequested?.(() => controller.abort());
+        // Bytes still to fetch per object (F15: a resumable `.partial` counts
+        // only what is left), and where its download's `received` starts
+        // counting toward that.
+        const missing = new Map(plan.missing.map((a) => [a.sha256, plan.remaining[a.sha256] ?? a.sizeBytes]));
+        const total = plan.downloadBytes;
+        let done = 0;
+        let reportedPct = 0;
+        let current: Artifact | undefined;
+        const finish = (a: Artifact | undefined): void => {
+          if (a !== undefined && missing.has(a.sha256)) {
+            done += missing.get(a.sha256) as number;
+            missing.delete(a.sha256);
+          }
+        };
+        const onProgress = (p: DownloadProgress): void => {
+          if (current === undefined || !missing.has(current.sha256) || total <= 0) {
+            return;
+          }
+          const left = missing.get(current.sha256) as number;
+          const already = current.sizeBytes - left;
+          const got = Math.max(0, Math.min(p.received, current.sizeBytes) - already);
+          const shown = Math.min(total, done + Math.min(got, left));
+          const pct = Math.floor((shown / total) * 100);
+          const rate = p.bytesPerSec;
+          const eta = rate !== undefined && rate > 0 ? (total - shown) / rate : undefined;
+          progress.report({ increment: Math.max(0, pct - reportedPct), message: `${mbText(shown)} / ${mbText(total)} MB${etaText(eta)}` });
+          reportedPct = Math.max(reportedPct, pct);
+        };
+        const opts = { signal: controller.signal, onProgress, log };
+
+        stage = "install";
+        let t0 = Date.now();
+        runtime = await md.installRuntime(md.storeDir, md.platformKey, {
+          ...opts,
+          onArtifact: (a: Artifact) => {
+            finish(current);
+            current = a;
+          },
+        });
+        finish(current);
+        output.appendLine(
+          `[setup] managed install runtime ${tag} exe=${runtime.exe} bytes=${plan.runtime.reduce((n, a) => n + a.sizeBytes, 0)} ms=${Date.now() - t0}`,
+        );
+
+        stage = "download";
+        for (const a of plan.artifacts) {
+          t0 = Date.now();
+          current = a;
+          const fetched = missing.has(a.sha256);
+          await md.downloadArtifact(md.storeDir, a, opts);
+          finish(a);
+          output.appendLine(
+            `[setup] managed download ${a.file} ${tag} bytes=${a.sizeBytes}${fetched ? "" : " (already in the store)"} ms=${Date.now() - t0}`,
+          );
+        }
+        if (autocomplete && plan.fim !== undefined) {
+          stage = "install";
+          t0 = Date.now();
+          current = plan.fim;
+          await md.installFim(md.storeDir, opts);
+          finish(plan.fim);
+          output.appendLine(`[setup] managed install ${FIM_ROW.file} ${tag} bytes=${plan.fim.sizeBytes} ms=${Date.now() - t0}`);
+        }
+        if (controller.signal.aborted) {
+          throw cancelledError();
+        }
+
+        // (4) The supervisor: switch to this setup and wait for `ready`.
+        stage = "ensure";
+        progress.report({ message: "Starting the model server…" });
+        t0 = Date.now();
+        const got = await managedRuntime.sessionFor(md.connectSupervisor, context);
+        session = got.session;
+        freshSession = got.fresh;
+        // Before the switch: a rollback after a crash from here on must ask the
+        // supervisor what runs.
+        await writeJournal(md.storeDir, { ...journal, ensureSent: true });
+        ensureSent = true;
+        managedRuntime.beginOwnSwitch(to);
+        output.appendLine(`[setup] managed ensure ${tag} mode=switch`);
+        ready = await Promise.race([session.ensure(to, "switch"), cancelled(controller.signal)]);
+        output.appendLine(
+          `[setup] managed ensure ready ${tag} genPort=${ready.genPort} genPid=${ready.genPid}` +
+            `${ready.fimPort !== undefined ? ` fimPort=${ready.fimPort}` : ""} ms=${Date.now() - t0}`,
+        );
+
+        // (5) Honest fit (Invariant 5).
+        stage = "verify";
+        progress.report({ message: "Checking it works…" });
+        t0 = Date.now();
+        verdict = await md.verifySetup(
+          {
+            platformKey: md.platformKey,
+            genPid: ready.genPid,
+            genBase: `http://127.0.0.1:${ready.genPort}`,
+            ...(autocomplete && ready.fimPort !== undefined ? { fimBase: `http://127.0.0.1:${ready.fimPort}` } : {}),
+            row,
+            autocomplete,
+            exe: runtime.exe,
+            env: runtimeEnv(runtime),
+            signal: controller.signal,
+            log,
+          },
+          {},
+        );
+        output.appendLine(
+          `[setup] managed verify ${tag} ok=${verdict.ok} stage=${verdict.stage}` +
+            `${verdict.tokS !== undefined ? ` tokS=${verdict.tokS}` : ""}${verdict.fimMs !== undefined ? ` fimMs=${verdict.fimMs}` : ""}` +
+            `${verdict.belowMeasured ? " belowMeasured" : ""}${verdict.reason ? ` reason=${escapeBreaks(verdict.reason)}` : ""} ms=${Date.now() - t0}`,
+        );
+        if (controller.signal.aborted) {
+          throw cancelledError();
+        }
+        if (!verdict.ok) {
+          throw new StageFailure("verify", verdict.reason ?? `the ${verdict.stage} check failed`);
+        }
+      },
+    );
+    record = { rowId: row.id, autocomplete, at: new Date().toISOString() };
+
+    // (6) The record, in the store file first (F13: the truth), then the
+    // globalState copy. A record that cannot be written fails the setup.
+    stage = "record";
+    await managedRuntime.writing(() => saveManagedRecord(context, deps, record, output));
+  } catch (err) {
+    const aborted = signal.current !== undefined && isAbortLike(err, signal.current);
+    if (aborted) {
+      output.appendLine(`[setup] managed cancelled at ${stage} ${tag} ms=${Date.now() - started}`);
+      await rollback();
+      return undefined;
+    }
+    const reason = err instanceof StageFailure ? err.reason : err instanceof Error ? err.message : String(err);
+    output.appendLine(`[setup] managed failed at ${stage} ${tag}: ${escapeBreaks(reason)} ms=${Date.now() - started}`);
+    await rollback();
+    await openGuideWithReason(option, machine, output, stage, reason);
+    return undefined;
+  }
+
+  // Success: the record is written; this window adopts the session, the
+  // journal goes and the lock with it; the settings after, the provider last.
+  await managedRuntime.writing(async () => {
+    if (session !== undefined && ready !== undefined) {
+      managedRuntime.adopt(context, output, record, session, ready);
+    }
+  });
+  managedRuntime.endOwnSwitch();
+  await deleteJournal(md.storeDir).catch((err) => output.appendLine(`[setup] managed journal not deleted: ${escapeBreaks(String(err))}`));
+  const fimMode = autocomplete ? "on" : "off";
+  const v = verdict as VerifyResult;
+  return async () => {
+    const applied = await runTransition(() =>
+      writeAll(
+        [
+          ["fimMode", fimMode],
+          ["fnGenProvider", "local-openai"],
+        ],
+        output,
+      ),
+    );
+    deps.fnGenModelChanged?.();
+    output.appendLine(
+      `[setup] managed done ${tag} tokS=${v.tokS ?? "unknown"}${v.belowMeasured ? " belowMeasured" : ""}` +
+        ` fnGenProvider=local-openai fimMode=${fimMode}${applied ? "" : " (not all settings applied)"} ms=${Date.now() - started}`,
+    );
+    const text = doneText(row, autocomplete, v.tokS, v.belowMeasured === true);
+    if (!v.belowMeasured) {
+      void vscode.window.showInformationMessage(text);
+      return;
+    }
+    const pick = await vscode.window.showInformationMessage(text, KEEP_IT, STEP_DOWN);
+    if (pick === STEP_DOWN) {
+      output.appendLine(`[setup] managed step down from ${tag}`);
+      await runSetupModels(context, output, deps, { below: { rowId: row.id, autocomplete } });
+    } else {
+      output.appendLine(`[setup] managed kept ${tag} below its measured speed`);
+    }
+  };
+}
+
+function cancelledError(): Error {
+  const e = new Error("cancelled");
+  e.name = "AbortError";
+  return e;
+}
+
+/** F7: Connect, Use Ollama and an Ollama "Set it up" replace a managed setup.
+ *  The supervisor's servers stop and the record goes, before their writes. */
+async function clearManagedRecord(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  deps: SetupModelsDeps,
+  why: string,
+): Promise<void> {
+  const record = managedRecord(context, deps);
+  if (record === undefined) {
+    return;
+  }
+  try {
+    await managedRuntime.stopServers(deps.managed?.connectSupervisor ?? connectOrSpawn, context, output, undefined);
+    output.appendLine(`[setup] managed stop sent (${why})`);
+  } catch (err) {
+    output.appendLine(`[setup] managed stop failed (${why}): ${escapeBreaks(String(err))}`);
+  }
+  // The store file first (other windows read it), then this window lets go.
+  await managedRuntime.writing(async () => {
+    try {
+      await saveManagedRecord(context, deps, undefined, output);
+    } catch (err) {
+      output.appendLine(`[setup] managed record not cleared (${why}): ${escapeBreaks(String(err))}`);
+    }
+    managedRuntime.clearFor(context);
+  });
+  output.appendLine(`[setup] managed record cleared row=${record.rowId} (${why})`);
+}
+
+async function connect(context: vscode.ExtensionContext, output: vscode.OutputChannel, deps: SetupModelsDeps): Promise<void> {
   if (!workspaceAllowsTransition(output, "connect")) {
     return;
   }
@@ -521,6 +1186,7 @@ async function connect(output: vscode.OutputChannel, deps: SetupModelsDeps): Pro
     writes.push(["fnGenModel", undefined]);
   }
   writes.push(["fnGenProvider", "local-openai"]);
+  await clearManagedRecord(context, output, deps, "connect");
   if (await runTransition(() => writeAll(writes, output))) {
     output.appendLine(
       `[setup] connect fnGenProvider=local-openai localApiBase=${base}` +
@@ -550,6 +1216,7 @@ async function useOllama(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
   deps: SetupModelsDeps,
+  opts: { afterRemoval?: boolean } = {},
 ): Promise<void> {
   if (!workspaceAllowsTransition(output, "use ollama")) {
     return;
@@ -568,6 +1235,19 @@ async function useOllama(
   if (provider !== "ollama") {
     writes.push(["fnGenProvider", "ollama"]);
   }
+  // F11: a managed setup is left only once a tier is picked, and before the
+  // tier flow writes a tier or a model (J3: Escape changes nothing, so the
+  // record stays and nothing is stopped). The provider switch above is
+  // provisional (F16): a record routes fn-gen only while the provider is
+  // local-openai, so until Escape restores it this window's next rebuild and
+  // other windows follow Ollama. The transition defers this window's rebuild.
+  let left = false;
+  const leaveManaged = async (): Promise<void> => {
+    if (!left) {
+      left = true;
+      await clearManagedRecord(context, output, deps, "use ollama");
+    }
+  };
   await runTransition(async () => {
     const ok = await writeAll(writes, output);
     output.appendLine(
@@ -576,7 +1256,13 @@ async function useOllama(
           ? ""
           : ` (${writes.map(([k, v]) => `${k}=${v === undefined ? "cleared" : String(v)}`).join(" ")}${ok ? "" : ", not all applied"})`),
     );
-    const outcome = await tierFlow(context, output, deps)();
+    const outcome = await tierFlow(context, output, deps, leaveManaged)();
+    if (outcome === "dismissed" && opts.afterRemoval) {
+      // F15: the removed setup is gone, so going back to it would leave fn-gen
+      // with no endpoint. The removal committed the move to Ollama.
+      output.appendLine("[setup] use ollama dismissed after removal; provider stays ollama");
+      return;
+    }
     if (outcome === "dismissed" && writes.length > 0) {
       // Model first, provider last, as on the way in.
       for (const [key] of writes) {
@@ -584,6 +1270,14 @@ async function useOllama(
       }
       output.appendLine("[setup] use ollama dismissed at the tier picker; fnGenModel and fnGenProvider restored");
     }
+    if (outcome === "dismissed") {
+      if (managedRecord(context, deps) !== undefined) {
+        output.appendLine("[setup] use ollama dismissed: the managed setup is kept and its server left running");
+      }
+      return;
+    }
+    // An injected tier flow has no pre-write point; leave it now.
+    await leaveManaged();
   });
 }
 
@@ -593,6 +1287,7 @@ function tierFlow(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
   deps: SetupModelsDeps,
+  beforeTierWrites?: () => Promise<void>,
 ): () => Promise<TierFlowOutcome | void> {
   const p = deps.probe;
   const probeDeps =
@@ -606,14 +1301,16 @@ function tierFlow(
             ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
           },
         };
+  const injected = deps.runTierFlow;
+  if (injected) return () => injected(beforeTierWrites ? { beforeTierWrites } : {});
   return (
-    deps.runTierFlow ??
     (() =>
       runFirstRunFlow(context, output, {
         ...pullDeps(deps),
         ...probeDeps,
         ...(deps.listModels ? { listModels: deps.listModels } : {}),
         ...(deps.fnGenModelChanged ? { fnGenModelChanged: deps.fnGenModelChanged } : {}),
+        ...(beforeTierWrites ? { beforeTierWrites } : {}),
       }))
   );
 }
@@ -628,12 +1325,15 @@ async function showSurface(
 ): Promise<void> {
   const rows = deps.rows ?? CATALOGUE;
   const { recommendation, machine } = surface;
-  const { items, actions } = buildItems(surface, rows);
+  const record = managedRecord(context, deps);
+  const serverState = record === undefined ? "none" : await managedServerState(context, record, output, deps);
+  const { items, actions } = buildItems(surface, rows, record, serverState);
   const leading = recommendation.options[0];
   output.appendLine(
     `[setup] options shown leading=${leading ? leading.row.id : "none"} options=${recommendation.options.length}` +
-      ` excluded=${recommendation.excluded.length} current=${currentRowId(rows) ?? "none"}` +
-      (recommendation.j2 ? " j2=autocomplete-priced" : ""),
+      ` excluded=${recommendation.excluded.length} current=${currentRowId(rows, record) ?? "none"}` +
+      (recommendation.j2 ? " j2=autocomplete-priced" : "") +
+      (record !== undefined ? ` managed=${record.rowId}` : ""),
   );
   const picked = await vscode.window.showQuickPick(items, {
     title: "Column 80: Set Up Models",
@@ -651,20 +1351,37 @@ async function showSurface(
   }
   switch (action.kind) {
     case "option":
-      await pickedOption(action.option, machine, output, deps);
+      await pickedOption(context, action.option, machine, output, deps);
       return;
     case "driver":
       output.appendLine(`[setup] picked driver update row=${action.option.row.id}`);
       await openGuide(action.option, machine, output, "the driver needs an update first");
       return;
     case "connect":
-      await connect(output, deps);
+      await connect(context, output, deps);
       return;
     case "use-ollama":
       await useOllama(context, output, deps);
       return;
     case "autocomplete":
+      if (record !== undefined) {
+        await managedAutocomplete(context, record, action.next, surface, output, deps);
+        return;
+      }
       await setAutocomplete(action.next, output);
+      return;
+    case "stop-server":
+      await stopServer(context, output, deps, record);
+      return;
+    case "start-server":
+      await startServer(context, output, deps, record);
+      return;
+    case "remove-models":
+      await removeModels(context, machine, output, deps, record);
+      return;
+    case "redetect":
+      output.appendLine("[setup] re-detect hardware");
+      await runSetupModels(context, output, deps);
       return;
     case "why-missing":
       output.appendLine(`[setup] why missing opened excluded=${recommendation.excluded.length}`);
@@ -678,9 +1395,242 @@ export async function runSetupModels(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
   deps: SetupModelsDeps = {},
+  opts: { below?: { rowId: string; autocomplete: boolean } } = {},
 ): Promise<void> {
   const surface = await survey(output, deps);
+  const below = opts.below;
+  if (below !== undefined) {
+    // F5/F10 Step down: only the options ranked below the one that ran slow.
+    const options = surface.recommendation.options;
+    const i = options.findIndex((o) => o.row.id === below.rowId && o.autocomplete === below.autocomplete);
+    const rest = i >= 0 ? options.slice(i + 1) : options.filter((o) => o.row.id !== below.rowId);
+    const { j2: _j2, ...others } = surface.recommendation;
+    surface.recommendation = { ...others, options: rest };
+    output.appendLine(`[setup] step down: ${rest.length} option(s) below row=${below.rowId}`);
+  }
   await showSurface(context, output, deps, surface);
+}
+
+// ---- J3 with a managed record (F7) --------------------------------------------
+
+/** Whether the record's servers run, as the supervisor says (`status`), so
+ *  "Start the model server" shows only when they do not. A supervisor that
+ *  cannot be reached counts as stopped. The record means the user ratified this
+ *  supervisor (G17), so asking it is not a new effect. */
+async function managedServerState(
+  context: vscode.ExtensionContext,
+  record: ManagedRecord,
+  output: vscode.OutputChannel,
+  deps: SetupModelsDeps,
+): Promise<ManagedState> {
+  let got: { session: SupervisorSession; fresh: boolean } | undefined;
+  try {
+    got = await managedRuntime.sessionFor(connectFn(deps), context);
+    const st = await got.session.status();
+    let state: ManagedState = st.state === "ready" ? "ready" : st.state === "starting" ? "loading" : "stopped";
+    // A window that lost its lease routes nowhere whatever the supervisor runs:
+    // Start (ensure attach) is how it gets one back.
+    const leaseless = got.fresh && managedRuntime.serves(context);
+    if (leaseless) {
+      state = "stopped";
+    }
+    output.appendLine(
+      `[setup] managed status row=${record.rowId}: ${st.state}${st.setup ? ` running=${st.setup.rowId}` : ""}${leaseless ? " (this window has no session)" : ""}`,
+    );
+    return state;
+  } catch (err) {
+    output.appendLine(`[setup] managed status row=${record.rowId}: unreachable (${escapeBreaks(String(err))})`);
+    return "stopped";
+  } finally {
+    if (got?.fresh) {
+      got.session.close();
+    }
+  }
+}
+
+function connectFn(deps: SetupModelsDeps): (opts: ConnectOptions) => Promise<SupervisorSession> {
+  return deps.managed?.connectSupervisor ?? connectOrSpawn;
+}
+
+async function stopServer(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  deps: SetupModelsDeps,
+  record: ManagedRecord | undefined,
+): Promise<void> {
+  if (record === undefined) {
+    return;
+  }
+  try {
+    await managedRuntime.stopServers(connectFn(deps), context, output, record);
+    output.appendLine(`[setup] managed stop row=${record.rowId}: model server stopped, record kept`);
+    void vscode.window.showInformationMessage(
+      'Column 80: the model server is stopped. It starts again when Column 80 next starts, or with "Start the model server" in Set Up Models.',
+    );
+  } catch (err) {
+    output.appendLine(`[setup] managed stop failed row=${record.rowId}: ${escapeBreaks(String(err))}`);
+    void vscode.window.showWarningMessage("Column 80: could not stop the model server. The full message is in the output channel.");
+  }
+}
+
+async function startServer(
+  context: vscode.ExtensionContext,
+  output: vscode.OutputChannel,
+  deps: SetupModelsDeps,
+  record: ManagedRecord | undefined,
+): Promise<void> {
+  if (record === undefined) {
+    return;
+  }
+  output.appendLine(`[setup] managed start row=${record.rowId} mode=attach`);
+  try {
+    const ready = await managedRuntime.startServers(connectFn(deps), context, output, record);
+    output.appendLine(`[setup] managed started row=${record.rowId} genPort=${ready.genPort}`);
+  } catch (err) {
+    output.appendLine(`[setup] managed start failed row=${record.rowId}: ${escapeBreaks(String(err))}`);
+    void vscode.window.showWarningMessage(
+      `Column 80: the model server did not start: ${escapeBreaks(err instanceof Error ? err.message : String(err))}`,
+    );
+  }
+}
+
+/** Turn autocomplete on or off for a managed setup: the same flow, for the
+ *  record's row with the other half (J2 applied from J3). */
+async function managedAutocomplete(
+  context: vscode.ExtensionContext,
+  record: ManagedRecord,
+  next: "on" | "off",
+  surface: Surface,
+  output: vscode.OutputChannel,
+  deps: SetupModelsDeps,
+): Promise<void> {
+  const want = next === "on";
+  // F15: the other half of the record's row, listed or not. Where autocomplete
+  // fits, recommend() lists only the autocomplete half, and turning it off must
+  // still work; turning it on still needs the row's FIM model.
+  const listed = surface.recommendation.options.find((o) => o.row.id === record.rowId && o.autocomplete === want);
+  const row = (deps.rows ?? CATALOGUE).find((r) => r.id === record.rowId);
+  const sibling = surface.recommendation.options.find((o) => o.row.id === record.rowId);
+  const option = listed ?? (row !== undefined ? optionFor(row, want, sibling?.setUp ?? "automatic") : undefined);
+  if (option === undefined) {
+    output.appendLine(`[setup] managed autocomplete ${next} refused row=${record.rowId}: no such option on this machine`);
+    void vscode.window.showWarningMessage(
+      `Column 80: the current model is not offered with autocomplete ${next} on this machine. Pick another option in Set Up Models.`,
+    );
+    return;
+  }
+  output.appendLine(`[setup] managed autocomplete ${next} row=${record.rowId}`);
+  await runManagedFlow(context, option, surface.machine, output, deps);
+}
+
+/** Every pinned artifact, by sha256: what a registration's objects weigh. */
+function artifactSizes(rows: readonly CatalogueRow[]): Map<string, number> {
+  const sizes = new Map<string, number>();
+  for (const r of rows) {
+    for (const a of r.artifacts) {
+      sizes.set(a.sha256, a.sizeBytes);
+    }
+  }
+  sizes.set(FIM_ROW.artifact.sha256, FIM_ROW.artifact.sizeBytes);
+  return sizes;
+}
+
+const ALL_ROWS = "All";
+
+/** "Remove downloaded models": pick a registered row or All, confirm with the
+ *  GB freed, unregister + collectGarbage. Removing the record's row stops the
+ *  server, clears the record and runs the tier flow. */
+async function removeModels(
+  context: vscode.ExtensionContext,
+  machine: Machine,
+  output: vscode.OutputChannel,
+  deps: SetupModelsDeps,
+  record: ManagedRecord | undefined,
+): Promise<void> {
+  const md = resolveManaged(context, machine, deps);
+  const rows = deps.rows ?? CATALOGUE;
+  let registered: Record<string, string[]>;
+  try {
+    registered = await md.readRegistrations(md.storeDir, md.editorId);
+  } catch (err) {
+    output.appendLine(`[setup] remove downloads refused: ${escapeBreaks(String(err))}`);
+    void vscode.window.showWarningMessage(`Column 80: the downloaded models cannot be read: ${escapeBreaks(String(err))}`);
+    return;
+  }
+  const ids = Object.keys(registered);
+  if (ids.length === 0) {
+    output.appendLine("[setup] remove downloads: nothing registered by this editor");
+    void vscode.window.showInformationMessage("Column 80: no downloaded models are registered by this editor.");
+    return;
+  }
+  const sizes = artifactSizes(rows);
+  const nameOf = (id: string): string => rows.find((r) => r.id === id)?.name ?? id;
+  const weigh = (objects: readonly string[]): number => objects.reduce((n, o) => n + (sizes.get(o) ?? 0), 0);
+  const items: vscode.QuickPickItem[] = ids.map((id) => ({
+    label: `${nameOf(id)}${record?.rowId === id ? " (current)" : ""}`,
+    description: id,
+    detail: `${gb(weigh(registered[id]))} GB`,
+  }));
+  items.push({ label: ALL_ROWS, detail: "Every model this editor downloaded." });
+  const picked = await vscode.window.showQuickPick(items, { title: "Column 80: Remove downloaded models", placeHolder: "Which downloads?" });
+  if (picked === undefined) {
+    output.appendLine("[setup] remove downloads dismissed");
+    return;
+  }
+  const chosen = picked.label === ALL_ROWS ? ids : ids.filter((id) => picked.description === id);
+  if (chosen.length === 0) {
+    return;
+  }
+  // What the removal frees here: objects only the chosen rows list. Another
+  // editor's registration can still keep some (C7); the result says what went.
+  const kept = new Set(ids.filter((id) => !chosen.includes(id)).flatMap((id) => registered[id]));
+  const freed = weigh([...new Set(chosen.flatMap((id) => registered[id]))].filter((o) => !kept.has(o)));
+  const names = chosen.map(nameOf).join(", ");
+  const yes = await vscode.window.showWarningMessage(
+    `Remove ${names}? This frees about ${gb(freed)} GB.`,
+    { modal: true },
+    "Remove",
+  );
+  if (yes !== "Remove") {
+    output.appendLine(`[setup] remove downloads cancelled rows=${chosen.join(",")}`);
+    return;
+  }
+  const removesCurrent = record !== undefined && chosen.includes(record.rowId);
+  // The setup lock, no wait: a setup in flight (in this window or another) has
+  // registered its row before its downloads, and removing that row would let
+  // garbage collection take what it is fetching.
+  let acquired = false;
+  try {
+    await withFileLock(
+      setupLockPath(md.storeDir),
+      { label: "setup", what: "removing downloaded models", waitMs: 0, log: (l) => output.appendLine(l) },
+      async () => {
+        acquired = true;
+        if (removesCurrent) {
+          await clearManagedRecord(context, output, deps, "remove downloaded models");
+        }
+        for (const id of chosen) {
+          await md.unregister(md.storeDir, md.editorId, id, { log: (l) => output.appendLine(l) });
+        }
+        const gc = await md.collectGarbage(md.storeDir, { log: (l) => output.appendLine(l) });
+        output.appendLine(`[setup] remove downloads rows=${chosen.join(",")} removed=${gc.removed.length} freed=${gc.freedBytes} bytes`);
+        void vscode.window.showInformationMessage(`Column 80: removed ${names}. Freed ${gb(gc.freedBytes)} GB.`);
+      },
+    );
+  } catch (err) {
+    if (!acquired && err instanceof LockHeldError) {
+      output.appendLine(`[setup] remove downloads refused rows=${chosen.join(",")}: a setup is running`);
+      void vscode.window.showInformationMessage(REMOVE_WHILE_SETUP);
+      return;
+    }
+    output.appendLine(`[setup] remove downloads failed rows=${chosen.join(",")}: ${escapeBreaks(String(err))}`);
+    void vscode.window.showWarningMessage(`Column 80: the downloads were not removed: ${escapeBreaks(String(err))}`);
+    return;
+  }
+  if (removesCurrent) {
+    output.appendLine("[setup] the current managed setup was removed; switching to the tier picker");
+    await useOllama(context, output, deps, { afterRemoval: true });
+  }
 }
 
 /** Registers column80.setUpModels. */
