@@ -564,7 +564,7 @@ function spawnClaude(
       reject(abortError());
       return;
     }
-    const child = spawn(config.binary ?? "claude", opts.args, { cwd: config.cwd });
+    const child = spawn(config.binary ?? "claude", opts.args, { cwd: config.cwd, windowsHide: true });
 
     // Bytes, not strings. A `data` event boundary falls wherever the pipe's
     // read landed, which splits multibyte characters in half: decoding each

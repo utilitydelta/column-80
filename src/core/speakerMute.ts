@@ -18,7 +18,7 @@ export type Runner = (cmd: string, args: string[]) => Promise<{ code: number | n
 
 const defaultRun: Runner = (cmd, args) =>
   new Promise((resolve) => {
-    execFile(cmd, args, { timeout: 3000 }, (err, stdout) => {
+    execFile(cmd, args, { timeout: 3000, windowsHide: true }, (err, stdout) => {
       const code = err !== null && typeof (err as { code?: unknown }).code === "number"
         ? ((err as { code: number }).code)
         : err !== null ? null : 0;

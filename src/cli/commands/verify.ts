@@ -635,6 +635,7 @@ function spawnCheckCommand(cmd: CheckCommand, signal?: AbortSignal): Promise<Run
       env: { ...process.env, ...offline, ...(cmd.env ?? {}) },
       stdio: ["ignore", "pipe", "pipe"],
       signal,
+      windowsHide: true,
     });
     let out = "";
     let err = "";

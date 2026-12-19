@@ -199,11 +199,13 @@ export class PyLspExtractor implements SurfaceExtractor, CallHierarchyCapable {
         ? spawn(override, ["--stdio"], {
             cwd: opts.projectRoot,
             stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
           })
         : spawn(process.execPath, [resolveServerEntry(), "--stdio"], {
             cwd: opts.projectRoot,
             stdio: ["pipe", "pipe", "pipe"],
             env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+            windowsHide: true,
           });
     const pythonPath = opts.pythonPath ?? resolveInterpreter(opts.projectRoot);
     const diagnosticMode = opts.diagnosticMode ?? "openFilesOnly";

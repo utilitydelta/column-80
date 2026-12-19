@@ -195,6 +195,7 @@ export class RaLspExtractor implements SurfaceExtractor, CallHierarchyCapable {
       cwd: opts.workspaceRoot,
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, CARGO_NET_OFFLINE: process.env.CARGO_NET_OFFLINE ?? "true" },
+      windowsHide: true,
     });
     const client = new RaLspExtractor(proc);
     const rootUri = pathToUri(opts.workspaceRoot);

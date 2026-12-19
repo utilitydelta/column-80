@@ -706,6 +706,7 @@ const spawnRunCommand: RunCommandFn = (cmd, signal) =>
       cwd: cmd.cwd,
       signal,
       env: { ...process.env, ...offline, ...(cmd.env ?? {}) },
+      windowsHide: true,
     });
     let stdout = "";
     let stderr = "";
@@ -1396,6 +1397,7 @@ const spawnTestRunCommand: TestRunCommandFn = (cmd, signal) =>
       cwd: cmd.cwd,
       signal,
       env: cmd.env ? { ...process.env, ...cmd.env } : undefined,
+      windowsHide: true,
     });
     let stdout = "";
     let stderr = "";

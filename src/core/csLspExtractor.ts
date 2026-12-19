@@ -237,6 +237,7 @@ export class CsLspExtractor implements SurfaceExtractor, CallHierarchyCapable {
         cwd: opts.projectRoot,
         stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
         ...(spawnEnv !== undefined ? { env: spawnEnv } : {}),
+        windowsHide: true,
       };
       const proc = hasServerBin
         ? spawn(opts.serverBin!, commonArgs, spawnOpts)

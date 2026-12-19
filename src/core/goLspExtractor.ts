@@ -136,6 +136,7 @@ export class GoLspExtractor implements SurfaceExtractor, CallHierarchyCapable {
       // must refuse loudly, never fetch. A caller that has already set
       // GOPROXY keeps its own regime.
       env: { ...process.env, GOPROXY: process.env.GOPROXY ?? "off" },
+      windowsHide: true,
     });
     const client = new GoLspExtractor(proc);
     const rootUri = pathToUri(opts.projectRoot);

@@ -150,7 +150,7 @@ export function probeCommandRunner(timeoutMs: number, env?: NodeJS.ProcessEnv): 
     new Promise((resolve, reject) => {
       // `env` for a binary that needs its own library path (llama-server's
       // `--list-devices` beside its cudart); absent inherits, as before.
-      const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"], ...(env ? { env } : {}) });
+      const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"], windowsHide: true, ...(env ? { env } : {}) });
       let stdout = "";
       let settled = false;
       const timer = setTimeout(() => {

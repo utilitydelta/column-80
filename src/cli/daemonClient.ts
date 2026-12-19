@@ -755,6 +755,7 @@ async function spawnAndWaitCurrentDaemon(root: string, timeoutMs: number): Promi
     detached: true,
     stdio: "ignore",
     env: childEnv,
+    windowsHide: true,
   });
   child.unref();
   const deadline = Date.now() + timeoutMs;
