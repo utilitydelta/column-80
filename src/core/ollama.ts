@@ -57,7 +57,33 @@ export interface FimGenerateParams {
   /** Pins ollama's context window for this request; absent leaves the server
    *  default, which truncates silently past it. */
   numCtx?: number;
+  /** The sampler settings, named rather than left to the server. Optional so a
+   *  bare call keeps the request shape the frozen contracts pin; the product's
+   *  only caller, CompletionService, always passes `FIM_SAMPLER`. */
+  sampler?: FimSampler;
 }
+
+/** Sampler settings for a FIM request, in the product's names. */
+export interface FimSampler {
+  repeatPenalty: number;
+  repeatLastN: number;
+  topK: number;
+  topP: number;
+}
+
+/**
+ * Ollama 0.30's defaults, now sent explicitly. Ollama 0.40 serves FIM through
+ * its llama-server runner, whose `repeat_penalty` default is 1.0; with nothing
+ * named, 20 of 20 big-prompt completions ran past the suffix to num_predict,
+ * and these four values restored a clean stop on 6 of 6 (session-v97 spike,
+ * ollama040 item 7).
+ */
+export const FIM_SAMPLER: Readonly<FimSampler> = Object.freeze({
+  repeatPenalty: 1.1,
+  repeatLastN: 64,
+  topK: 40,
+  topP: 0.9,
+});
 
 export interface FimGenerateResult {
   text: string;
@@ -136,6 +162,14 @@ export async function generateFim(params: FimGenerateParams): Promise<FimGenerat
       num_predict: params.maxTokens,
       temperature: params.temperature,
       ...(params.numCtx !== undefined ? { num_ctx: params.numCtx } : {}),
+      ...(params.sampler
+        ? {
+            repeat_penalty: params.sampler.repeatPenalty,
+            repeat_last_n: params.sampler.repeatLastN,
+            top_k: params.sampler.topK,
+            top_p: params.sampler.topP,
+          }
+        : {}),
     },
   };
   const { text, ttftMs, totalMs, stopped } = await streamGenerate(

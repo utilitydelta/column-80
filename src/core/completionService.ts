@@ -11,7 +11,7 @@
  */
 
 import { FimConfig } from "./config";
-import { FimGenerateFn, generateFim } from "./ollama";
+import { FIM_SAMPLER, FimGenerateFn, generateFim } from "./ollama";
 import { escapeBreaks } from "./errorBound";
 import { CompletionCache, WALK_WINDOW } from "./cache";
 import { BoundOutcome, contentLines, postprocessBounded } from "./postprocess";
@@ -628,6 +628,8 @@ export class CompletionService {
           signal: controller.signal,
           // Pinned on every request; see FIM_NUM_CTX for why not only the dictated ones.
           numCtx: FIM_NUM_CTX,
+          // Named on every request: Ollama 0.40 changed its default (FIM_SAMPLER).
+          sampler: FIM_SAMPLER,
           // The transport's own evidence sink, for the RAW server body on an
           // HTTP failure. One object serves the primary AND the alternates, so
           // a manual call whose runs all fail writes one raw-body line per run
