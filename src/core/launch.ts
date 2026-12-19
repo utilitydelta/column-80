@@ -68,6 +68,13 @@ function requireFlags(args: readonly string[], what: string): void {
 /** `LD_LIBRARY_PATH` = the runtime's lib dirs before any inherited value, on Linux;
  *  nothing elsewhere. */
 export function runtimeEnv(runtime: RuntimePaths, host: LaunchHost = THIS_HOST()): Record<string, string> {
+  if (host.platform === "win32") {
+    // Windows finds a DLL beside the exe or on PATH. cudart unpacks into its
+    // own store folder, so its folder goes on PATH, ahead of the system's.
+    const inherited = Object.entries(host.env).find(([k]) => k.toUpperCase() === "PATH")?.[1];
+    const parts = [...runtime.libDirs, ...(inherited !== undefined && inherited !== "" ? [inherited] : [])];
+    return parts.length === 0 ? {} : { PATH: parts.join(";") };
+  }
   if (host.platform !== "linux") {
     return {};
   }

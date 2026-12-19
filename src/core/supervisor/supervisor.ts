@@ -26,7 +26,7 @@
  *   `supervisor.log`, wired by the spawning window) and relays it to every
  *   connected window as `{ev:"log", line}`.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
@@ -76,6 +76,9 @@ interface Child {
   pid: number;
   port: number;
   token: string;
+  /** The server binary, recorded so a later supervisor on Windows (no /proc)
+   *  can tell this pid from a stranger that reused it. */
+  exe: string;
   logFile: string;
   exit?: { code: number | null; signal: NodeJS.Signals | null };
   exited: Promise<void>;
@@ -173,6 +176,31 @@ function carriesToken(pid: number, token: string): boolean {
   }
 }
 
+/** Windows has no readable environment of another process, so a recorded
+ *  server is recognised by its image path instead: the exact binary from the
+ *  store that the dead supervisor launched. A reused pid running anything else
+ *  does not match. Undefined when the path cannot be read. */
+function runsExe(pid: number, exe: string): boolean | undefined {
+  try {
+    const out = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).Path`],
+      { encoding: "utf8", timeout: 10_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    return out !== "" && path.resolve(out).toLowerCase() === path.resolve(exe).toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a recorded pid is still the server it was recorded as. */
+function isRecordedServer(pid: number, token: string, exe: unknown): boolean {
+  if (process.platform === "win32") {
+    return typeof exe === "string" && exe !== "" && runsExe(pid, exe) === true;
+  }
+  return carriesToken(pid, token);
+}
+
 function gone(pid: number): boolean {
   if (!pidAlive(pid)) {
     return true;
@@ -200,8 +228,11 @@ export function runSupervisor(cfg: SupervisorConfig): void {
   /** An orphan that outlived SIGKILL plus the grace: nothing starts beside it. */
   let stuck: Array<{ pid: number; token: string }> = [];
   /** Still the orphan we launched: alive, not a zombie, and carrying its token
-   *  (a reused pid does not). */
-  const stillOurs = (o: { pid: number; token: string }): boolean => !gone(o.pid) && carriesToken(o.pid, o.token);
+   *  (a reused pid does not). Windows confirmed the binary just before the kill
+   *  (`isRecordedServer`), and a pid is not reused within the grace that follows,
+   *  so there alive is enough; asking PowerShell every 20 ms would cost more. */
+  const stillOurs = (o: { pid: number; token: string }): boolean =>
+    !gone(o.pid) && (process.platform === "win32" || carriesToken(o.pid, o.token));
 
   const send = (sock: net.Socket, msg: SupervisorEvent): void => {
     if (sock.destroyed || !sock.writable) {
@@ -239,7 +270,7 @@ export function runSupervisor(cfg: SupervisorConfig): void {
   };
 
   const writeServerJson = (set: ServerSet): void => {
-    const servers = set.children.map((c) => ({ role: c.role, pid: c.pid, port: c.port, token: c.token }));
+    const servers = set.children.map((c) => ({ role: c.role, pid: c.pid, port: c.port, token: c.token, exe: c.exe }));
     const tmp = `${P.serverJson}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ supervisorPid: process.pid, servers }), { mode: 0o600 });
     fs.renameSync(tmp, P.serverJson);
@@ -313,7 +344,7 @@ export function runSupervisor(cfg: SupervisorConfig): void {
     const exited = new Promise<void>((r) => {
       markExited = r;
     });
-    const child: Child = { role, proc, pid: proc.pid as number, port, token, logFile, exited };
+    const child: Child = { role, proc, pid: proc.pid as number, port, token, exe: spec.exe, logFile, exited };
     proc.once("exit", (code, signal) => {
       child.exit = { code, signal };
       markExited();
@@ -673,7 +704,7 @@ export function runSupervisor(cfg: SupervisorConfig): void {
   /** A previous supervisor killed with -9 leaves its servers running. Kill a
    *  recorded pid only while it still carries its launch token. */
   const reapOrphans = async (): Promise<void> => {
-    let prev: { servers?: Array<{ role?: unknown; pid?: unknown; token?: unknown }> };
+    let prev: { servers?: Array<{ role?: unknown; pid?: unknown; token?: unknown; exe?: unknown }> };
     try {
       prev = JSON.parse(fs.readFileSync(P.serverJson, "utf8")) as typeof prev;
     } catch {
@@ -683,12 +714,12 @@ export function runSupervisor(cfg: SupervisorConfig): void {
       if (typeof s.pid !== "number" || typeof s.token !== "string" || !pidAlive(s.pid)) {
         continue;
       }
-      if (process.platform !== "linux") {
-        log(`[runtime] orphan check for pid=${s.pid} is Linux-only: left alone`);
+      if (process.platform !== "linux" && process.platform !== "win32") {
+        log(`[runtime] orphan check for pid=${s.pid} is Linux and Windows only: left alone`);
         continue;
       }
-      if (!carriesToken(s.pid, s.token)) {
-        log(`[runtime] orphan pid=${s.pid} does not carry its launch token: not ours, left alone`);
+      if (!isRecordedServer(s.pid, s.token, s.exe)) {
+        log(`[runtime] orphan pid=${s.pid} is not the server recorded there (${process.platform === "win32" ? "another binary" : "no launch token"}): not ours, left alone`);
         continue;
       }
       try {

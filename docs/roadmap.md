@@ -1094,6 +1094,24 @@ when the managed installer turned on), the J2 threshold (15%) and faster-first p
 `RAM_REPORTING_SLACK` and `UNKNOWN_DISK_PASSES`. None is in `docs/supersessions.md` yet. Deferred
 findings carry their content in `session-v97/scraps.md`.
 
+**Basalt on Windows, tried by hand (2026-12-19).** Before M3, Basalt v0.8.0 was run on the
+reference RTX 5080 under Windows 11 (driver 610.88, the card also driving the desktop), following
+the Windows steps guide verbatim: the pinned zip and uv 0.14.0 (both sha256 matched), `uv sync
+--locked`, the `nvidia-cublas` wheel, the pinned 16 GB pack (11 min to download, sha256 matched).
+`basalt doctor` found no problem. `basalt serve` with the row's launch loaded in 8 s: 11.7 GiB on
+cuda0, 2.5 GiB of experts in RAM, 10.7 GiB n-gram table; 15.2 of 16.3 GB VRAM in use, steady
+through every request, no spill. The setup check's request (warm-up discarded, 128 tokens,
+temperature 0, reasoning off) decoded at 346, 320 and 331 tok/s (Linux: 542); three coding prompts
+(Rust, Python, C#) at 297-436 tok/s, all correct. Large pages were refused (`VirtualAlloc` error
+1314: no "Lock pages in memory"), so its table ran on 4 KB pages; that, the desktop's share of VRAM
+and WDDM are the likely gap to Linux. Later the same day, with Ollama's `qwen2.5-coder:1.5b-base` resident beside it at
+`num_ctx` 8192 (both 100% GPU, 15.6-15.8 GB in use, no spill) and the human using autocomplete in
+C#, the same request decoded at 198, 207 and 235 tok/s (mean 213): autocomplete costs Basalt about
+35% on Windows against 18% on Linux, over J2's 15%, so the picker shows both halves and asks. Which
+started first was not controlled; the guide loads autocomplete first, which lets Basalt size its
+expert cache to what is left. The catalogue carries 330 and 213 as the row's
+`measuredOn["win32-x64"]`.
+
 ### 93. Muse-Glimmer-1.5-30B: the smartest model that might fit, unmeasured
 
 Meta's dense 30B, released 2026-12-18, Apache-2.0: AA Intelligence Index 34 against Qwen4's 25

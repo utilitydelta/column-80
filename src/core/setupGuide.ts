@@ -82,7 +82,7 @@ function whatYouGet(c: Ctx): string[] {
   const { row, option } = c;
   const speed =
     option.tokS !== undefined
-      ? `${option.tokS} tok/s measured on an RTX 5080; Column 80 measures your card when it sets up`
+      ? `${option.tokS} tok/s measured on an RTX 5080${row.measuredOn?.[c.key] !== undefined && c.shell === "powershell" ? " under Windows" : ""}; Column 80 measures your card when it sets up`
       : "estimate: not measured yet";
   const lines = [
     "## What you get",
@@ -315,7 +315,7 @@ function basaltSteps(c: Ctx): string[] {
   if (c.shell === "powershell") {
     const uvZip = "uv-x86_64-pc-windows-msvc.zip";
     out.push(
-      "Basalt on Windows has not been set up from nothing by Column 80 yet, and Basalt says its quality is not measured on Windows. If this GPU drives your display, a long request can hit the driver timeout (TDR): raising `TdrDelay` under `HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers` needs an administrator and a reboot. A load that fails on memory usually means the page file is too small.",
+      "Column 80 cannot set Basalt up for you yet, and Basalt says its quality is not measured on Windows; tried by hand on an RTX 5080 it ran at about 330 tok/s (542 on Linux). For a little more speed, grant your account \"Lock pages in memory\" (secpol.msc → Local Policies → User Rights Assignment, then sign out and back in): without it Basalt uses 4 KB pages and says so in its log. If this GPU drives your display, a long request can hit the driver timeout (TDR): raising `TdrDelay` under `HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers` needs an administrator and a reboot. A load that fails on memory usually means the page file is too small.",
     );
     out.push(
       `Download Basalt ${archive.commit ?? ""}, check it, and unpack it:\n\n${fence(c.shell, [

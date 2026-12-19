@@ -106,6 +106,11 @@ export interface CatalogueRow {
   ctx: number;
   /** Gen tok/s without FIM. Absent = UNMEASURED. */
   measured?: Measured;
+  /** Gen tok/s on the reference card under one platform key, where it differs
+   *  from `measured` (Linux). `rowForPlatform` puts it in place of `measured`.
+   *  Without `fimTokS` autocomplete beside it is unmeasured there, so that
+   *  platform's row offers no autocomplete. */
+  measuredOn?: Readonly<Record<string, Measured & { fimTokS?: number }>>;
   /** Measured on the reference box, but its runtime has not passed a live
    *  from-nothing setup (goal M3). Sorts after every other measured row (A1). */
   awaitingLiveCheck?: boolean;
@@ -132,6 +137,22 @@ export interface CatalogueRow {
   /** One line, authored from evidence. */
   why: string;
   licence: string;
+}
+
+/** `row` as this platform sees it: `measuredOn[key]` in place of `measured`,
+ *  and with no FIM variant when autocomplete was not measured there. */
+export function rowForPlatform(row: CatalogueRow, key: string): CatalogueRow {
+  const m = row.measuredOn?.[key];
+  if (m === undefined) {
+    return row;
+  }
+  const { fimTokS, ...measured } = m;
+  const { fim, ...rest } = row;
+  return {
+    ...rest,
+    measured,
+    ...(fim !== undefined && fimTokS !== undefined ? { fim: { ...fim, tokS: fimTokS } } : {}),
+  };
 }
 
 /** Appended to every managed launch by whoever starts it. */
@@ -301,6 +322,7 @@ const BASALT_PACK_NVFP4 = hf(
 );
 
 const SPIKES = "session-v97/spikes/README.md";
+const BASALT_WINDOWS_SPIKE = "docs/roadmap.md item 92 (Basalt on Windows, 2026-12-19)";
 const DATE = "2026-12-19";
 
 // The Basalt launch measured in S2 (spikes/bin/basalt.sh, the "v95 flags").
@@ -378,6 +400,12 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     launch: BASALT_LAUNCH,
     ctx: 16384,
     measured: { tokS: 542, source: SPIKES, date: DATE },
+    // Windows, tried by hand on the reference RTX 5080 with this launch (desktop
+    // on the same card, 4 KB pages): 320-346 tok/s on the setup check's request,
+    // 15.2 of 16.3 GB VRAM, no spill. With Ollama's FIM model resident beside it
+    // (15.6-15.8 GB, both 100% GPU) it decoded 198-235 tok/s, mean 213; the
+    // start order of the two was not controlled.
+    measuredOn: { "win32-x64": { tokS: 330, fimTokS: 213, source: BASALT_WINDOWS_SPIKE, date: DATE } },
     // goal M3: Basalt is recommended only after its live J1 passes.
     awaitingLiveCheck: true,
     fim: { tokS: 444, ctx: 16384, launch: BASALT_LAUNCH },
@@ -385,7 +413,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     downloadBytes: sum(BASALT_ARTIFACTS),
     hosts: [...GITHUB_HOSTS, ...PYPI_HOSTS, ...HF_HOSTS, OLLAMA_REGISTRY],
     rank: 3,
-    why: "Qwen4 leads Qwen3.8 on published coding benchmarks, but this 3-bit pack ties it on our compile test (16-18 of 23); first by speed, the fastest measured on an RTX 5080 (542 tok/s, 444 with autocomplete)",
+    why: "Qwen4 leads Qwen3.8 on published coding benchmarks, but this 3-bit pack ties it on our compile test (16-18 of 23); first by speed, the fastest measured on an RTX 5080 (542 tok/s on Linux, 444 with autocomplete)",
     licence: "Apache-2.0 (model), MIT (Basalt)",
   },
   {

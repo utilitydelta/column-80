@@ -581,6 +581,17 @@ export interface TarResult {
 }
 export type TarFn = (args: string[], signal?: AbortSignal) => Promise<TarResult>;
 
+/** Windows: the bsdtar Windows ships, by full path. A GNU tar earlier on PATH
+ *  (Git for Windows, MSYS2, Cygwin) cannot read a .zip, which every pinned
+ *  Windows runtime is. */
+function tarCommand(): string {
+  if (process.platform !== "win32") {
+    return "tar";
+  }
+  const root = process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows";
+  return path.win32.join(root, "System32", "tar.exe");
+}
+
 /** The system `tar` (GNU tar on Linux, bsdtar on macOS and Windows 10+). An
  *  abort kills it and rejects with AbortError. */
 export const systemTar: TarFn = (args, signal) =>
@@ -592,7 +603,7 @@ export const systemTar: TarFn = (args, signal) =>
     // Its own process group off Windows, so an abort also kills the gzip or xz
     // it spawned (which holds the output pipes open after tar itself dies).
     const group = process.platform !== "win32";
-    const child = spawn("tar", args, { stdio: ["ignore", "pipe", "pipe"], detached: group });
+    const child = spawn(tarCommand(), args, { stdio: ["ignore", "pipe", "pipe"], detached: group, windowsHide: true });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     const onAbort = (): void => {

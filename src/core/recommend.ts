@@ -4,7 +4,7 @@
 // rule. Pure and total: it never throws and never returns an option that fails a
 // gate. Contract: session-v97/m1-surface.md §3 and amendments A1, A5, A6.
 
-import { CATALOGUE, LLAMA_CPP_RELEASE, driverFloor } from "./catalogue";
+import { CATALOGUE, LLAMA_CPP_RELEASE, driverFloor, rowForPlatform } from "./catalogue";
 import type { CatalogueRow } from "./catalogue";
 import { compareVersions, machineSummary, platformKey } from "./machine";
 import type { Machine } from "./machine";
@@ -16,8 +16,11 @@ export const J2_COST_THRESHOLD = 0.15;
 export const J2_MIN_CTX = 16384;
 
 /** Platform keys where "Set it up for me" may run the managed runtime: only
- *  where a live J1 with a working spill check has passed (goal Invariant 6). */
-export const MANAGED_AUTOMATION: Readonly<Record<string, boolean>> = { "linux-x64": true };
+ *  where a live J1 with a working spill check has passed (goal Invariant 6).
+ *  win32-x64 (human decision 2026-12-19): its spill check is the device's VRAM
+ *  total plus a speed floor (verify.ts), since WDDM hides per-process VRAM; its
+ *  live J1 is the human's F5 run on the reference RTX 5080. */
+export const MANAGED_AUTOMATION: Readonly<Record<string, boolean>> = { "linux-x64": true, "win32-x64": true };
 
 /** The managed llama-server installer (session-v97 M2c). With it, a managed
  *  llama-server option whose `setUp` is "automatic" offers "Set it up for me";
@@ -253,7 +256,10 @@ export function recommend(machine: Machine, rows: readonly CatalogueRow[] = CATA
   try {
     const key = platformKey(machine);
     const eligible: Array<{ row: CatalogueRow; order: number }> = [];
-    rows.forEach((row, order) => {
+    rows.forEach((catalogueRow, order) => {
+      // This platform's measurements, so labels, the guide and the setup's
+      // speed check all see the numbers measured where they will run.
+      const row = rowForPlatform(catalogueRow, key);
       if (!row.gates.platforms.includes(key)) {
         return; // another platform's row: silent (A5)
       }

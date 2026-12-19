@@ -141,7 +141,9 @@ export async function resolvePlan(setup: ManagedSetup, deps: ResolveDeps): Promi
     }
   }
   // LD_LIBRARY_PATH is the runtime's folders only, never an inherited value.
-  const host: LaunchHost = { platform: process.platform, env: {} };
+  // Windows PATH also carries the system folders, so it keeps the supervisor's
+  // own (already allowlisted) PATH after the runtime's folders.
+  const host: LaunchHost = { platform: process.platform, env: process.platform === "win32" ? { PATH: process.env.PATH ?? "" } : {} };
   const substitute = (spec: LaunchSpec): LaunchSpec =>
     deps.testServer === undefined
       ? spec

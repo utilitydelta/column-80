@@ -90,6 +90,31 @@ export function tokSFloor(row: CatalogueRow): number | undefined {
 /** Under this fraction of the row's measured tok/s, the result is flagged. */
 export const BELOW_MEASURED_FRACTION = 0.8;
 
+/** Windows only: under this fraction of the row's measured tok/s the model is
+ *  taken to have spilled into system RAM, and the setup fails. Windows cannot
+ *  show per-process VRAM, and its driver spills silently instead of failing, so
+ *  speed is the evidence. A spill runs several times slower; a smaller card of
+ *  the same band runs at roughly 0.6-0.8x. A ratifiable default. */
+export const WINDOWS_SPILL_FRACTION = 0.35;
+
+/** The fix for a Windows spill, named in every failure that points at one. */
+export function windowsSpillFix(exe: string): string {
+  return `Windows moved part of the model into system RAM. Open NVIDIA Control Panel → Manage 3D settings → Program settings, add ${exe}, set CUDA – Sysmem Fallback Policy to Prefer No Sysmem Fallback, close other GPU-heavy apps, then run Set Up Models again`;
+}
+
+/** `nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits`
+ *  stdout to the MiB in use on every device, summed. Undefined when no line parses. */
+export function parseGpuMemoryUsed(stdout: string): number | undefined {
+  let used: number | undefined;
+  for (const raw of (typeof stdout === "string" ? stdout : "").split("\n")) {
+    const m = /^\s*(\d+)\s*(?:MiB)?\s*,/i.exec(raw);
+    if (m !== null) {
+      used = (used ?? 0) + Number(m[1]);
+    }
+  }
+  return used;
+}
+
 export type VerifyStage = "devices" | "readiness" | "residency" | "generation" | "fim" | "speed";
 
 export interface VerifyResult {
@@ -252,6 +277,7 @@ export async function verifySetup(input: VerifyInput, deps: VerifyDeps = {}): Pr
   const genBase = serverRoot(input.genBase);
   const fimBase = input.fimBase === undefined ? undefined : serverRoot(input.fimBase);
   const linux = input.platformKey.startsWith("linux");
+  const windows = input.platformKey.startsWith("win32");
 
   // (a) devices. Every failure here reads as the CPU case, because that is what
   // a server that cannot see a CUDA device does: it runs anyway, on the CPU.
@@ -306,6 +332,23 @@ export async function verifySetup(input: VerifyInput, deps: VerifyDeps = {}): Pr
       return fail("residency", `${SPILL}: pid ${input.genPid} holds ${heldMiB} MiB, the model needs at least ${row.weightMiB} MiB`);
     }
     log(`[runtime] verify ${row.id} residency: pid ${input.genPid} holds ${heldMiB} MiB on ${mine.length} GPU(s) (floor ${row.weightMiB ?? "unset"})`);
+  } else if (windows) {
+    // WDDM reports per-process VRAM as [N/A], so the device total stands in:
+    // a model that never reached the GPU leaves it short of the weights.
+    let usedMiB: number | undefined;
+    try {
+      const r = await run("nvidia-smi", ["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"]);
+      usedMiB = r.exitCode === 0 ? parseGpuMemoryUsed(r.stdout) : undefined;
+    } catch {
+      usedMiB = undefined;
+    }
+    if (usedMiB === undefined) {
+      log(`[runtime] verify ${row.id} residency: GPU memory unreadable on ${input.platformKey}; the speed check stands in`);
+    } else if (row.weightMiB !== undefined && usedMiB < row.weightMiB) {
+      return fail("residency", `${SPILL}: the GPU holds ${usedMiB} MiB in all, the model needs at least ${row.weightMiB} MiB. ${windowsSpillFix(input.exe)}`);
+    } else {
+      log(`[runtime] verify ${row.id} residency: the GPU holds ${usedMiB} MiB in all (floor ${row.weightMiB ?? "unset"}; per-process VRAM is not readable on Windows)`);
+    }
   } else {
     log(`[runtime] verify ${row.id} residency: not checked on ${input.platformKey} (no per-process VRAM there)`);
   }
@@ -457,6 +500,12 @@ export async function verifySetup(input: VerifyInput, deps: VerifyDeps = {}): Pr
     });
   }
   const measured = input.autocomplete ? row.fim?.tokS : row.measured?.tokS;
+  if (windows && measured !== undefined && tokS < WINDOWS_SPILL_FRACTION * measured) {
+    return fail("speed", `running at ${tokS} tok/s against ${measured} measured. ${windowsSpillFix(input.exe)}`, {
+      tokS,
+      ...(fimMs !== undefined ? { fimMs } : {}),
+    });
+  }
   const belowMeasured = measured !== undefined && tokS < BELOW_MEASURED_FRACTION * measured;
   log(
     `[runtime] verify ${row.id} ok: ${tokS} tok/s` +

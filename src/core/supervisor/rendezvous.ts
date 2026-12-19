@@ -110,6 +110,16 @@ export function rendezvousPaths(dir: string, platform: string = process.platform
 // ---- the environment a supervisor and its servers get -------------------------
 
 const ALLOWED_ENV = new Set(["PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "COLUMN80_STORE_DIR", "ELECTRON_RUN_AS_NODE"]);
+// Windows names its variables in any case (`Path`), and a process started
+// without `SystemRoot` cannot open a socket, nor find the store without
+// `LOCALAPPDATA`. None of these can redirect a library load the way the
+// Linux variables the allowlist keeps out can.
+const ALLOWED_ENV_WIN32 = new Set([
+  "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "TEMP", "TMP",
+  "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA",
+  "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES",
+  "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "COLUMN80_STORE_DIR", "ELECTRON_RUN_AS_NODE",
+]);
 
 /**
  * The environment the supervisor and every server it launches inherit: an
@@ -119,9 +129,18 @@ const ALLOWED_ENV = new Set(["PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "X
  * every `COLUMN80_SUPERVISOR_TEST*`, and `COLUMN80_RUNTIME_DIR`) pass only in
  * a non-release build.
  */
-export function supervisorEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+export function supervisorEnv(env: NodeJS.ProcessEnv, platform: string = process.platform): Record<string, string> {
   const out: Record<string, string> = {};
   const tests = !isReleaseBuild();
+  if (platform === "win32") {
+    for (const [k, v] of Object.entries(env)) {
+      const K = k.toUpperCase();
+      if (v !== undefined && (ALLOWED_ENV_WIN32.has(K) || (tests && (K.startsWith("COLUMN80_SUPERVISOR_") || K === "COLUMN80_RUNTIME_DIR")))) {
+        out[K === "PATH" ? "PATH" : k] = v;
+      }
+    }
+    return out;
+  }
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) {
       continue;
