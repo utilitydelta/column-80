@@ -70,11 +70,14 @@ const TIER_DESCRIPTIONS: Record<TierId, string> = {
   "below-12gb": "Below 12GB or no GPU: tab completion only, function generation disabled",
 };
 
-// With fimMode off no FIM model sits beside the generation model, so the one row
-// that names it says so. The 30B still overflows a 16GB card: partly on the GPU.
+// With fimMode off no FIM model sits beside the generation model, so no row may
+// promise tab completion. The 30B still overflows a 16GB card: partly on the
+// GPU. Below 12GB the tier runs only FIM, so with FIM off it runs nothing.
 const TIER_DESCRIPTIONS_FIM_OFF: Record<TierId, string> = {
   ...TIER_DESCRIPTIONS,
+  "24gb": "24GB+ VRAM: the 27B generation model runs fully on the GPU (tab completion off, untested)",
   "16gb-large-ram": "16GB VRAM, 32GB+ RAM: the 30B generation model, partly on the GPU (tab completion off)",
+  "below-12gb": "Below 12GB or no GPU: function generation disabled and tab completion off, so nothing runs",
 };
 
 // A tier forced by the hardwareTier setting: the row supplies the model

@@ -279,6 +279,21 @@ export async function listOpenAiModels(baseUrl: string, signal?: AbortSignal): P
   }
 }
 
+/**
+ * A `/models` id made safe to print: C0 and C1 controls, DEL, U+2028, U+2029
+ * and `=` become `\uXXXX`. The ids are server-chosen text. A newline in one
+ * would make a fail-closed tier message multi-line or write a forged `[carve]`
+ * line into the channel; an `=` would forge a `key=value` field such as
+ * `fnGen=enabled` inside a real line. Display only: gating and requests use
+ * the raw id.
+ */
+export function printableModelId(id: string): string {
+  return id.replace(
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029=]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 async function streamChat(
   config: ChatEndpoint,
   params: InstructGenerateParams,

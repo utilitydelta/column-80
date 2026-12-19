@@ -39,7 +39,7 @@ import {
 } from "../core/budgetProfile";
 import { resolveTier, startOllamaTerminal } from "./firstRun";
 import { InstructGenerateFn, hasModel, listModels } from "../core/ollama";
-import { listOpenAiModels, makeCloudInstruct, makeLocalOpenAiInstruct } from "../core/cloudInstruct";
+import { listOpenAiModels, makeCloudInstruct, makeLocalOpenAiInstruct, printableModelId } from "../core/cloudInstruct";
 import { makeAnthropicInstruct } from "../core/anthropicInstruct";
 import { CLAUDE_CODE, claudeModelLabel, makeClaudeCodeInstruct } from "../core/claudeCodeInstruct";
 import { callRootPosition, runPostAcceptOracle } from "./oracleSurface";
@@ -1611,7 +1611,7 @@ async function buildLocalOpenAiFnGenService(
     );
   }
 
-  const sample = models.slice(0, 3).join(", ") + (models.length > 3 ? ", ..." : "");
+  const sample = models.slice(0, 3).map(printableModelId).join(", ") + (models.length > 3 ? ", ..." : "");
   // ADOPTED when the user never chose a model and the server serves exactly
   // one: llama-server and Basalt load one model per process, and its id is the
   // server's own name for it, not an Ollama tag the user could have typed.
@@ -1619,10 +1619,10 @@ async function buildLocalOpenAiFnGenService(
   if (explicit) {
     if (!models.includes(config.model)) {
       carveLog(
-        `[carve] tier=local-openai host=${baseUrl} model=${config.model} fnGen=disabled reason=model-missing available=${sample}`,
+        `[carve] tier=local-openai host=${baseUrl} model=${printableModelId(config.model)} fnGen=disabled reason=model-missing available=${sample}`,
       );
       return closed(
-        `Function generation is disabled: ${baseUrl} does not serve model "${config.model}" (available: ${sample}).`,
+        `Function generation is disabled: ${baseUrl} does not serve model "${printableModelId(config.model)}" (available: ${sample}).`,
         false,
       );
     }
@@ -1649,7 +1649,7 @@ async function buildLocalOpenAiFnGenService(
     ? (params) => rawGenerate({ ...params, model: adoptedModel })
     : rawGenerate;
   carveLog(
-    `[carve] tier=local-openai host=${baseUrl} model=${config.model}${adopted ? " source=server-models" : ""} fnGen=enabled`,
+    `[carve] tier=local-openai host=${baseUrl} model=${printableModelId(config.model)}${adopted ? " source=server-models" : ""} fnGen=enabled`,
   );
   return {
     service: new FnGenService(config, generateFn, log),

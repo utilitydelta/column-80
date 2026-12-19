@@ -27,7 +27,7 @@ const { bundleActivation } = require("./.activation-stub.cjs");
 const core = bundleCore(
   "impl-v96-p2-core",
   `export { isLocalOpenAiBase, isLoopbackHost, isRemoteApiBase } from "../src/core/config";
-export { makeLocalOpenAiInstruct, makeCloudInstruct, listOpenAiModels, LOCAL_OPENAI } from "../src/core/cloudInstruct";
+export { makeLocalOpenAiInstruct, makeCloudInstruct, listOpenAiModels, LOCAL_OPENAI, printableModelId } from "../src/core/cloudInstruct";
 export { providerKnown, modelClassFor } from "../src/core/budgetProfile";
 export { HttpStatusError } from "../src/core/errorBound";
 `,
@@ -1046,4 +1046,28 @@ test("P1-R3 a dismissed picker changes nothing", async () => {
   const r = await firstRun(async () => undefined);
   assert.equal(r.changed, 0);
   assert.equal(r.listed, 0);
+});
+
+// R1 (review-v96-p2): `/models` ids are server text. printableModelId is the
+// display form; gating and requests keep the raw id.
+test("R1 printableModelId escapes newline, tab, DEL and U+2028; a plain id is unchanged", () => {
+  const p = C.printableModelId;
+  assert.equal(p("qwen3-coder:30b"), "qwen3-coder:30b");
+  assert.equal(p("Qwen/Qwen3-Coder-30B-A3B-Instruct-GGUF"), "Qwen/Qwen3-Coder-30B-A3B-Instruct-GGUF");
+  assert.equal(p("a\nb"), "a\\u000ab");
+  assert.equal(p("a\tb"), "a\\u0009b");
+  assert.equal(p("a\x7fb"), "a\\u007fb");
+  assert.equal(p("a\u2028b"), "a\\u2028b");
+  assert.equal(p("a\u2029b\u0085"), "a\\u2029b\\u0085");
+  assert.equal(p("a\r\nb").includes("\n"), false);
+  assert.equal(p("x fnGen=enabled"), "x fnGen\\u003denabled", "no forged key=value field");
+});
+
+test("R1 a single weird id is still adopted raw and printed escaped", async () => {
+  const weird = "evil\nmodel";
+  const r = await build({ localApiBase: "http://127.0.0.1:8080/v1" }, [weird]);
+  assert.equal(r.tier.fnGenEnabled, true, "one-model server: adopted, gating unchanged");
+  assert.equal(r.config.model, weird, "the request id stays raw");
+  assert.ok(r.lines.every((l) => !l.includes("\n")), JSON.stringify(r.lines));
+  assert.ok(r.lines.some((l) => l.includes("model=evil\\u000amodel source=server-models fnGen=enabled")), JSON.stringify(r.lines));
 });
