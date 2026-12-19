@@ -1072,6 +1072,53 @@ developer keeps typing reads as helpful or as flicker.
 - **De-nest transform**: parked by the user; drop-timing caveat recorded.
 - **Constrained decoding** and **machine-applicable rustc fixes**: REFUTED as written. See Rejected.
 
+### 92. Set Up Models: what session-v97 did not reach
+
+Session-v97 shipped the hardware probe, the pinned catalogue, the recommender (smartest first),
+Set Up Models, the first-run offer and the one-click managed llama-server on Linux x64 with an
+NVIDIA GPU, PROVEN live on an RTX 5080 (three scenarios plus idle exit, `session-v97/live/m2-j1/`).
+Its goal (`session-v97/goal.md`) carries three milestones that did not start:
+
+- **M3, Basalt managed.** Basalt + Qwen4 ranks above Qwen3.8 on RTX 50 cards but sorts behind it
+  while `awaitingLiveCheck` is set. A live J1 through the managed flow clears the flag and sets
+  Basalt's residency floor (it keeps experts in RAM, so the weight-size floor does not apply).
+- **M4, the catalogue-measure harness.** The 23-site compile test cannot rank models (a 2025 model
+  scores 18/23 too; Qwen4 ranged 16 to 18 across runs). The harness needs a larger, harder set.
+- **M5, Windows and macOS.** The managed path is gated to `linux-x64`; Windows needs the `.zip`
+  runtime flags, rendezvous naming and the uninstall budget, and a live pass. Mac Ollama rows are
+  unmeasured.
+
+Waiting on the human, all built under direction 2026-12-19: S41 (pinned, verified downloads from
+named hosts), S42 (the first-run offer as the top tier-picker item), S43 (a frozen m1b row rebound
+when the managed installer turned on), the J2 threshold (15%) and faster-first pair order,
+`RAM_REPORTING_SLACK` and `UNKNOWN_DISK_PASSES`. None is in `docs/supersessions.md` yet. Deferred
+findings carry their content in `session-v97/scraps.md`.
+
+### 93. Muse-Glimmer-1.5-30B: the smartest model that might fit, unmeasured
+
+Meta's dense 30B, released 2026-12-18, Apache-2.0: AA Intelligence Index 34 against Qwen4's 25
+and Qwen3.8's 20 (all at xhigh), trained for 4-bit (QAD), so its 15.7 GB Q4 GGUF should lose
+little, with a 1.88 GB DFlash2 drafter (`unsloth/Muse-Glimmer-1.5-30B-GGUF`). Three unknowns stop
+it being a row:
+
+- **No reasoning-off mode.** The minimum effort is `low` and nothing is published at `low`; xhigh
+  spends 66K output tokens a task. Our product generates one function with reasoning off.
+- **Fit.** Unsloth puts the 4-bit at about 17 GB with a short context; an RTX 5080 has 16.3 GiB.
+  24 and 32 GB cards hold it.
+- **Runtime.** Meta's card says native llama.cpp support is not upstream; b13435 may not load it.
+
+The spike, about 35 minutes on the 5080 (17.6 GB download): load on b13435, residency at 16K and
+8K context, then the 23-site compile test at `low` (compile rate, thinking tokens per function,
+wall time per function) against Qwen3.8. Deferred by the human 2026-12-19 ("spike it later").
+
+### 94. Smarter models that fit a class and are not in the catalogue
+
+From `session-v97/research/model-intelligence.md` §6: Qwen4 35B-A3B through llama.cpp with experts
+in system RAM (`-ncmoe`) for NVIDIA 8, 12 and 24 GB (8 GB needs about 32 GB of RAM); Basalt's
+STQ-2.75 (12 GB) and STQ-2.5 (8 GB) Qwen4 packs; Qwen3.8-Flash-Next for 128 GB Macs. Each needs
+pinned digests and a live measurement before it is offered. The 16 GB `-ncmoe` arm can be measured
+on the 5080 as a proxy for the 12 GB arithmetic.
+
 ## 2. Decisions waiting on the human
 
 ### 89. Buy a real TypeScript lexer for 34KB, or keep guessing
