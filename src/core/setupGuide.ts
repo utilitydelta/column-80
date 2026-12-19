@@ -11,7 +11,7 @@ import * as path from "path";
 import { BASALT_PYTHON, FIM_ROW, LLAMA_CPP_RELEASE, artifactsFor, downloadBytesFor, driverFloor, loopbackArgs } from "./catalogue";
 import type { Artifact, CatalogueRow } from "./catalogue";
 import { FIM_NUM_CTX } from "./budgetProfile";
-import { machineSummary, platformKey } from "./machine";
+import { compareVersions, machineSummary, platformKey } from "./machine";
 import type { Machine } from "./machine";
 import type { Option } from "./recommend";
 
@@ -112,6 +112,19 @@ function beforeYouStart(c: Ctx): string[] {
     if (floor) {
       const have = machine.gpu ? `this machine has ${machine.gpu.driverVersion}` : "no NVIDIA driver was found on this machine";
       items.push(`- NVIDIA driver ${floor} or newer; ${have}.`);
+    }
+    // A driver past the floor can still sit in a blocked range; the floor line
+    // alone would tell that user they are fine.
+    const gpu = machine.gpu;
+    for (const b of gpu ? (row.gates.blockedDrivers ?? []) : []) {
+      if (b.platforms && !b.platforms.includes(c.key)) {
+        continue;
+      }
+      if (gpu && compareVersions(gpu.driverVersion, b.from) >= 0 && compareVersions(gpu.driverVersion, b.below) < 0) {
+        items.push(
+          `- This driver (${gpu.driverVersion}) is in a blocked range, ${b.from} builds before ${b.below}: ${b.why}. Update to ${b.below} or newer.`,
+        );
+      }
     }
     if (row.gates.minGlibc && machine.platform === "linux") {
       items.push(

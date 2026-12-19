@@ -10,6 +10,7 @@ import { DOCUMENT_SCHEMES, canMintEntries, isDocumentScheme } from "./documentSc
 import { FimCompletionProvider, REAL_SCOPE_HOOKS } from "./completionProvider";
 import { registerContextPanel } from "./contextPanel";
 import { offerRaHoverCapFix, offerRaSnippetFix, registerFirstRun, startOllamaTerminal } from "./firstRun";
+import { makeManagedOffer, registerSetupModels, registerSetupNudge } from "./setupModels";
 import { registerCriticize } from "./criticize";
 import { registerCriticizeAdvise } from "./criticizeAdviseCommand";
 import { registerFnGen, resolveFunctionAtCursor, resolvePrefill } from "./fnGen";
@@ -181,7 +182,22 @@ export function activate(context: vscode.ExtensionContext): void {
     ...modelGestures,
   });
   registerOracleSurface(context, output);
-  registerFirstRun(context, output, { fnGenModelChanged: modelGestures.refreshTier });
+  // Set Up Models (session-v97 M1, B8): the command; the first run's tier
+  // picker carries a "Set up the fastest models" item when something beats the
+  // configuration; an install past its first run gets a one-time status-bar
+  // nudge instead. No toast at activation. The nudge registers before
+  // the first run marks itself done. The probe names the remote host when there
+  // is one.
+  const setupDeps = {
+    probe: { remoteName: vscode.env.remoteName },
+    fnGenModelChanged: modelGestures.refreshTier,
+  };
+  registerSetupModels(context, output, setupDeps);
+  registerSetupNudge(context, output, setupDeps);
+  registerFirstRun(context, output, {
+    fnGenModelChanged: modelGestures.refreshTier,
+    managedOffer: makeManagedOffer(context, output, setupDeps),
+  });
   // Dictate-then-FIM: the resident recogniser starts here (after the model's ratified
   // download), and the gesture arms one intent on the provider per press.
   registerDictation(context, output, {

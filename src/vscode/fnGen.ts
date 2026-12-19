@@ -16,8 +16,11 @@ import { makeBlockReader } from "./blockReader";
 import { fileLabel } from "./contextPanel";
 import { attachRunStart, attachedCandidateIndex, declarationHeadLine, hasDocumentSymbolShape } from "../core/symbols";
 import { TierSelection, applyTier } from "../core/tiers";
+import { CATALOGUE } from "../core/catalogue";
+import { afterTransition } from "./setupTransition";
 import {
   CloudFnGenConfig,
+  LOCAL_OPENAI_LOOPBACK_RULE,
   LocalOpenAiFnGenConfig,
   fnGenModelClass,
   injectedContextStop,
@@ -1453,6 +1456,12 @@ export async function buildFnGenService(
     explicit ? undefined : (base) => boundedList(lister, base),
   );
   const config = applyTier(readFnGenConfig(), selection, explicit);
+  // A model Set Up Models chose from the catalogue carries the row's think flag,
+  // as a tier row's model carries the tier's. The user's own fnGenThinking wins.
+  const catalogueThink = CATALOGUE.find((r) => r.runtime === "ollama" && r.ollamaTag === config.model)?.think;
+  if (config.think === undefined && catalogueThink !== undefined) {
+    config.think = catalogueThink;
+  }
   const recheck = catalogueUnknown ? { recheck: true as const } : {};
   if (!selection.fnGenEnabled) {
     return {
@@ -1590,7 +1599,7 @@ async function buildLocalOpenAiFnGenService(
   if (!isLocalOpenAiBase(baseUrl)) {
     carveLog(`[carve] tier=local-openai host=${baseUrl} fnGen=disabled reason=non-loopback`);
     return closed(
-      'Function generation is disabled: column80.localApiBase must be a local loopback http(s) URL (localhost, 127.0.0.1, or [::1]). For off-machine servers, set column80.fnGenProvider to "openai-compatible".',
+      `Function generation is disabled: ${LOCAL_OPENAI_LOOPBACK_RULE}`,
       false,
     );
   }
@@ -6067,7 +6076,11 @@ export function registerFnGen(
       // re-runs resolveTier + applyTier, so a tier or model setting
       // change re-derives the carve.
       if (e.affectsConfiguration("column80")) {
-        tierReady = rebuildLogged();
+        // A Set Up Models transition rebuilds once, after its last write, so no
+        // intermediate provider/model pair is ever built.
+        afterTransition("fngen-rebuild", () => {
+          tierReady = rebuildLogged();
+        });
       }
     }),
     { dispose: () => service.dispose() },

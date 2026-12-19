@@ -35,12 +35,27 @@ Why cap the layers on a 16GB card? Left alone, Ollama swaps the two models with 
 ### First run
 
 1. It probes the hardware (killed after 3 seconds, so it can't hang).
-2. It offers a tier with its own pick preselected. Take the default and it re-checks on new hardware. Pick one and it sticks.
+2. It offers a tier with its own pick preselected. On a machine that can run something faster, **Set up the fastest models for this machine** sits above the tiers (see [Set Up Models](#set-up-models)). Take the default and it re-checks on new hardware. Pick one and it sticks.
 3. It offers each model download, one click each. Nothing downloads without that click.
 
 Ollama not running? It offers to start `ollama serve` in a terminal. **Column 80: Select Hardware Tier** reruns the whole lot any time.
 
 With `column80.fimMode` off and generation on a cloud, Claude Code, a remote Ollama or your own local server, first run skips all of it: no probe, no tier pick, no Ollama.
+
+### Set Up Models
+
+**Column 80: Set Up Models** looks at your machine (GPU, driver, VRAM, RAM, OS) and lists what it can run, best first. Each line says what you get: the model, its speed, and whether autocomplete runs beside it. Where autocomplete costs the big model real speed or context, you get both lines, the faster one without autocomplete first, and you choose. The one you're running now is marked `(current)`. Nothing downloads until you click a Download button.
+
+- **Pick an Ollama option** (the Mac models): **Set it up for me** downloads it through Ollama, one Download click, and switches generation to it. Decline the download and nothing changes.
+- **Pick a llama-server or Basalt option**: you get **Show me the steps**, a guide in a new tab written for this machine. Exact download links pinned to the version we measured, the sha256 to check each one against, the launch command, and anything you need to do first (a driver update, a newer OS). One-click setup for these arrives in a later release.
+- **Connect to a server I started**: type the server's address (default `http://127.0.0.1:8080/v1`) and generation goes to it. It has to be on this machine; anything else is refused. No settings.json.
+- **Turn autocomplete off** (or **on**): flips `column80.fimMode`. Off gives the generation model the whole GPU.
+- **Use Ollama (the tier picker)**: the old tier flow, below.
+- **Needs a newer NVIDIA driver** and **Why are some models missing?** say what this machine lacks for the models it doesn't list. A driver is the one you can fix, so those lines open the steps.
+
+On first run, when Column 80 finds a better setup for this machine than the default, the tier picker below gets one extra line at the top: **Set up the fastest models for this machine**, with the best option and your machine beside it. Pick it for the list above; pick a tier and first run carries on as it always has. Upgrading from an older Column 80? You get a **Set Up Models** button in the status bar instead, once. Already on a cloud provider, Claude Code or your own server? Neither turns up.
+
+In a remote window (SSH, WSL, a dev container) the options are for the remote machine's hardware, and the list says so.
 
 ### Nothing's happening
 
@@ -354,7 +369,7 @@ The tier only switches reasoning off when Ollama runs on this machine. With `col
 
 ## Commands and keys
 
-Everything's under **Column 80** in the command palette. The editor right-click menu has Generate Function Body, Repair Function Body, Generate Tests (TDD), Run TDD Tests, Run Covering Tests and the four Add to Model Context commands. Palette only: Toggle FIM Autocomplete, Dictate the Next Block, Select Microphone, Download Speech Model, Tighten Doc Comment, Criticize Function, Review Function (model), Select Hardware Tier, Cancel Running Task (also on the status bar).
+Everything's under **Column 80** in the command palette. The editor right-click menu has Generate Function Body, Repair Function Body, Generate Tests (TDD), Run TDD Tests, Run Covering Tests and the four Add to Model Context commands. Palette only: Set Up Models, Toggle FIM Autocomplete, Dictate the Next Block, Select Microphone, Download Speech Model, Tighten Doc Comment, Criticize Function, Review Function (model), Select Hardware Tier, Cancel Running Task (also on the status bar).
 
 Shipped keys: **Enter** and **Escape** accept and reject a diff preview, **Escape** also dismisses a scoped or dictated ghost and cancels dictation, and **Shift+Alt+D** dictates. Nothing else has a default key. Bind what you use in **Preferences: Open Keyboard Shortcuts**, search `column80`.
 

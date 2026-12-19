@@ -57,9 +57,45 @@ export interface FirstRunDeps {
    *  session may not be using: a download landed, or the GGUF tag stands in for
    *  an MLX build that is not there. The session re-resolves its tier on it. */
   fnGenModelChanged?: () => void;
+  /** The Set Up Models entry the FIRST RUN's tier picker carries (session-v97
+   *  S42, m1-surface.md B8). Asked once, after the probe and before the picker;
+   *  an item puts "Set up the fastest models for this machine" at the top of the
+   *  same QuickPick, so the first run still asks exactly once. Unset, or
+   *  resolving to undefined: the picker is today's, byte for byte. Production
+   *  wires `makeManagedOffer` from setupModels.ts. The Select Hardware Tier
+   *  command never carries it. */
+  managedOffer?: () => Promise<ManagedOfferItem | undefined>;
 }
 
-const FIRST_RUN_KEY = "column80.firstRunDone";
+/** The extra first-run picker item (B8). `open` runs Set Up Models, which owns
+ *  everything after the pick, "Use Ollama (the tier picker)" included. */
+export interface ManagedOfferItem {
+  label: string;
+  description: string;
+  detail: string;
+  open: () => Promise<void>;
+}
+
+/** "dismissed" when the tier picker was dismissed and the flow changed
+ *  nothing; undefined otherwise. Set Up Models' "Use Ollama" reads it to undo
+ *  its provider switch on Escape. */
+export type TierFlowOutcome = "dismissed" | undefined;
+
+export const FIRST_RUN_KEY = "column80.firstRunDone";
+/** One automatic Set Up Models offer per host (S42): the first run's picker
+ *  item or the upgraders' status-bar nudge, never both. Written up front with
+ *  FIRST_RUN_KEY when a first run carries the item, so a second window that
+ *  sees the first run done also sees the offer spent. */
+export const SETUP_OFFER_SHOWN_KEY = "column80.setupOfferShown";
+
+/** Contexts whose activation started a first run carrying the Set Up Models
+ *  item. The upgraders' nudge reads it so one activation never offers twice,
+ *  whichever registers first. */
+const firstRunOfferThisSession = new WeakSet<object>();
+
+export function firstRunOfferedThisSession(context: vscode.ExtensionContext): boolean {
+  return firstRunOfferThisSession.has(context);
+}
 
 // Honest one-liners per tier for the QuickPick; package.json's
 // enumDescriptions carry the same facts for the settings UI.
@@ -186,7 +222,7 @@ export async function runFirstRunFlow(
   context: vscode.ExtensionContext,
   output: vscode.OutputChannel,
   deps: FirstRunDeps = {},
-): Promise<void> {
+): Promise<TierFlowOutcome> {
   void context;
   const fimConfig = readConfig();
   const fimEnabled = fimConfig.fimMode !== "off";
@@ -230,9 +266,16 @@ export async function runFirstRunFlow(
   const computed = computeTier(probe.vramMB, probe.ramMB, memory);
   output.appendLine(tierLogLine(computed, probe.vramMB, probe.ramMB, "auto", { fimEnabled }));
 
-  const picked = await pickTier(computed, fimEnabled);
+  const extra = deps.managedOffer === undefined ? undefined : await managedOfferItem(deps.managedOffer, output);
+  const picked = await pickTier(computed, fimEnabled, extra);
+  if (picked === "setup") {
+    // Set Up Models from the first run's one ask; it runs the tier flow itself
+    // if the user picks Ollama there.
+    await extra?.open();
+    return;
+  }
   if (picked === undefined) {
-    return; // dismissed: change nothing, ask nothing
+    return "dismissed"; // dismissed: change nothing, ask nothing
   }
   let selection = computed;
   if (picked === "auto" && readTierConfig().hardwareTier !== "auto") {
@@ -395,10 +438,30 @@ async function ggufStandsIn(
 
 // The computed tier leads as the preselected default; every tier stays
 // pickable as an override, described honestly (24gb says provisional).
-async function pickTier(computed: TierSelection, fimEnabled: boolean): Promise<TierId | "auto" | undefined> {
-  type Item = vscode.QuickPickItem & { value: TierId | "auto" };
+/** A seam that throws must not cost the user the tier picker: no item. */
+async function managedOfferItem(
+  offer: () => Promise<ManagedOfferItem | undefined>,
+  output: vscode.OutputChannel,
+): Promise<ManagedOfferItem | undefined> {
+  try {
+    return await offer();
+  } catch (err) {
+    output.appendLine(`[setup] first-run offer failed: ${escapeBreaks(String(err))}`);
+    return undefined;
+  }
+}
+
+async function pickTier(
+  computed: TierSelection,
+  fimEnabled: boolean,
+  extra?: ManagedOfferItem,
+): Promise<TierId | "auto" | "setup" | undefined> {
+  type Item = vscode.QuickPickItem & { value: TierId | "auto" | "setup" };
   const descriptions = fimEnabled ? TIER_DESCRIPTIONS : TIER_DESCRIPTIONS_FIM_OFF;
   const items: Item[] = [
+    ...(extra === undefined
+      ? []
+      : [{ label: extra.label, description: extra.description, detail: extra.detail, value: "setup" as const }]),
     {
       label: `$(check) Use detected tier: ${computed.id}`,
       // computeTier only ever emits a TierId; the "cloud" selection is
@@ -582,10 +645,13 @@ export function registerFirstRun(
   output: vscode.OutputChannel,
   deps: FirstRunDeps = {},
 ): void {
+  // The Set Up Models item belongs to the first run only (B8); the command is
+  // the tier picker the user asked for by name.
+  const commandDeps: FirstRunDeps = deps.managedOffer === undefined ? deps : { ...deps, managedOffer: undefined };
   context.subscriptions.push(
     vscode.commands.registerCommand("column80.selectHardwareTier", async () => {
       try {
-        await runFirstRunFlow(context, output, deps);
+        await runFirstRunFlow(context, output, commandDeps);
       } catch (err) {
         output.appendLine(`[carve] tier flow failed: ${String(err)}`);
         void vscode.window.showWarningMessage(
@@ -598,6 +664,10 @@ export function registerFirstRun(
     // Marked done up front: a flow the user dismisses still counts as the
     // one automatic ask; the command stays available forever.
     void context.globalState.update(FIRST_RUN_KEY, true);
+    if (deps.managedOffer !== undefined) {
+      firstRunOfferThisSession.add(context);
+      void context.globalState.update(SETUP_OFFER_SHOWN_KEY, true);
+    }
     void runFirstRunFlow(context, output, deps).catch((err) =>
       output.appendLine(`[carve] tier flow failed: ${String(err)}`),
     );

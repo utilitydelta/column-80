@@ -422,6 +422,12 @@ export function readCloudConfig(): CloudFnGenConfig | undefined {
   return { provider, label: preset.label, baseUrl: override !== "" ? override : preset.baseUrl, apiKey };
 }
 
+/** What a `local-openai` base must be, in the words every refusal uses: the
+ *  service builder's disabled message and Set Up Models' "Connect to a server I
+ *  started" refusal say the same sentence. */
+export const LOCAL_OPENAI_LOOPBACK_RULE =
+  'column80.localApiBase must be a local loopback http(s) URL (localhost, 127.0.0.1, or [::1]). For off-machine servers, set column80.fnGenProvider to "openai-compatible".';
+
 /** The loopback OpenAI-compatible fn-gen backend (`fnGenProvider: "local-openai"`).
  *  A blank `baseUrl` is kept, not filtered: the service builder fails closed with
  *  a message naming `column80.localApiBase`, the same pattern `readCloudConfig`

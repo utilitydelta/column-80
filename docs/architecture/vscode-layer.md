@@ -16,7 +16,8 @@ Per-file responsibilities:
 - `fnGen.ts`: span resolution, the generate command, tier gate, the TDD gesture pair, and `ProposalPresenter`, the extension's single proposal write path (see [fn-generation](fn-generation.md)).
 - `contextPanel.ts`: the Model Context tree view, the lost-block rendering and toast, the gesture commands, and the workspace subscriptions (change, close, rename, delete) that keep every block's range live. Mechanism only; feel is human territory. `blockReader.ts` sits beside it as the vscode-free payload reader (see [context-blocks](context-blocks.md)).
 - `oracleSurface.ts`: the post-accept flow, the edit-site annotation (the only on-screen surface; no diagnostics are published), and the repair execution loop (see [compiler-oracle](compiler-oracle.md)).
-- `firstRun.ts`: tier flow, QuickPick, ratified pulls, `resolveTier`, `buildFnGenService` (see [hardware-tiers](hardware-tiers.md)).
+- `firstRun.ts`: tier flow, QuickPick, ratified pulls, `resolveTier`, `buildFnGenService` and the optional `managedOffer` seam that puts a Set Up Models item at the top of the first-run tier picker (see [hardware-tiers](hardware-tiers.md)).
+- `setupModels.ts`: `Column 80: Set Up Models`, the first-run tier picker's "Set up the fastest models" item (`makeManagedOffer`), and the upgraders' one-time status-bar nudge. Probe v2, `recommend` and `renderGuide` decide; this file turns the recommendation into a QuickPick, a guide into an untitled markdown tab, and a pick into a settings write or a ratified Ollama pull through `offerModelPull`. Emits `[setup]` (see [hardware-tiers](hardware-tiers.md)).
 - `extractors.ts`: the extractor registry - `extractorFor(languageId)` is what every injection gate keys on, deliberately separate from `oracleFor` (a language can carry a checker before it has a resolver). Also home to the vscode-touching runner factories the transports deliberately do not contain.
 - `raExtractor.ts` / `tsExtractor.ts` / `csExtractor.ts` / `pyExtractor.ts`: the product surface transports, one per language, each reusing the user's already-running language server through the vscode command API - no rival server is ever spawned (see [surface-injection](surface-injection.md)).
 - `config.ts`: settings readers. Model tags and apiBase are settings; sampling knobs and `numGpu` stay core constants. Detects whether `fnGenModel` was explicitly set (any scope), which feeds `applyTier`.
@@ -89,6 +90,7 @@ One output channel, six prefixes, fixed taxonomy:
 | `[oracle]` | check runs, skips, parse drops, queue events |
 | `[repair]` | eligibility refusals with reasons, round decisions, surfaces, gate closures |
 | `[carve]` | probe results, tier selection, pull offered/ratified/declined/done |
+| `[setup]` | probe v2's machine line, Set Up Models: options shown, every pick, guide opened, settings applied or refused, the first-run picker item and the upgrade nudge shown or skipped and why |
 | `[tdd]` | test generation, testability refusals, snippet insertion, test-rung verdicts |
 | `[diag]` | `column80.dumpCompletionItems`, on demand only |
 | `[dictate]` | the dictation gesture: press, mic live, stop, heard, backticks, intent, ghost served/accepted/dismissed, the per-gesture timings line, the recogniser's life, the model download |

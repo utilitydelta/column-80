@@ -94,6 +94,10 @@ export interface CatalogueRow {
   /** Empty for ollama rows. */
   artifacts: Artifact[];
   ollamaTag?: string;
+  /** Ollama rows: the `think` value fn-gen sends for `ollamaTag`. These models
+   *  reason by default on Ollama, and reasoning is billed to maxTokens, so the
+   *  rows set false the way the tier table does for qwen3.8. */
+  think?: boolean;
   /** Oldest Ollama that runs `ollamaTag`. */
   ollamaMinVersion?: string;
   /** Gen launch args without FIM (managed rows). */
@@ -636,6 +640,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     gates: { platforms: ["darwin-arm64"], minRamGB: 64, minDiskGB: 39 },
     artifacts: [],
     ollamaTag: "qwen4:35b-a3b-dflash2-nvfp4",
+    think: false,
     ollamaMinVersion: "0.40.12",
     launch: [],
     ctx: 16384,
@@ -654,6 +659,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     gates: { platforms: ["darwin-arm64"], minRamGB: 32, minDiskGB: 22 },
     artifacts: [],
     ollamaTag: "qwen3.8:27b-dflash2-nvfp4",
+    think: false,
     ollamaMinVersion: "0.40.12",
     launch: [],
     ctx: 16384,
@@ -672,6 +678,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     gates: { platforms: ["darwin-arm64"], minRamGB: 24, minDiskGB: 18 },
     artifacts: [],
     ollamaTag: "gemma4:26b-nvfp4",
+    think: false,
     ollamaMinVersion: "0.40.0",
     launch: [],
     ctx: 16384,
@@ -689,6 +696,7 @@ export const CATALOGUE: readonly CatalogueRow[] = [
     gates: { platforms: ["darwin-arm64"], minRamGB: 16, minDiskGB: 10 },
     artifacts: [],
     ollamaTag: "gemma4:12b-mlx",
+    think: false,
     ollamaMinVersion: "0.40.0",
     launch: [],
     ctx: 16384,

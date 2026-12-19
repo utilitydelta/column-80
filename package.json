@@ -95,6 +95,11 @@
         "category": "Column 80"
       },
       {
+        "command": "column80.setUpModels",
+        "title": "Set Up Models",
+        "category": "Column 80"
+      },
+      {
         "command": "column80.contextAddFile",
         "title": "Add File to Model Context",
         "category": "Column 80",
