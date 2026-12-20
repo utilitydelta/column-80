@@ -1484,8 +1484,11 @@ test("contract [docs/c80-cli/README.md]: documents all v0.6.0 capabilities and r
   );
 });
 
-test("contract [docs/cli-roadmap.md]: documents Session 4E (v0.6.0) alongside completed Session 4D (v0.5.0)", () => {
-  assert.ok(fs.existsSync(CLI_ROADMAP_PATH), `missing ${CLI_ROADMAP_PATH}`);
+test("contract [docs/cli-roadmap.md]: documents Session 4E (v0.6.0) alongside completed Session 4D (v0.5.0)", (t) => {
+  if (!fs.existsSync(CLI_ROADMAP_PATH)) {
+    t.skip("docs/cli-roadmap.md retired to private ../column-80-bots/docs/roadmap.md");
+    return;
+  }
   const content = fs.readFileSync(CLI_ROADMAP_PATH, "utf8");
 
   // Session 4D (`v0.5.0`) remains Done.

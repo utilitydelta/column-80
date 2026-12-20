@@ -21,7 +21,6 @@ dist/tsWorker.cjs
 scripts/**
 package-lock.json
 AGENTS.md
-ARCHITECTURE.md
 **/.index.md
 **/*.map
 **/*.ts

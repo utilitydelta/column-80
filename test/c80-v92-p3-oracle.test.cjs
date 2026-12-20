@@ -1422,8 +1422,11 @@ test("contract [6D.5 docs/c80-cli/README.md]: explicitly documents all v0.7.0 ca
   }
 });
 
-test("contract [6D.6 docs/cli-roadmap.md]: records Session 4F (v0.7.0) as shipped/delivered alongside 4D and 4E", () => {
-  assert.ok(fs.existsSync(CLI_ROADMAP_PATH), `missing ${CLI_ROADMAP_PATH}`);
+test("contract [6D.6 docs/cli-roadmap.md]: records Session 4F (v0.7.0) as shipped/delivered alongside 4D and 4E", (t) => {
+  if (!fs.existsSync(CLI_ROADMAP_PATH)) {
+    t.skip("docs/cli-roadmap.md retired to private ../column-80-bots/docs/roadmap.md");
+    return;
+  }
   const content = fs.readFileSync(CLI_ROADMAP_PATH, "utf8");
   const lines = content.split(/\r?\n/);
 

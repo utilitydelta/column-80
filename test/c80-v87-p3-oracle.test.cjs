@@ -1183,8 +1183,11 @@ test("contract [docs/c80-cli/README.md]: documents v0.4.0 features (refs, verbat
   );
 });
 
-test("contract [docs/cli-roadmap.md]: marks Session 4B (v0.3.0) Done and documents Session 4C (v0.4.0 Direct-to-Edit Confidence)", () => {
-  assert.ok(fs.existsSync(CLI_ROADMAP_PATH), `missing ${CLI_ROADMAP_PATH}`);
+test("contract [docs/cli-roadmap.md]: marks Session 4B (v0.3.0) Done and documents Session 4C (v0.4.0 Direct-to-Edit Confidence)", (t) => {
+  if (!fs.existsSync(CLI_ROADMAP_PATH)) {
+    t.skip("docs/cli-roadmap.md retired to private ../column-80-bots/docs/roadmap.md");
+    return;
+  }
   const content = fs.readFileSync(CLI_ROADMAP_PATH, "utf8");
 
   // Session 4B (v0.3.0) must be Done (never In Progress)

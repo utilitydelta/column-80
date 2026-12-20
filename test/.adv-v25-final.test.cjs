@@ -78,8 +78,8 @@ test("F1 prose: a markdown ghost is not refused outright", async () => {
   );
 });
 
-test("F1b prose: the refusal rate over this repo's own ARCHITECTURE.md is not 100%", async () => {
-  const doc = fs.readFileSync(path.join(__dirname, "..", "ARCHITECTURE.md"), "utf8");
+test("F1b prose: the refusal rate over this repo's own docs/user-manual.md is not 100%", async () => {
+  const doc = fs.readFileSync(path.join(__dirname, "..", "docs", "user-manual.md"), "utf8");
   const lines = doc
     .split("\n")
     .filter((l) => l.trim() !== "" && !l.startsWith("#") && !l.startsWith("|") && !l.startsWith("```") && l.length > 40);

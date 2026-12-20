@@ -786,7 +786,11 @@ test("Control: assertZeroVscodeCodeRefs passes on built dist bundles and rejects
   );
 });
 
-test("Control: docs/cli-roadmap.md preserves the Deferred MCP/hooks/optional-tests row and detail section", () => {
+test("Control: docs/cli-roadmap.md preserves the Deferred MCP/hooks/optional-tests row and detail section", (t) => {
+  if (!fs.existsSync(CLI_ROADMAP_PATH)) {
+    t.skip("docs/cli-roadmap.md retired to private ../column-80-bots/docs/roadmap.md");
+    return;
+  }
   const roadmap = fs.readFileSync(CLI_ROADMAP_PATH, "utf8");
   const deferredRow = roadmap
     .split(/\r?\n/)
@@ -1216,7 +1220,11 @@ test("Docs parity: SKILL-template.md and docs/c80-cli/README.md document all v0.
   }
 });
 
-test("Roadmap: docs/cli-roadmap.md records Session 4H (v0.7.2) as Done referencing session-v94/goal.md without losing the Deferred MCP/hooks row", () => {
+test("Roadmap: docs/cli-roadmap.md records Session 4H (v0.7.2) as Done referencing session-v94/goal.md without losing the Deferred MCP/hooks row", (t) => {
+  if (!fs.existsSync(CLI_ROADMAP_PATH)) {
+    t.skip("docs/cli-roadmap.md retired to private ../column-80-bots/docs/roadmap.md");
+    return;
+  }
   const roadmap = fs.readFileSync(CLI_ROADMAP_PATH, "utf8");
 
   // 1. Overview table row for 4H (v0.7.2)

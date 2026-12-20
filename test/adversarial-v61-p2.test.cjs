@@ -332,11 +332,19 @@ test("cancellation: explainFinding does not disguise a cancel as a model that ne
 // ===========================================================================
 test("docs: no shipped document carries the superseded world precision", () => {
   const stale = [];
-  for (const rel of ["docs/architecture/criticize.md", "docs/user-manual.md", "CHANGELOG.md"]) {
-    const text = fs.readFileSync(path.join(REPO, rel), "utf8");
+  const targets = [
+    { label: "docs/user-manual.md", abs: path.join(REPO, "docs/user-manual.md") },
+    { label: "CHANGELOG.md", abs: path.join(REPO, "CHANGELOG.md") },
+  ];
+  const movedCriticize = path.join(REPO, "..", "column-80-bots", "docs", "product-architecture", "criticize.md");
+  if (fs.existsSync(movedCriticize)) {
+    targets.push({ label: "../column-80-bots/docs/product-architecture/criticize.md", abs: movedCriticize });
+  }
+  for (const { label, abs } of targets) {
+    const text = fs.readFileSync(abs, "utf8");
     for (const [i, line] of text.split("\n").entries()) {
       if (line.includes("93.3%") || line.includes("63.6%")) {
-        stale.push(`${rel}:${i + 1}`);
+        stale.push(`${label}:${i + 1}`);
       }
     }
   }

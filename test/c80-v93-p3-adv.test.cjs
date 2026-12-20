@@ -207,6 +207,9 @@ test("P3-F2 [LOW]: docs/cli-roadmap.md Session 4G must not claim bare `--lang rs
   assert.equal(envBare.error.code, "not-found");
   assert.match(envBare.error.message, /file not found: Downloader for Sidecar/);
 
+  if (!fs.existsSync(CLI_ROADMAP_PATH)) {
+    return;
+  }
   const roadmap = fs.readFileSync(CLI_ROADMAP_PATH, "utf8");
   const line = roadmap
     .split(/\r?\n/)

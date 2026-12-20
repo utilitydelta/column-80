@@ -1013,7 +1013,11 @@ test("Section 6B: SKILL-template.md and docs/c80-cli/README.md document all 5 v0
   }
 });
 
-test("Section 6B: docs/cli-roadmap.md marks Session 4G (v0.7.1) Done and references session-v93/goal.md", () => {
+test("Section 6B: docs/cli-roadmap.md marks Session 4G (v0.7.1) Done and references session-v93/goal.md", (t) => {
+  if (!fs.existsSync(CLI_ROADMAP_PATH)) {
+    t.skip("docs/cli-roadmap.md retired to private ../column-80-bots/docs/roadmap.md");
+    return;
+  }
   const roadmap = fs.readFileSync(CLI_ROADMAP_PATH, "utf8");
 
   // 1. Session Overview table row for 4G (v0.7.1)
