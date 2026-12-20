@@ -348,7 +348,8 @@ test("platform artifacts: a guide's platform gets its own runtime and the weight
 test("constants are the ratifiable defaults", () => {
   assert.equal(J2_COST_THRESHOLD, 0.15);
   assert.equal(J2_MIN_CTX, 16384);
-  assert.deepEqual({ ...MANAGED_AUTOMATION }, { "linux-x64": true });
+  // Windows joined Linux on 2026-12-19 (7f55a9a, human decision).
+  assert.deepEqual({ ...MANAGED_AUTOMATION }, { "linux-x64": true, "win32-x64": true });
   // M2c built the managed installer (session-v97 m2-surface.md M2c).
   assert.equal(MANAGED_INSTALLER_BUILT, true);
   assert.equal(core.mod.RAM_REPORTING_SLACK, 0.95);
@@ -415,10 +416,13 @@ test("worked example (b): an RTX 4080 excludes Basalt on compute capability", ()
   assert.match(r.excluded[0].reason, /needs an RTX 50-series GPU \(compute 12\.x\); this is 8\.9/);
 });
 
-test("worked example (c): Windows gets the same options, as steps", () => {
+test("worked example (c): Windows gets the same options, set up as on Linux", () => {
   const r = recommend(rtx5080({ platform: "win32", glibc: undefined }));
   assert.deepEqual([...new Set(r.options.map((o) => o.row.id))], [QWEN38, GEMMA, BASALT]);
-  assert.ok(r.options.every((o) => o.setUp === "steps"));
+  assert.ok(r.options.every((o) => o.setUp === "automatic"));
+  // Over a remote window the hardware is someone else's: steps, as on Linux.
+  const remote = recommend(rtx5080({ platform: "win32", glibc: undefined, remoteName: "ssh-remote" }));
+  assert.ok(remote.options.length > 0 && remote.options.every((o) => o.setUp === "steps"));
 });
 
 test("worked example (d): 16 GB of RAM excludes Gemma (and Basalt) on RAM", () => {

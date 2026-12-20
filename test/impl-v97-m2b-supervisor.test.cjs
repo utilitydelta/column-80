@@ -320,6 +320,12 @@ test.after(async () => {
   for (const r of raws) r.destroy();
   killAll(windows, "SIGKILL");
   for (const p of strays) { try { process.kill(p, "SIGKILL"); } catch {} }
+  // The orphan census reads /proc, like the matrix it guards: off Linux the
+  // matrix skipped, so there is nothing to count and no /proc to count it in.
+  if (!LINUX) {
+    fs.rmSync(ROOT, { recursive: true, force: true });
+    return;
+  }
   await until(() => procs(null).length === 0, IDLE + 5000);
   const left = procs(null);
   for (const p of left) { try { process.kill(p, "SIGKILL"); } catch {} }

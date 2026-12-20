@@ -728,7 +728,7 @@ test("collectGarbage (C7): keeps what any row of any editor lists, removes the r
 const RT = { exe: "/s/runtimes/aa/llama-b13435/llama-server", libDirs: ["/s/runtimes/aa/llama-b13435", "/s/runtimes/bb"] };
 const filesFor = (row) => Object.fromEntries(row.artifacts.filter((a) => !a.platform).map((a) => [a.file, `/s/objects/${a.sha256}`]));
 
-test("buildGenLaunch: row args with absolute model paths, loopback last, LD_LIBRARY_PATH prepended on linux", () => {
+test("buildGenLaunch: row args with absolute model paths, loopback last, LD_LIBRARY_PATH prepended on linux, PATH on windows", () => {
   const spec = buildGenLaunch(GEMMA, false, filesFor(GEMMA), RT, 41000, { platform: "linux", env: { LD_LIBRARY_PATH: "/usr/x" } });
   assert.equal(spec.exe, RT.exe);
   assert.equal(spec.args[spec.args.indexOf("-m") + 1], `/s/objects/${GEMMA.artifacts[0].sha256}`);
@@ -741,7 +741,15 @@ test("buildGenLaunch: row args with absolute model paths, loopback last, LD_LIBR
   const fim = buildGenLaunch(GEMMA, true, filesFor(GEMMA), RT, 41000, { platform: "linux", env: {} });
   assert.ok(fim.args.includes("-ncmoe"), "autocomplete uses fim.launch");
   assert.equal(fim.env.LD_LIBRARY_PATH, "/s/runtimes/aa/llama-b13435:/s/runtimes/bb");
-  assert.deepEqual(buildGenLaunch(GEMMA, false, filesFor(GEMMA), RT, 41000, { platform: "win32", env: {} }).env, {});
+  // Windows finds DLLs on PATH: the runtime's dirs go first, then the inherited
+  // PATH under whatever case Windows spells it.
+  assert.deepEqual(buildGenLaunch(GEMMA, false, filesFor(GEMMA), RT, 41000, { platform: "win32", env: {} }).env, {
+    PATH: RT.libDirs.join(";"),
+  });
+  assert.deepEqual(buildGenLaunch(GEMMA, false, filesFor(GEMMA), RT, 41000, { platform: "win32", env: { Path: "C:\\Windows" } }).env, {
+    PATH: [...RT.libDirs, "C:\\Windows"].join(";"),
+  });
+  assert.deepEqual(buildGenLaunch(GEMMA, false, filesFor(GEMMA), RT, 41000, { platform: "darwin", env: { PATH: "/usr/bin" } }).env, {});
 });
 
 test("buildGenLaunch: refuses a missing file, a Basalt row, autocomplete without a FIM variant", () => {
@@ -967,7 +975,7 @@ test("verifySetup: no CUDA device -> stage devices, 'running on CPU: no CUDA dev
   assert.match(r.result.reason, /ENOENT/);
 });
 
-test("verifySetup: residency -> pid absent or under weightMiB is 'spilled or not on the GPU'; skipped off linux", async () => {
+test("verifySetup: residency -> pid absent or under weightMiB is 'spilled or not on the GPU'; Windows reads the device total", async () => {
   let r = await runVerify(verifyHarness({ apps: "99, 15000\n" }));
   assert.equal(r.result.stage, "residency");
   assert.ok(r.result.reason.startsWith("spilled or not on the GPU"));
@@ -979,10 +987,23 @@ test("verifySetup: residency -> pid absent or under weightMiB is 'spilled or not
   assert.equal(r.result.stage, "residency");
   r = await runVerify(verifyHarness(), { genPid: null });
   assert.equal(r.result.stage, "residency");
-  const h = verifyHarness({ apps: "" });
+  // Windows (WDDM reports per-process VRAM as [N/A]): one device query, never
+  // the per-process one, and no pid needed.
+  let h = verifyHarness({ apps: "" });
   r = await runVerify(h, { platformKey: "win32-x64", genPid: null });
-  assert.equal(r.result.ok, true);
-  assert.ok(!h.runs.some((x) => x.cmd === "nvidia-smi"));
+  assert.equal(r.result.ok, true, "an unreadable device total leaves the speed check to decide");
+  const smi = h.runs.filter((x) => x.cmd === "nvidia-smi");
+  assert.equal(smi.length, 1);
+  assert.ok(smi[0].args.includes("--query-gpu=memory.used,memory.total"), JSON.stringify(smi[0].args));
+  assert.ok(!smi[0].args.some((a) => a.startsWith("--query-compute-apps")));
+  h = verifyHarness({ apps: `${GEMMA.weightMiB - 1}, 16303\n` });
+  r = await runVerify(h, { platformKey: "win32-x64", genPid: null });
+  assert.equal(r.result.stage, "residency");
+  assert.ok(r.result.reason.startsWith("spilled or not on the GPU"));
+  assert.match(r.result.reason, /Sysmem Fallback/, "the failure names the fix");
+  h = verifyHarness({ apps: `${GEMMA.weightMiB + 500}, 16303\n` });
+  r = await runVerify(h, { platformKey: "win32-x64", genPid: null });
+  assert.equal(r.result.ok, true, "a device holding the weights passes");
 });
 
 test("verifySetup: /health loading then ok is waited for; never ok -> stage readiness with the seconds, no generation sent", async () => {
