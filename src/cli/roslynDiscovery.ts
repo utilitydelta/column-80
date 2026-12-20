@@ -9,6 +9,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { isIgnoredScanDir } from "./ignoreDirs";
 import { canonicalRoot } from "./paths";
 
 export interface RoslynFsProbe {
@@ -64,11 +65,7 @@ const EDITOR_EXTENSION_DIRS: ReadonlyArray<readonly [string, string]> = [
   [".antigravity", "extensions"],
 ];
 
-const CS_SKIP_DIRS = new Set([
-  "bin",
-  "obj",
-  ".git",
-  "node_modules",
+const CS_EXTRA_SKIP_DIRS = new Set([
   // Avoid auto-crawling embedded test-fixture or scratch/spike projects when
   // scanning downward from a workspace root (explicit `--root` inside them
   // still detects its own depth-0 manifest directly).
@@ -79,6 +76,7 @@ const CS_SKIP_DIRS = new Set([
   "scratch",
   "sessions",
 ]);
+const CS_SKIP_DIRS = new Set(["bin", "obj", ".git", "node_modules", ...CS_EXTRA_SKIP_DIRS]);
 const CSHARP_EXT_PREFIX = "ms-dotnettools.csharp-";
 // VS Code target-platform suffixes appended to stable release folders must be
 // stripped before SemVer parsing so stable builds are not ranked as prerelease.
@@ -581,7 +579,7 @@ export function findCsprojFiles(rootDir: string, maxDepth = 4): string[] {
         continue;
       }
       const lower = entry.name.toLowerCase();
-      if (CS_SKIP_DIRS.has(lower) || entry.name.startsWith(".")) {
+      if (isIgnoredScanDir(entry.name, { skipHidden: true }) || CS_EXTRA_SKIP_DIRS.has(lower)) {
         continue;
       }
       walk(path.join(dir, entry.name), depth + 1);
@@ -784,7 +782,11 @@ export function collectCSharpManifests(
       if (!entry.isDirectory() || depth >= maxDepth) {
         continue;
       }
-      if (skipDirs.has(entry.name) || CS_SKIP_DIRS.has(entry.name.toLowerCase()) || entry.name.startsWith(".")) {
+      if (
+        skipDirs.has(entry.name) ||
+        isIgnoredScanDir(entry.name, { skipHidden: true }) ||
+        CS_EXTRA_SKIP_DIRS.has(entry.name.toLowerCase())
+      ) {
         continue;
       }
       walk(path.join(dir, entry.name), depth + 1);

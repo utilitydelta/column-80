@@ -170,25 +170,46 @@ function signatureTypes(languageId: string, signature: string): string[] {
 // A PascalCase identifier is a type CANDIDATE only where the position says so.
 // A bare word is not evidence: `Helper();` is a call and `var Total = 0;` is a
 // local, and taking either sends the resolver after a name that is not a type.
-// The positions, all of them written by the code itself:
-//
-//   Name.  Name::        a qualifier - an enum variant, a static, a module path
-//   new Name             a construction (C#, TS, Java shapes)
-//   Name{                a Go composite literal
-//   : Name   -> Name     an annotation or a return type (TS, Python, Rust, Go)
-//   as Name              a cast
-//   <Name    ,Name>      a generic argument
-//   (Name)               a C-family cast
-//   Name ident           a C-family declaration, `LodBand band = ...`
-//   var x Name          a Go declaration, which puts the type after the name
-//
-// The annotation leg stays on ONE line. Python has no type prefix on a plain
-// assignment, so a `:` that ends a header would otherwise reach across the
-// newline and take the first local the body assigns.
-const BODY_POSITIONS: RegExp[] = [
-  /\b([A-Z][A-Za-z0-9_]*)\s*(?:\.|::)/g,
-  /\bnew\s+([A-Z][A-Za-z0-9_]*)\b/g,
-  /\b([A-Z][A-Za-z0-9_]*)\s*\{/g,
+// Rules are composed per language in `bodyPositionsFor` so syntax a language
+// lacks (Go `<` comparisons, C# ternaries, non-C-family casts) cannot fire.
+interface BodyPositionRule {
+  re: RegExp;
+  kind?: "qualifier" | "rustBrace";
+}
+
+const QUALIFIER_RULE: BodyPositionRule = {
+  re: /\b([A-Z][A-Za-z0-9_]*)\s*(?:\.|::)/g,
+  kind: "qualifier",
+};
+
+const NEW_RULE: BodyPositionRule = {
+  // Capture the trailing type segment so `new MyNs.Widget()` and
+  // `new global::MyNs.Widget()` yield `Widget` rather than the namespace
+  // prefix; `NEW_QUALIFIER_PATH` handles excluding the leading segments unless
+  // the span also spells them bare.
+  re: /\bnew\s+(?:global\s*::\s*)?(?:[A-Z][A-Za-z0-9_]*\s*\.\s*){0,4}([A-Z][A-Za-z0-9_]*)\b/g,
+};
+
+const BRACE_LITERAL_RULE: BodyPositionRule = {
+  re: /\b([A-Z][A-Za-z0-9_]*)\s*\{/g,
+};
+
+const RUST_BRACE_LITERAL_RULE: BodyPositionRule = {
+  // Enum struct variants (`BugKind::Room {`, `Self::Room {`,
+  // `BugKind::<u32>::Room {`) are filtered by `isRustEnumVariantPath` in linear
+  // time while keeping bare `MyStruct {` and lowercase module paths.
+  re: /\b([A-Z][A-Za-z0-9_]*)\s*\{/g,
+  kind: "rustBrace",
+};
+
+const GO_BRACE_LITERAL_RULE: BodyPositionRule = {
+  // Go composite literals attach `{` with no horizontal space (`Cursor{}`,
+  // `atlas.Cursor{}`), separating them from block headers (`if cfg.Enabled {`,
+  // `if err == sql.ErrNoRows {`, `switch req.Method {`).
+  re: /(?<!\b[A-Z][A-Za-z0-9_]*\.)\b([A-Z][A-Za-z0-9_]*)\{/g,
+};
+
+const ANNOTATION_RULE: BodyPositionRule = {
   // The annotation colon is a SINGLE colon. `::` ends in one, so without the
   // lookbehind every Rust path segment after a `::` reads as an annotated type
   // and every enum variant in the corpus becomes a candidate: `Write`, `Read`,
@@ -196,85 +217,121 @@ const BODY_POSITIONS: RegExp[] = [
   // largest single junk class measured, in the product's founding language. The
   // variant's OWNER is still taken, by the qualifier leg above.
   //
-  // Two prefixes sit between the colon and the name, both added in v30 because
-  // the scout's control reproduction wrote the receiver's type down in an
-  // explicit annotation and this position still missed it:
-  //
-  //  - BORROWS and POINTERS. `let cursor: &Cursor` and `&mut Cursor` are the
-  //    common Rust local, not a corner. Three of the eleven positions in this
-  //    array already tolerated a leading `&` (the return type, and both halves
-  //    of the generic argument); this one did not, and it is the one a local
-  //    annotation goes through. A LIFETIME-qualified borrow (`&'a Cursor`) is
-  //    still missed and is left alone deliberately: 944 borrowed annotations in
-  //    the real Rust corpus, none of them lifetime-qualified.
-  //  - A MODULE PATH, `::`-separated and lower-case: `let cursor: atlas::Cursor`.
-  //    Restricted to `::` on purpose. A `.` qualifier here would read an object
-  //    literal's member value (`{ mode: colors.Red }`) as an annotated type and
-  //    hand back the enum VARIANT, which is junk in three of the five languages.
-  //    `::` is a path separator in Rust and is not member access anywhere else
-  //    the product ships, so it carries no such reading.
-  /(?<!:):[^\S\n]*(?:(?:[&*]|\b(?:mut|const|dyn|impl)\b)[^\S\n]*)*(?:[a-z_][A-Za-z0-9_]*::)*([A-Z][A-Za-z0-9_]*)\b/g,
-  /->\s*\*?\s*&?\s*([A-Z][A-Za-z0-9_]*)\b/g,
-  /\bas\s+([A-Z][A-Za-z0-9_]*)\b/g,
-  // The generic-argument position, split into its two halves because only one
-  // of them survives a line break.
-  //
-  // A `<` that ends a line opens a generic list and means nothing else, so that
-  // half may cross the newline: `React.forwardRef<\n  React.ElementRef<...>` is
-  // how real TypeScript writes a wide instantiation.
-  //
-  // A comma that ends a line means almost anything, and in C# it usually ends a
-  // property of an object initializer - a comma-terminated list of PascalCase
-  // names, one per line, every one of which the old `\s*` read as a type. 685
-  // slots in one solution. Swept over three production repos, 3809 matches
-  // crossed a newline; the only ones inside an open generic list were opened by
-  // a trailing `<`, and the single comma-crossing match with an unclosed angle
-  // in front of it was a `<<` shift. So the comma half is served same-line only.
-  // What that costs is the SECOND argument of a generic list broken over lines;
-  // the first is still taken by the `<` half.
-  /<\s*&?\s*([A-Z][A-Za-z0-9_]*)\b/g,
-  /,[^\S\n]*&?[^\S\n]*([A-Z][A-Za-z0-9_]*)\b/g,
-  /\(\s*([A-Z][A-Za-z0-9_]*)\s*\)/g,
-  // The C-family declaration, with the type's own suffixes between it and the
-  // name. `Cursor? cursor = f();` is a nullable reference type and is everywhere
-  // in modern C#; the `?` broke this position outright. The suffixes bind TIGHT
-  // to the type name (no space allowed in front of them), which is what keeps a
-  // ternary out: `flag ? cursor : other` writes a space before the `?` and C#
-  // does not.
-  /\b([A-Z][A-Za-z0-9_]*)(?:\?|\[\])*\s+[a-z_][A-Za-z0-9_]*\s*[=;,)]/g,
-  // The Go declaration, which puts the type after the name. The optional
-  // lower-case segment before the type name is the PACKAGE qualifier: in Go a
-  // cross-package type is the norm (`var cursor atlas.Cursor`), so without it
-  // this position missed the majority case and caught only same-package types.
-  /\b(?:var|const)\s+[A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s+(?:\[\])?\*?(?:[a-z_][A-Za-z0-9_]*\.)?([A-Z][A-Za-z0-9_]*)\b/g,
-];
+  // Stays on ONE line so Python headers do not reach across the newline into
+  // the first local assignment. Tolerates borrows/pointers (`&Cursor`, `&mut
+  // Cursor`) and lowercase `::` module paths (`atlas::Cursor`); `.` is excluded
+  // so object literals like `{ mode: colors.Red }` do not yield enum variants.
+  re: /(?<!:):[^\S\n]*(?:(?:[&*]|\b(?:mut|const|dyn|impl)\b)[^\S\n]*)*(?:[a-z_][A-Za-z0-9_]*::)*([A-Z][A-Za-z0-9_]*)\b/g,
+};
+
+const RETURN_ARROW_RULE: BodyPositionRule = {
+  re: /->\s*\*?\s*&?\s*([A-Z][A-Za-z0-9_]*)\b/g,
+};
+
+const AS_CAST_RULE: BodyPositionRule = {
+  re: /\bas\s+([A-Z][A-Za-z0-9_]*)\b/g,
+};
+
+const GENERIC_OPEN_RULE: BodyPositionRule = {
+  // A `<` ending a line opens a generic list and means nothing else, so it may
+  // cross the newline (`React.forwardRef<\n  React.ElementRef<...>`).
+  re: /<\s*&?\s*([A-Z][A-Za-z0-9_]*)\b/g,
+};
+
+const GENERIC_COMMA_RULE: BodyPositionRule = {
+  // Same-line only: a comma ending a line in a C# object initializer is usually
+  // a property name, not a generic type argument (685 junk slots in one
+  // solution).
+  re: /,[^\S\n]*&?[^\S\n]*([A-Z][A-Za-z0-9_]*)\b/g,
+};
+
+const CS_CAST_RULE: BodyPositionRule = {
+  // Retained in C# to preserve frozen contract blind-v55-p11 G6 (`Log(Alpha);`).
+  // Dropped from Go, Python, TS/JS, and Rust, which lack C-style `(Type)x` casts.
+  re: /\(\s*([A-Z][A-Za-z0-9_]*)\s*\)/g,
+};
+
+const C_DECL_RULE: BodyPositionRule = {
+  // Suffixes (`?`, `[]`) bind tight to the type name so a ternary
+  // (`flag ? cursor : other`, which puts a space before `?`) stays out.
+  re: /\b([A-Z][A-Za-z0-9_]*)(?:\?|\[\])*\s+[a-z_][A-Za-z0-9_]*\s*[=;,)]/g,
+};
+
+const GO_DECL_RULE: BodyPositionRule = {
+  // Optional lower-case package qualifier handles cross-package Go decls
+  // (`var cursor atlas.Cursor`).
+  re: /\b(?:var|const)\s+[A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s+(?:\[\])?\*?(?:[a-z_][A-Za-z0-9_]*\.)?([A-Z][A-Za-z0-9_]*)\b/g,
+};
 
 // The one position Python needs and no other language may have: a bare
-// constructor CALL on the right of an assignment, `cursor = Cursor()`.
-//
-// Python has no `new`, so a class instantiation is textually indistinguishable
-// from a function call, and taking every PascalCase call in every language would
-// hand back `Helper()` and every raised exception. Two things bound it to
-// something worth a resolver round trip: the language (PEP 8 spells functions
-// snake_case, so a PascalCase callee really is a class by the convention the
-// whole ecosystem follows), and a BINDING `=` in front of it, which keeps
-// `raise ValueError(...)` and `print(Foo())` out because neither binds a value
-// the span goes on to work with.
-//
-// The lookbehind is what makes "binding" true rather than aspirational. A bare
-// `=` also ends `==`, `!=`, `>=`, `<=` and every augmented assignment, and a
-// first draft of this leg took the constructor out of `if l.mode == Mode(1)`.
-//
-// Two shapes are kept on purpose and both really are bindings: a keyword
-// argument (`build(sink=Sink())`) constructs a value the call is about to use,
-// and the walrus (`if (c := Cursor()) is not None`) binds a local the rest of
-// the span then works with.
-const PY_BODY_POSITIONS: RegExp[] = [
-  /(?<![=!<>+\-*/%&|^])=[^\S\n]*([A-Z][A-Za-z0-9_]*)\s*\(/g,
+// constructor CALL on the right of a binding `=`, `cursor = Cursor()`.
+// Lookbehind keeps `==`, `!=`, `>=`, `<=` and augmented assignments out while
+// admitting keyword arguments (`build(sink=Sink())`) and walrus (`:=`).
+const PY_BINDING_CTOR_RULE: BodyPositionRule = {
+  re: /(?<![=!<>+\-*/%&|^])=[^\S\n]*([A-Z][A-Za-z0-9_]*)\s*\(/g,
+};
+
+const GO_BODY_POSITIONS: BodyPositionRule[] = [
+  QUALIFIER_RULE,
+  GO_BRACE_LITERAL_RULE,
+  GO_DECL_RULE,
 ];
 
-function bodyPositionsFor(languageId: string): RegExp[] {
-  return languageId === "python" ? [...BODY_POSITIONS, ...PY_BODY_POSITIONS] : BODY_POSITIONS;
+const PY_BODY_POSITIONS: BodyPositionRule[] = [
+  QUALIFIER_RULE,
+  ANNOTATION_RULE,
+  RETURN_ARROW_RULE,
+  AS_CAST_RULE,
+  PY_BINDING_CTOR_RULE,
+];
+
+const CS_BODY_POSITIONS: BodyPositionRule[] = [
+  QUALIFIER_RULE,
+  NEW_RULE,
+  BRACE_LITERAL_RULE,
+  RETURN_ARROW_RULE,
+  AS_CAST_RULE,
+  GENERIC_OPEN_RULE,
+  GENERIC_COMMA_RULE,
+  CS_CAST_RULE,
+  C_DECL_RULE,
+];
+
+const TS_BODY_POSITIONS: BodyPositionRule[] = [
+  QUALIFIER_RULE,
+  NEW_RULE,
+  BRACE_LITERAL_RULE,
+  ANNOTATION_RULE,
+  RETURN_ARROW_RULE,
+  AS_CAST_RULE,
+  GENERIC_OPEN_RULE,
+  GENERIC_COMMA_RULE,
+];
+
+const RUST_BODY_POSITIONS: BodyPositionRule[] = [
+  QUALIFIER_RULE,
+  RUST_BRACE_LITERAL_RULE,
+  ANNOTATION_RULE,
+  RETURN_ARROW_RULE,
+  AS_CAST_RULE,
+  GENERIC_OPEN_RULE,
+  GENERIC_COMMA_RULE,
+];
+
+function bodyPositionsFor(languageId: string): BodyPositionRule[] {
+  if (languageId === "go") {
+    return GO_BODY_POSITIONS;
+  }
+  if (languageId === "python") {
+    return PY_BODY_POSITIONS;
+  }
+  if (languageId === "csharp") {
+    return CS_BODY_POSITIONS;
+  }
+  if (TS_LANGUAGE_IDS.has(languageId)) {
+    return TS_BODY_POSITIONS;
+  }
+  return RUST_BODY_POSITIONS;
 }
 
 // A path qualifier written in a DECLARATION position, and therefore a namespace
@@ -304,18 +361,139 @@ function bodyPositionsFor(languageId: string): RegExp[] {
 // backtracks quadratically on a long unbroken PascalCase dot chain, and four
 // segments is deeper than any real namespace path in the corpora measured.
 const DECLARATION_PATH = /\b((?:[A-Z][A-Za-z0-9_]*\s*\.\s*){1,4})[A-Z][A-Za-z0-9_]*(?:\?|\[\])*[^\S\n]+[a-z_][A-Za-z0-9_]*[^\S\n]*[=;,)]/g;
+const NEW_QUALIFIER_PATH = /\bnew\s+(?:global\s*::\s*)?((?:[A-Z][A-Za-z0-9_]*\s*\.\s*){1,4})[A-Z][A-Za-z0-9_]*/g;
 
 function declarationQualifiersIn(masked: string): Set<string> {
   const out = new Set<string>();
-  for (const m of masked.matchAll(DECLARATION_PATH)) {
-    for (const segment of m[1].split(".")) {
-      const name = segment.trim();
-      if (name !== "") {
-        out.add(name);
+  for (const pattern of [DECLARATION_PATH, NEW_QUALIFIER_PATH]) {
+    for (const m of masked.matchAll(pattern)) {
+      for (const segment of m[1].split(".")) {
+        const name = segment.trim();
+        if (name !== "") {
+          out.add(name);
+        }
       }
     }
   }
   return out;
+}
+
+// Return the index of the matching `open` delimiter scanning backward from
+// `closeIndex`, or -1 when unbalanced.
+function skipBalancedBackward(
+  text: string,
+  closeIndex: number,
+  open: string,
+  close: string,
+): number {
+  let depth = 0;
+  for (let i = closeIndex; i >= 0; i--) {
+    const ch = text[i];
+    if (ch === close) {
+      depth++;
+    } else if (ch === open) {
+      depth--;
+      if (depth === 0) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+// Reject `Name.` when it sits inside a member chain rooted at a lowercase
+// identifier (`order.Customer.Name`, `req.Header.Get`, `this.Config.Mode`),
+// optional/non-null member operators (`?.`, `!.`), bracketed indexers
+// (`items[0].Header.Get`), or call results (`GetOrder().Customer.Name`), while
+// keeping PascalCase-rooted chains (`LodBand.Regional`, `MyNs.MyType.Create()`).
+function isLowercaseRootMemberChain(masked: string, nameStart: number): boolean {
+  let pos = nameStart;
+  while (pos > 0) {
+    let i = pos - 1;
+    while (i >= 0 && /\s/.test(masked[i])) {
+      i--;
+    }
+    if (i < 0 || masked[i] !== ".") {
+      break;
+    }
+    if (i > 0 && (masked[i - 1] === "." || masked[i - 1] === ":")) {
+      return false;
+    }
+    i--;
+    if (i >= 0 && (masked[i] === "?" || masked[i] === "!")) {
+      i--;
+    }
+    while (i >= 0 && /\s/.test(masked[i])) {
+      i--;
+    }
+    while (i >= 0 && (masked[i] === "]" || masked[i] === ")")) {
+      if (masked[i] === ")") {
+        // A call result before `.Name.` is always a value receiver.
+        return skipBalancedBackward(masked, i, "(", ")") >= 0;
+      }
+      const openIdx = skipBalancedBackward(masked, i, "[", "]");
+      if (openIdx < 0) {
+        return false;
+      }
+      i = openIdx - 1;
+      while (i >= 0 && /\s/.test(masked[i])) {
+        i--;
+      }
+    }
+    if (i < 0 || !/[A-Za-z0-9_$]/.test(masked[i])) {
+      break;
+    }
+    const segEnd = i + 1;
+    while (i >= 0 && /[A-Za-z0-9_$]/.test(masked[i])) {
+      i--;
+    }
+    const segStart = i + 1;
+    const seg = masked.slice(segStart, segEnd);
+    if (i >= 1 && masked[i] === ":" && masked[i - 1] === ":") {
+      return false;
+    }
+    if (/^[a-z_$]/.test(seg)) {
+      return true;
+    }
+    if (!/^[A-Z]/.test(seg)) {
+      return false;
+    }
+    pos = segStart;
+  }
+  return false;
+}
+
+// Reject Rust enum struct variants (`BugKind::Room {`, `Self::Room {`,
+// `BugKind::\n  Room {`, `BugKind::<u32>::Room {`) while keeping bare
+// `MyStruct {` and lowercase module paths (`mod_a::MyStruct {`).
+function isRustEnumVariantPath(masked: string, nameStart: number): boolean {
+  let i = nameStart - 1;
+  while (i >= 0 && /\s/.test(masked[i])) {
+    i--;
+  }
+  if (i < 1 || masked[i] !== ":" || masked[i - 1] !== ":") {
+    return false;
+  }
+  i -= 2;
+  while (i >= 0 && /\s/.test(masked[i])) {
+    i--;
+  }
+  if (i < 0) {
+    return false;
+  }
+  // Rust module paths cannot carry generic arguments, so any `>::` before
+  // `Name {` marks a turbofish enum/type variant.
+  if (masked[i] === ">") {
+    return true;
+  }
+  if (!/[A-Za-z0-9_]/.test(masked[i])) {
+    return false;
+  }
+  const segEnd = i + 1;
+  while (i >= 0 && /[A-Za-z0-9_]/.test(masked[i])) {
+    i--;
+  }
+  return /^[A-Z]/.test(masked.slice(i + 1, segEnd));
 }
 
 // A CONTAINER, not a type: what sits at this offset is followed by a separator
@@ -524,6 +702,12 @@ export function goTypesFromQualifiedUsage(
 // are member-access tokens under it, never independently shadowable — so
 // only that leading segment needs the check. Same conservative, whole-body,
 // over-refuse-rather-than-mis-anchor stance.
+const CS_NON_TYPE_KEYWORDS = new Set([
+  "return", "new", "await", "throw", "yield", "case", "else",
+  "in", "is", "as", "if", "while", "for", "foreach", "using",
+  "lock", "switch", "out", "ref", "typeof", "nameof",
+]);
+
 function csQualifierIsLocal(qualifier: string, text: string): boolean {
   const q = qualifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // `var qualifier = ...` — a local declared with `var`.
@@ -533,8 +717,13 @@ function csQualifierIsLocal(qualifier: string, text: string): boolean {
   // `Type qualifier` starting a parameter, field or local decl — anchored at
   // a statement/list boundary (line start, or right after `(`, `,`, `;`,
   // `{`) so a plain member-access chain (`x.Namespace.Foo`) never matches.
-  if (new RegExp(`(?:^|[({,;])\\s*[A-Za-z_][A-Za-z0-9_.<>[\\]]*\\s+${q}\\b`, "m").test(text)) {
-    return true;
+  // Statement/expression keywords (`return MyNs.Widget`, `new MyNs.Widget()`)
+  // never declare a local named `qualifier`.
+  const declRe = new RegExp(`(?:^|[({,;])\\s*([A-Za-z_][A-Za-z0-9_.<>[\\]]*)\\s+${q}\\b`, "gm");
+  for (const m of text.matchAll(declRe)) {
+    if (!CS_NON_TYPE_KEYWORDS.has(m[1])) {
+      return true;
+    }
   }
   return false;
 }
@@ -597,7 +786,7 @@ export function csTypesFromQualifiedUsage(
         // Ns.Type(` - is exempt; Go has no such form, so the two legs differ
         // by exactly what the language guarantees.
         const nameEnd = (m.index ?? 0) + segs.slice(0, k + 1).join(".").length;
-        if (text[nameEnd] === "(" && !/\bnew\s+$/.test(text.slice(0, m.index ?? 0))) {
+        if (text[nameEnd] === "(" && !/\bnew\s+(?:global\s*::\s*)?$/.test(text.slice(0, m.index ?? 0))) {
           break;
         }
         if (!seen.has(name) && !CS_STD_TYPE_NAMES.has(name) && name.length > 1) {
@@ -636,15 +825,23 @@ function bodyTypes(
   const positions = bodyPositionsFor(languageId);
   const hits: Array<{ at: number; name: string }> = [];
   const spelledBare = new Set<string>();
-  for (let p = 0; p < positions.length; p++) {
-    for (const m of masked.matchAll(positions[p])) {
+  for (const rule of positions) {
+    for (const m of masked.matchAll(rule.re)) {
       const at = (m.index ?? 0) + m[0].lastIndexOf(m[1]);
       if (isPathContainer(masked, at + m[1].length)) {
         continue;
       }
-      // Position 0 is the qualifier leg, `Name.` / `Name::`. Every other
-      // position reads a name that is standing on its own.
-      if (p !== 0) {
+      if (
+        rule.kind === "qualifier" &&
+        m[0].endsWith(".") &&
+        isLowercaseRootMemberChain(masked, at)
+      ) {
+        continue;
+      }
+      if (rule.kind === "rustBrace" && isRustEnumVariantPath(masked, at)) {
+        continue;
+      }
+      if (rule.kind !== "qualifier") {
         spelledBare.add(m[1]);
       }
       hits.push({ at, name: m[1] });

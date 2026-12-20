@@ -2429,7 +2429,7 @@ test("packWithExtractor preserves local parameter types masked by transitive def
   );
 });
 
-test("isWorkspaceOwnedFile filters workspace-relative dependency/venv/VCS dirs without touching ancestors or generic build dirs", () => {
+test("isWorkspaceOwnedFile filters workspace-relative dependency/venv/VCS and target/obj build-artifact dirs without touching ancestors or generic dist/build dirs", () => {
   // Host the workspace UNDER ancestor segments named `node_modules` and `vendor`
   // to prove ancestor segments above `workspaceRoot` are never inspected.
   const outer = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "c83-owned-")));
@@ -2446,9 +2446,7 @@ test("isWorkspaceOwnedFile filters workspace-relative dependency/venv/VCS dirs w
     createFile("src/app.ts"),
     createFile("src/bin/tool.ts"),
     createFile("dist/types.d.ts"),
-    createFile("target/gen.ts"),
     createFile("build/out.ts"),
-    createFile("obj/item.ts"),
   ];
   for (const f of allowed) {
     assert.strictEqual(mod.isInsideWorkspace(f, ws), true, `expected inside workspace: ${f}`);
@@ -2466,6 +2464,8 @@ test("isWorkspaceOwnedFile filters workspace-relative dependency/venv/VCS dirs w
     createFile(".tox/py312/lib/mod.py"),
     createFile(".nox/test/lib/mod.py"),
     createFile("vendor/github.com/pkg/mod.go"),
+    createFile("target/gen.ts"),
+    createFile("obj/item.ts"),
     createFile(".git/hooks/pre-commit"),
   ];
   for (const f of excluded) {

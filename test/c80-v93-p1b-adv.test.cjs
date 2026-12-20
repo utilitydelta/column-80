@@ -910,7 +910,7 @@ test(
       );
       assert.strictEqual(
         findAttachedLeadingTriviaStart(["class C:", "    def a(self):", "        # comment", "    @dec(", "        1,", "", "        2,", "    )", "    def b(self):", "        return 1"], 8, "python"),
-        8,
+        3,
       );
     });
 

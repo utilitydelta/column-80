@@ -18,6 +18,7 @@ import {
   skipRustAngleBracketsSafe,
   type LineSpan0,
 } from "./callersCore";
+import { isIgnoredScanDir } from "./ignoreDirs";
 import { canonicalRoot } from "./paths";
 import { splitNormalizedLines } from "./verbatimWindows";
 
@@ -109,18 +110,7 @@ const MAX_RS_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SCAN_RS_FILES = 5_000;
 const MAX_MANIFEST_WALK_DEPTH = 5;
 
-const CARGO_SKIP_DIRS = new Set([
-  "target",
-  ".git",
-  ".cargo",
-  "node_modules",
-  ".venv",
-  "venv",
-  "vendor",
-  "__pycache__",
-  "dist",
-  "build",
-  "obj",
+const CARGO_EXTRA_SKIP_DIRS = new Set([
   "spikes",
   "scratch",
   "sessions",
@@ -861,6 +851,14 @@ function isDirSafe(candidatePath: string): boolean {
  *  `vendor`, or `obj` remain reachable. */
 const WORKSPACE_GLOB_SKIP_DIRS = new Set([".git", "target", ".cargo", "node_modules"]);
 
+function isSkippedWorkspaceGlobDir(name: string): boolean {
+  if (name.startsWith(".")) {
+    return true;
+  }
+  const lower = name.toLowerCase();
+  return WORKSPACE_GLOB_SKIP_DIRS.has(lower) || lower.startsWith("target-");
+}
+
 function expandWorkspaceMemberPattern(baseDir: string, rawPattern: string): string[] {
   const normalized = rawPattern.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   if (normalized.length === 0 || normalized === ".") {
@@ -914,7 +912,7 @@ function expandWorkspaceMemberPattern(baseDir: string, rawPattern: string): stri
           if (nextFrontier.length >= MAX_WORKSPACE_GLOB_DIRS) {
             break;
           }
-          if (ent.name.startsWith(".") || WORKSPACE_GLOB_SKIP_DIRS.has(ent.name)) {
+          if (isSkippedWorkspaceGlobDir(ent.name)) {
             continue;
           }
           const child = path.join(current.dir, ent.name);
@@ -949,7 +947,7 @@ function expandWorkspaceMemberPattern(baseDir: string, rawPattern: string): stri
         continue;
       }
       for (const ent of entries) {
-        if (ent.name.startsWith(".") || WORKSPACE_GLOB_SKIP_DIRS.has(ent.name)) {
+        if (isSkippedWorkspaceGlobDir(ent.name)) {
           continue;
         }
         const child = path.join(dir, ent.name);
@@ -1383,7 +1381,11 @@ export function discoverCargoOptionalFeatures(workspaceRoot: string, projectRoot
     }
     entries.sort((a, b) => compareCodeUnit(a.name, b.name));
     for (const ent of entries) {
-      if (!ent.isDirectory() || ent.name.startsWith(".") || CARGO_SKIP_DIRS.has(ent.name.toLowerCase())) {
+      if (
+        !ent.isDirectory() ||
+        isIgnoredScanDir(ent.name, { skipHidden: true }) ||
+        CARGO_EXTRA_SKIP_DIRS.has(ent.name.toLowerCase())
+      ) {
         continue;
       }
       walkManifests(path.join(canonDir, ent.name), depth + 1);
@@ -3981,7 +3983,10 @@ function collectWorkspaceRsFiles(roots: readonly string[]): { files: string[]; s
       }
       const full = path.join(canonDir, ent.name);
       if (ent.isDirectory()) {
-        if (CARGO_SKIP_DIRS.has(ent.name.toLowerCase())) {
+        if (
+          isIgnoredScanDir(ent.name, { skipHidden: true }) ||
+          CARGO_EXTRA_SKIP_DIRS.has(ent.name.toLowerCase())
+        ) {
           continue;
         }
         walk(full);

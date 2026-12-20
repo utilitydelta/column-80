@@ -90,10 +90,10 @@ Commands:
   shape <TypeName|file::Type...> [--file <path|dir>|--lang <id>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   callers <target...> [--lang <id>] [--no-tests] [--usages] [--context <n>] [--reach] [--max-callers <n>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   refs <target...> [--lang <id>] [--no-tests] [--no-def] [--context <n>] [--max-refs <n>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
-  outline <file|dir...> [--exported] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
+  outline <file|dir...> [--exported|--all] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   body <target...> [--lang <id>] [--no-doc] [--max-lines <n>] [--context <n>] [--budget <tokens>] [--raw] [--with-imports] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   pack <target> [--budget <tokens>] [--max-types <n>] [--max-lines <n>] [--max-callers <n>] [--context <n>] [--with-imports] [--no-shapes] [--no-reach] [--no-callers] [--no-tests] [--usages] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
-  skill [--pointer] [--install [--target claude|agents|all] [--dir <path>]] [--json]
+  skill [--pointer] [--install [--target auto|all|claude|agents] [--dir <path>]] [--json]
   stats [--root <dir>] [--actor <id>] [--since <iso|duration>] [--recent <n>] [--reset] [--json]
   warm [--root <dir>] [--lang <id>] [--actor <id>] [--json]
   status [--root <dir>] [--json]
@@ -1302,6 +1302,7 @@ async function main(): Promise<void> {
     const files: string[] = [];
     let exportedOnly = false;
     let exportedSpecified = false;
+    let allSpecified = false;
     let depth = DEFAULT_OUTLINE_DEPTH;
     let depthSpecified = false;
     let match: string | undefined;
@@ -1323,8 +1324,22 @@ async function main(): Promise<void> {
         continue;
       }
       if (arg === "--exported") {
+        if (allSpecified) {
+          await emitUsageError("outline", "--all and --exported cannot be combined", json, rest, root, files[0], actor);
+          return;
+        }
         exportedOnly = true;
         exportedSpecified = true;
+        continue;
+      }
+      if (arg === "--all") {
+        if (exportedOnly) {
+          await emitUsageError("outline", "--all and --exported cannot be combined", json, rest, root, files[0], actor);
+          return;
+        }
+        exportedOnly = false;
+        exportedSpecified = true;
+        allSpecified = true;
         continue;
       }
       if (arg === "--no-wait") {
@@ -1800,7 +1815,7 @@ async function main(): Promise<void> {
   if (command === "skill") {
     let pointer = false;
     let install = false;
-    let target: SkillInstallTarget = "all";
+    let target: SkillInstallTarget = "auto";
     let targetSpecified = false;
     let dir: string | undefined;
     for (let i = 0; i < rest.length; i++) {
@@ -1828,8 +1843,8 @@ async function main(): Promise<void> {
           return;
         }
         if (opt.flag === "--target") {
-          if (opt.value !== "claude" && opt.value !== "agents" && opt.value !== "all") {
-            await emitUsageError("skill", "--target must be one of: claude, agents, all", json);
+          if (opt.value !== "auto" && opt.value !== "claude" && opt.value !== "agents" && opt.value !== "all") {
+            await emitUsageError("skill", "--target must be one of: auto, all, claude, agents", json);
             return;
           }
           target = opt.value;

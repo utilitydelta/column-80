@@ -39,8 +39,20 @@ function mkRuntimeDir(prefix = "c80rel-") {
   return dir;
 }
 
-function runBin(binPath, args, { cwd = REPO_ROOT, runtimeDir, timeout = 30000 } = {}) {
+function runBin(binPath, args, { cwd = REPO_ROOT, runtimeDir, clearAgentEnv = false, timeout = 30000 } = {}) {
   const env = { ...process.env };
+  if (clearAgentEnv) {
+    for (const k of [
+      "CLAUDE_CODE_SESSION_ID",
+      "CLAUDE_SESSION_ID",
+      "CLAUDECODE",
+      "ANTIGRAVITY_CONVERSATION_ID",
+      "CODEX_THREAD_ID",
+      "OPENCODE_SESSION_ID",
+    ]) {
+      delete env[k];
+    }
+  }
   if (runtimeDir !== undefined) {
     env.C80_RUNTIME_DIR = runtimeDir;
   }
@@ -145,10 +157,35 @@ test("c80 skill prints SKILL-template.md byte-for-byte, supports --pointer and -
 test("c80 skill --install writes selected targets cleanly without mutating AGENTS.md or CLAUDE.md", () => {
   const expectedSkill = fs.readFileSync(SKILL_TEMPLATE_PATH, "utf8");
 
-  // Default target=all
+  // Default target=auto with CLAUDE.md present writes .claude only
+  const wsAutoClaude = mkTempDir("c80-skill-auto-claude-");
+  fs.writeFileSync(path.join(wsAutoClaude, "CLAUDE.md"), "# Existing\n", "utf8");
+  const resAutoClaude = runBin(C80_BIN, ["skill", "--install", "--dir", wsAutoClaude, "--json"], {
+    clearAgentEnv: true,
+  });
+  assert.strictEqual(resAutoClaude.status, 0, resAutoClaude.stderr);
+  assert.strictEqual(resAutoClaude.json.ok, true);
+  const autoClaudeFile = path.join(wsAutoClaude, ".claude", "skills", "c80", "SKILL.md");
+  assert.deepStrictEqual(resAutoClaude.json.result.written, [autoClaudeFile]);
+  assert.strictEqual(fs.readFileSync(autoClaudeFile, "utf8"), expectedSkill);
+  assert.ok(!fs.existsSync(path.join(wsAutoClaude, ".agents")));
+  assert.strictEqual(fs.readFileSync(path.join(wsAutoClaude, "CLAUDE.md"), "utf8"), "# Existing\n");
+
+  // Clean dir with no env falls back to both (.claude and .agents)
+  const wsAutoClean = mkTempDir("c80-skill-auto-clean-");
+  const resAutoClean = runBin(C80_BIN, ["skill", "--install", "--dir", wsAutoClean, "--json"], {
+    clearAgentEnv: true,
+  });
+  assert.strictEqual(resAutoClean.status, 0, resAutoClean.stderr);
+  assert.deepStrictEqual(resAutoClean.json.result.written, [
+    path.join(wsAutoClean, ".claude", "skills", "c80", "SKILL.md"),
+    path.join(wsAutoClean, ".agents", "skills", "c80", "SKILL.md"),
+  ]);
+
+  // Explicit target=all writes both even when CLAUDE.md exists
   const wsAll = mkTempDir("c80-skill-all-");
   fs.writeFileSync(path.join(wsAll, "CLAUDE.md"), "# Existing\n", "utf8");
-  const resAll = runBin(C80_BIN, ["skill", "--install", "--dir", wsAll, "--json"]);
+  const resAll = runBin(C80_BIN, ["skill", "--install", "--target", "all", "--dir", wsAll, "--json"]);
   assert.strictEqual(resAll.status, 0, resAll.stderr);
   assert.strictEqual(resAll.json.ok, true);
   const claudeFile = path.join(wsAll, ".claude", "skills", "c80", "SKILL.md");
@@ -157,6 +194,16 @@ test("c80 skill --install writes selected targets cleanly without mutating AGENT
   assert.strictEqual(fs.readFileSync(claudeFile, "utf8"), expectedSkill);
   assert.strictEqual(fs.readFileSync(agentsFile, "utf8"), expectedSkill);
   assert.strictEqual(fs.readFileSync(path.join(wsAll, "CLAUDE.md"), "utf8"), "# Existing\n");
+
+  // Intra-project symlink deduplicates to one canonical path
+  const wsSym = mkTempDir("c80-skill-inrepo-sym-");
+  fs.mkdirSync(path.join(wsSym, ".agents", "skills"), { recursive: true });
+  fs.mkdirSync(path.join(wsSym, ".claude"), { recursive: true });
+  fs.symlinkSync(path.join("..", ".agents", "skills"), path.join(wsSym, ".claude", "skills"));
+  const resSym = runBin(C80_BIN, ["skill", "--install", "--target", "all", "--dir", wsSym, "--json"]);
+  assert.strictEqual(resSym.status, 0, resSym.stderr);
+  assert.deepStrictEqual(resSym.json.result.written, [path.join(wsSym, ".agents", "skills", "c80", "SKILL.md")]);
+  assert.strictEqual(fs.readFileSync(path.join(wsSym, ".claude", "skills", "c80", "SKILL.md"), "utf8"), expectedSkill);
 
   // target=claude only
   const wsClaude = mkTempDir("c80-skill-claude-");
@@ -297,7 +344,11 @@ test("stage-cli-pkg.mjs packs a clean standalone npm tarball that runs shape, ca
     assert.strictEqual(ver.status, 0);
     assert.strictEqual(ver.stdout, `${EXPECTED_VERSION}\n`);
 
-    const sk = runBin(packagedBin, ["skill", "--install", "--dir", ws], { cwd: ws, runtimeDir: rt });
+    const sk = runBin(packagedBin, ["skill", "--install", "--dir", ws], {
+      cwd: ws,
+      runtimeDir: rt,
+      clearAgentEnv: true,
+    });
     assert.strictEqual(sk.status, 0, sk.stderr);
     assert.ok(fs.existsSync(path.join(ws, ".claude", "skills", "c80", "SKILL.md")));
 

@@ -16,6 +16,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
+import { isIgnoredScanDir } from "./ignoreDirs";
 import { canonicalRoot } from "./paths";
 import { ProjectPool } from "./projectPool";
 import { collectTsManifestFiles } from "./tsConfigRefs";
@@ -94,7 +95,7 @@ function scanWatchedFiles(projectRoot: string, family: string): Map<string, stri
     }
     for (const entry of entries) {
       if (entry.isDirectory()) {
-        if (WATCH_SKIP_DIRS.has(entry.name.toLowerCase()) || entry.name.startsWith(".")) {
+        if (isIgnoredScanDir(entry.name, { skipHidden: true }) || WATCH_SKIP_DIRS.has(entry.name.toLowerCase())) {
           continue;
         }
         if (dirsVisited + queue.length < MAX_WATCHED_DIRS) {

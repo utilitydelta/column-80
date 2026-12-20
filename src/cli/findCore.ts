@@ -10,11 +10,14 @@
 import * as fs from "fs";
 import * as path from "path";
 import { fileURLToPath } from "url";
+import { parseGoPackageClause } from "../core/goExtraction";
 import {
   containerAliasesFor,
+  csharpTypeParamArity,
   inspectCSharpTypeAtLine,
   isImportDeclarationLine,
   mapOutlineSymbolKind,
+  normalizeCSharpParamList,
   parseCSharpDocSymbolName,
   parseRoslynContainerName,
   splitQualifiedCallableSpec,
@@ -23,6 +26,7 @@ import {
   type OutlineSymbolKind,
 } from "./addressing";
 import { isInsideWorkspace, isTestReferenceSite, type LineSpan0 } from "./callersCore";
+import { isIgnoredScanDir } from "./ignoreDirs";
 import { languageForFile } from "./language";
 import {
   extractCompactSignature,
@@ -115,25 +119,6 @@ export interface ParsedFindQuery {
   leafName: string;
   lspQuery: string;
 }
-
-/** Directory segments inside a workspace that are excluded from `c80 find`
- *  so build artifacts, vendored packages, virtualenvs, and VCS metadata never
- *  leak into workspace symbol discovery. */
-const FIND_FORBIDDEN_DIRS = new Set([
-  ".git",
-  "target",
-  "node_modules",
-  "bin",
-  "obj",
-  ".venv",
-  "venv",
-  "vendor",
-  "site-packages",
-  "dist-packages",
-  "__pycache__",
-  ".tox",
-  ".nox",
-]);
 
 const KIND_ALIASES = new Map<string, OutlineSymbolKind>([
   ["module", "module"],
@@ -285,7 +270,7 @@ export function isWorkspaceOwnedFindFile(absFile: string, canonicalWorkspaceRoot
   const segments = rel.split(path.sep);
   // Check directory segments (everything before the file basename).
   for (let i = 0; i < segments.length - 1; i++) {
-    if (FIND_FORBIDDEN_DIRS.has(segments[i].toLowerCase())) {
+    if (isIgnoredScanDir(segments[i])) {
       return false;
     }
   }
@@ -458,6 +443,7 @@ export function computeFindMatchTier(
   rawQuery: string,
   symbol: string,
   qualifiedName: string,
+  scopePrefixes?: readonly string[],
 ): number | null {
   const parsed = extractFindQueryTerm(rawQuery);
   const q = parsed.raw;
@@ -470,39 +456,62 @@ export function computeFindMatchTier(
     const wantNorm = [...parsed.containers, wantLeaf].join(".");
     const wantLower = wantNorm.toLowerCase();
     const qnNorm = normalizeQualifierSeparator(qualifiedName);
-    const qnLower = qnNorm.toLowerCase();
-
-    if (qnNorm === wantNorm || qnNorm.endsWith(`.${wantNorm}`)) {
-      return 0;
-    }
-    if (qnLower === wantLower || qnLower.endsWith(`.${wantLower}`)) {
-      return 1;
-    }
-
-    const qnParts = qnNorm.split(".");
-    if (qnParts.length <= parsed.containers.length) {
-      return null;
-    }
-    const symLower = qnParts[qnParts.length - 1].toLowerCase();
-    const entryContainersLower = qnParts.slice(0, -1).map((p) => p.toLowerCase());
-    const wantContainersLower = parsed.containers.map((p) => p.toLowerCase());
-    const offset = entryContainersLower.length - wantContainersLower.length;
-    if (offset < 0) {
-      return null;
-    }
-    for (let i = 0; i < wantContainersLower.length; i++) {
-      if (entryContainersLower[offset + i] !== wantContainersLower[i]) {
-        return null;
+    const targets: string[] = [qnNorm];
+    if (scopePrefixes !== undefined) {
+      for (const rawPrefix of scopePrefixes) {
+        const prefix = normalizeQualifierSeparator(rawPrefix.trim());
+        if (prefix.length > 0) {
+          targets.push(`${prefix}.${qnNorm}`);
+        }
       }
     }
+
+    let bestTier: number | null = null;
+    const record = (tier: number): void => {
+      if (bestTier === null || tier < bestTier) {
+        bestTier = tier;
+      }
+    };
+    const wantContainersLower = parsed.containers.map((p) => p.toLowerCase());
     const wantLeafLower = wantLeaf.toLowerCase();
-    if (symLower.startsWith(wantLeafLower)) {
-      return 2;
+
+    for (const tNorm of targets) {
+      const tLower = tNorm.toLowerCase();
+      if (tNorm === wantNorm || tNorm.endsWith(`.${wantNorm}`) || tNorm.endsWith(`/${wantNorm}`)) {
+        return 0;
+      }
+      if (tLower === wantLower || tLower.endsWith(`.${wantLower}`) || tLower.endsWith(`/${wantLower}`)) {
+        record(1);
+        continue;
+      }
+
+      const tParts = tNorm.split(".");
+      if (tParts.length <= parsed.containers.length) {
+        continue;
+      }
+      const symLower = tParts[tParts.length - 1].toLowerCase();
+      const entryContainersLower = tParts.slice(0, -1).map((p) => p.toLowerCase());
+      const offset = entryContainersLower.length - wantContainersLower.length;
+      if (offset < 0) {
+        continue;
+      }
+      let containersMatch = true;
+      for (let i = 0; i < wantContainersLower.length; i++) {
+        if (entryContainersLower[offset + i] !== wantContainersLower[i]) {
+          containersMatch = false;
+          break;
+        }
+      }
+      if (!containersMatch) {
+        continue;
+      }
+      if (symLower.startsWith(wantLeafLower)) {
+        record(2);
+      } else if (symLower.includes(wantLeafLower)) {
+        record(3);
+      }
     }
-    if (symLower.includes(wantLeafLower)) {
-      return 3;
-    }
-    return null;
+    return bestTier;
   }
 
   const qBase = stripGenericTypeArgsSuffix(stripParamListSuffix(q));
@@ -1396,7 +1405,7 @@ export function findEnclosingPythonClass(lines: readonly string[], defLine0: num
   };
 }
 
-function clampSignature(sig: string, maxChars = MAX_FIND_SIGNATURE_CHARS): string {
+export function clampSignature(sig: string, maxChars = MAX_FIND_SIGNATURE_CHARS): string {
   const singleLine = sig.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
   if (singleLine.length <= maxChars) {
     return singleLine;
@@ -1424,6 +1433,7 @@ interface NormalizedNames {
   symbol: string;
   qualifiedName: string;
   parentKind?: OutlineSymbolKind;
+  scopePrefixes?: string[];
 }
 
 function normalizeSymbolNames(opts: {
@@ -1579,11 +1589,13 @@ function normalizeSymbolNames(opts: {
     const parsedCs = parseCSharpDocSymbolName(trimmedName);
     const symbol = parsedCs.bareName || trimmedName;
     const diskInfo = inspectCSharpTypeAtLine(diskText, defLine0, symbol);
+    const scopePrefixes = diskInfo.namespace.length > 0 ? [diskInfo.namespace] : undefined;
     if (diskInfo.outerTypes.length > 0) {
       return {
         symbol,
         qualifiedName: `${diskInfo.outerTypes.join(".")}.${symbol}`,
         parentKind: "class",
+        ...(scopePrefixes !== undefined ? { scopePrefixes } : {}),
       };
     }
     let container = parseRoslynContainerName(rawContainer);
@@ -1599,9 +1611,14 @@ function normalizeSymbolNames(opts: {
         symbol,
         qualifiedName: `${container}.${symbol}`,
         parentKind: "class",
+        ...(scopePrefixes !== undefined ? { scopePrefixes } : {}),
       };
     }
-    return { symbol, qualifiedName: symbol };
+    return {
+      symbol,
+      qualifiedName: symbol,
+      ...(scopePrefixes !== undefined ? { scopePrefixes } : {}),
+    };
   }
 
   return { symbol: trimmedName, qualifiedName: trimmedName };
@@ -1685,6 +1702,175 @@ interface CachedFileData {
   pyDunderAll?: Set<string>;
 }
 
+function splitDepthZeroCommas(inner: string): string[] {
+  const parts: string[] = [];
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "<") angle += 1;
+    else if (ch === ">" && angle > 0) angle -= 1;
+    else if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (ch === "," && angle === 0 && paren === 0 && bracket === 0) {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(inner.slice(start));
+  return parts;
+}
+
+const CSHARP_PARAM_MODIFIERS_ONLY_RE =
+  /^(?:this|params|scoped|ref|out|in|readonly)(?:\s+(?:this|params|scoped|ref|out|in|readonly))*$/;
+
+function stripTrailingCSharpParamName(param: string): string {
+  // Drop default value (`= expr`) at depth 0 first.
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let eqIdx = -1;
+  for (let i = 0; i < param.length; i++) {
+    const ch = param[i];
+    if (ch === "<") angle += 1;
+    else if (ch === ">" && angle > 0) angle -= 1;
+    else if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (ch === "=" && angle === 0 && paren === 0 && bracket === 0) {
+      eqIdx = i;
+      break;
+    }
+  }
+  let cleaned = (eqIdx >= 0 ? param.slice(0, eqIdx) : param).trim();
+  cleaned = cleaned.replace(/^(?:this|params|scoped)\s+/, "");
+  const nameTail = /\s+@?[A-Za-z_][A-Za-z0-9_]*$/.exec(cleaned);
+  if (nameTail !== null) {
+    const prefix = cleaned.slice(0, nameTail.index).trim();
+    if (!CSHARP_PARAM_MODIFIERS_ONLY_RE.test(prefix)) {
+      cleaned = prefix;
+    }
+  }
+  return normalizeCSharpParamList(`(${cleaned})`).slice(1, -1);
+}
+
+function extractCSharpParamTypesFromList(rawParams: string): string {
+  const trimmed = rawParams.trim();
+  const open = trimmed.indexOf("(");
+  const close = trimmed.lastIndexOf(")");
+  if (open < 0 || close <= open) {
+    return "";
+  }
+  const inner = trimmed.slice(open + 1, close).trim();
+  if (inner.length === 0) {
+    return "()";
+  }
+  return `(${splitDepthZeroCommas(inner).map(stripTrailingCSharpParamName).join(", ")})`;
+}
+
+function extractCSharpSigParamAndGenericInfo(
+  rawSig: string,
+  symbol: string,
+): { paramList?: string; typeParams?: string } {
+  const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`\\b${escaped}\\b`, "g");
+  let fallback: { paramList?: string; typeParams?: string } | undefined;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rawSig)) !== null) {
+    let pos = m.index + m[0].length;
+    while (pos < rawSig.length && (rawSig[pos] === " " || rawSig[pos] === "\t")) {
+      pos += 1;
+    }
+    if (rawSig[pos] !== "<" && rawSig[pos] !== "(") {
+      continue;
+    }
+    let typeParams: string | undefined;
+    if (rawSig[pos] === "<") {
+      let angle = 1;
+      let j = pos + 1;
+      while (j < rawSig.length && angle > 0) {
+        if (rawSig[j] === "<") angle += 1;
+        else if (rawSig[j] === ">") angle -= 1;
+        j += 1;
+      }
+      if (angle === 0) {
+        typeParams = rawSig.slice(pos, j);
+        pos = j;
+        while (pos < rawSig.length && (rawSig[pos] === " " || rawSig[pos] === "\t")) {
+          pos += 1;
+        }
+      }
+    }
+    let paramList: string | undefined;
+    if (rawSig[pos] === "(") {
+      let paren = 1;
+      let j = pos + 1;
+      while (j < rawSig.length && paren > 0) {
+        if (rawSig[j] === "(") paren += 1;
+        else if (rawSig[j] === ")") paren -= 1;
+        j += 1;
+      }
+      if (paren === 0) {
+        paramList = rawSig.slice(pos, j);
+      }
+    }
+    if (paramList !== undefined) {
+      return {
+        paramList,
+        ...(typeParams !== undefined ? { typeParams } : {}),
+      };
+    }
+    if (typeParams !== undefined && fallback === undefined) {
+      fallback = { typeParams };
+    }
+  }
+  return fallback ?? {};
+}
+
+function findGoModImportPath(
+  fileDir: string,
+  canonWs: string,
+  readText: (file: string) => string | undefined,
+  cache: Map<string, { modPath: string; modDir: string } | null>,
+): string | undefined {
+  let cur = path.resolve(fileDir);
+  const visited: string[] = [];
+  let found: { modPath: string; modDir: string } | null = null;
+  while (cur.startsWith(canonWs) || cur === canonWs) {
+    if (cache.has(cur)) {
+      found = cache.get(cur) ?? null;
+      break;
+    }
+    visited.push(cur);
+    const goModText = readText(path.join(cur, "go.mod"));
+    if (goModText !== undefined) {
+      const m = /^module\s+(\S+)/m.exec(goModText);
+      if (m !== null && m[1].length > 0) {
+        found = { modPath: m[1].replace(/^"(.*)"$/, "$1"), modDir: cur };
+        break;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur || !isInsideWorkspace(parent, canonWs)) {
+      break;
+    }
+    cur = parent;
+  }
+  for (const d of visited) {
+    cache.set(d, found);
+  }
+  if (found === null) {
+    return undefined;
+  }
+  const relDir = path.relative(found.modDir, fileDir).replace(/\\/g, "/");
+  return relDir.length > 0 && relDir !== "." ? `${found.modPath}/${relDir}` : found.modPath;
+}
+
 /** Normalize raw LSP `workspace/symbol` results from one language extractor into
  *  filtered, ranked candidates strictly bounded to `workspaceRoot`. */
 export function normalizeWorkspaceSymbols(opts: NormalizeSymbolsOptions): RankedFindCandidate[] {
@@ -1697,6 +1883,8 @@ export function normalizeWorkspaceSymbols(opts: NormalizeSymbolsOptions): Ranked
   const fileCache = new Map<string, CachedFileData | undefined>();
   const rustCfgTestCache = new Map<string, LineSpan0[]>();
   const csharpTestSpanCache = new Map<string, LineSpan0[]>();
+  const goModCache = new Map<string, { modPath: string; modDir: string } | null>();
+  const parsedCsQuery = parseCSharpDocSymbolName(extractFindQueryTerm(opts.query).leafName);
 
   const loadFile = (canonFile: string, lang: string): CachedFileData | undefined => {
     if (fileCache.has(canonFile)) {
@@ -1782,7 +1970,7 @@ export function normalizeWorkspaceSymbols(opts: NormalizeSymbolsOptions): Ranked
     const rawContainerKind = typeof item.containerKind === "string" ? item.containerKind.trim() : "";
     const fileStem = path.basename(loc.canonFile, path.extname(loc.canonFile));
 
-    const { symbol, qualifiedName, parentKind } = normalizeSymbolNames({
+    const { symbol, qualifiedName, parentKind, scopePrefixes: csScopePrefixes } = normalizeSymbolNames({
       languageId: entryLang,
       rawName: item.name,
       lspKind,
@@ -1795,7 +1983,28 @@ export function normalizeWorkspaceSymbols(opts: NormalizeSymbolsOptions): Ranked
       fileStem,
     });
 
-    const matchTier = computeFindMatchTier(opts.query, symbol, qualifiedName);
+    let scopePrefixes = csScopePrefixes;
+    if (entryLang === "go") {
+      const goPrefixes: string[] = [];
+      const pkg = parseGoPackageClause(fileData.text);
+      if (pkg !== undefined && pkg.length > 0) {
+        goPrefixes.push(pkg);
+      }
+      const fileDir = path.dirname(loc.canonFile);
+      const modImport = findGoModImportPath(fileDir, canonWs, readText, goModCache);
+      if (modImport !== undefined && !goPrefixes.includes(modImport)) {
+        goPrefixes.push(modImport);
+      }
+      const relDir = path.relative(canonWs, fileDir).replace(/\\/g, "/");
+      if (relDir.length > 0 && relDir !== "." && !goPrefixes.includes(relDir)) {
+        goPrefixes.push(relDir);
+      }
+      if (goPrefixes.length > 0) {
+        scopePrefixes = goPrefixes;
+      }
+    }
+
+    const matchTier = computeFindMatchTier(opts.query, symbol, qualifiedName, scopePrefixes);
     if (matchTier === null) {
       continue;
     }
@@ -1826,6 +2035,35 @@ export function normalizeWorkspaceSymbols(opts: NormalizeSymbolsOptions): Ranked
       : endLine0;
     const rawSig = extractCompactSignature(fileData.lines, defLine0, sigEndLine0, kind, entryLang, symbol);
     const signature = clampSignature(rawSig, MAX_FIND_SIGNATURE_CHARS);
+
+    // Enforce explicit C# overload parameter lists and generic type arity when
+    // requested in the query (e.g. `Service.Process(BogusType)` or `Box<T, U>`).
+    if (
+      entryLang === "csharp" &&
+      (parsedCsQuery.paramList !== undefined || parsedCsQuery.typeParams !== undefined)
+    ) {
+      const rawNameInfo = parseCSharpDocSymbolName(item.name.trim());
+      const sigInfo = extractCSharpSigParamAndGenericInfo(rawSig, symbol);
+      if (parsedCsQuery.paramList !== undefined) {
+        const wantParams = extractCSharpParamTypesFromList(parsedCsQuery.paramList);
+        const candRawParams = rawNameInfo.paramList ?? sigInfo.paramList;
+        if (candRawParams === undefined) {
+          continue;
+        }
+        const candParams = extractCSharpParamTypesFromList(candRawParams);
+        if (candParams !== wantParams) {
+          continue;
+        }
+      }
+      if (parsedCsQuery.typeParams !== undefined) {
+        const wantArity = csharpTypeParamArity(parsedCsQuery.typeParams);
+        const candTypeParams = rawNameInfo.typeParams ?? sigInfo.typeParams;
+        const candArity = candTypeParams !== undefined ? csharpTypeParamArity(candTypeParams) : 0;
+        if (candArity !== wantArity) {
+          continue;
+        }
+      }
+    }
 
     const isTest = isTestReferenceSite({
       languageId: entryLang,

@@ -890,6 +890,7 @@ test(
     await withIsolatedWorkspace("rs-imp", async (sb) => {
       const importsTargetRs = [
         "use std::fmt;",
+        "use std::io;",
         "",
         "/// Attached doc comment for grouped import.",
         '#[cfg(not(target_os = "none"))]',
@@ -923,7 +924,8 @@ test(
 
       const targetPath = path.join(sb.ws, "src/imports_target.rs");
       const diskLines = normalizedDiskLines(targetPath);
-      const singleUseLine = lineOf(importsTargetRs, /^use std::fmt;$/);
+      const headerUseLine = lineOf(importsTargetRs, /^use std::fmt;$/);
+      const singleUseLine = lineOf(importsTargetRs, /^use std::io;$/);
       const docLine = lineOf(importsTargetRs, /^\/\/\/ Attached doc comment/);
       const cfgLine = lineOf(importsTargetRs, /^#\[cfg\(not\(target_os = "none"\)\)\]$/);
       const interiorUseLine = lineOf(importsTargetRs, /^\s+BTreeMap,$/);
@@ -946,7 +948,16 @@ test(
         assert.strictEqual(r.body, diskLines.slice(docLine - 1, useEndLine).join("\n"));
       });
 
-      await t.test("single-line use returns only that contiguous use statement", async () => {
+      await t.test("line 1 import returns full header (T1-10) and line > 1 single-line use returns only that statement", async () => {
+        const hdrRes = await runC80(["body", `src/imports_target.rs:${headerUseLine}`, "--json"], {
+          cwd: sb.ws,
+          runtimeDir: sb.runtimeDir,
+        });
+        const hdrEnv = assertOk(hdrRes, "rust line-1 header body --json", "body");
+        assert.strictEqual(hdrEnv.result.kind, "header");
+        assert.strictEqual(hdrEnv.result.startLine, 1);
+        assert.strictEqual(hdrEnv.result.endLine, useEndLine);
+
         const res = await runC80(["body", `src/imports_target.rs:${singleUseLine}`, "--json"], {
           cwd: sb.ws,
           runtimeDir: sb.runtimeDir,
@@ -956,7 +967,7 @@ test(
         assert.strictEqual(r.kind, "import");
         assert.strictEqual(r.startLine, singleUseLine);
         assert.strictEqual(r.endLine, singleUseLine);
-        assert.strictEqual(r.body, "use std::fmt;");
+        assert.strictEqual(r.body, "use std::io;");
       });
 
       await t.test("--no-doc strips attached doc comment while preserving #[cfg] and use body", async () => {

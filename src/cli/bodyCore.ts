@@ -33,6 +33,13 @@ import {
   skipRustBlockComment,
   type ImportsSlice,
 } from "./importsSlice";
+import {
+  collectLeadingTriviaComments,
+  findAttachedLeadingTriviaStart,
+  findStrictLeadingTriviaStart,
+  isBlankOrCommentGapLine,
+  type LeadingTriviaComment,
+} from "./leadingTrivia";
 import { canonicalRoot } from "./paths";
 import {
   extractRustMacroDeclaredPrimaryName,
@@ -57,6 +64,12 @@ export {
   resolveRustSiblingModuleFiles,
   type RustPublicReexportEntry,
   type RustReexportOrigin,
+};
+export {
+  collectLeadingTriviaComments,
+  findAttachedLeadingTriviaStart,
+  findStrictLeadingTriviaStart,
+  type LeadingTriviaComment,
 };
 
 export type BodyTruncationCause = "max-lines" | "budget";
@@ -235,989 +248,7 @@ function skipLeadingDocComments(
   return Math.min(line, head0);
 }
 
-const MAX_LEADING_TRIVIA_FALLBACK_SCAN_LINES = 200;
 
-function leadingIndentWidth(line: string): number {
-  let width = 0;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === " ") {
-      width += 1;
-    } else if (ch === "\t") {
-      width += 4;
-    } else {
-      break;
-    }
-  }
-  return width;
-}
-
-function isTsLikeBodyLanguage(languageId: string): boolean {
-  return (
-    languageId === "typescript" ||
-    languageId === "typescriptreact" ||
-    languageId === "javascript" ||
-    languageId === "javascriptreact"
-  );
-}
-
-export type LeadingTriviaComment =
-  | { kind: "line"; text: string }
-  | { kind: "block"; isJsDoc: boolean; lines: string[]; closedOnHeadLine: boolean };
-
-const TS_REGEX_PREFIX_KEYWORDS = new Set([
-  "return",
-  "case",
-  "throw",
-  "in",
-  "of",
-  "instanceof",
-  "typeof",
-  "void",
-  "delete",
-  "yield",
-  "await",
-  "else",
-  "do",
-  "new",
-]);
-
-/** If `line[start]` opens a single-line JS/TS regex literal (`/pattern/flags`),
- *  return the index immediately after its closing `/` and flags; otherwise `-1`.
- *  Callers must check `//` and `/*` comments before invoking this helper. */
-function trySkipTsRegexLiteral(line: string, start: number): number {
-  if (line[start] !== "/" || line[start + 1] === "/" || line[start + 1] === "*") {
-    return -1;
-  }
-  let inClass = false;
-  let i = start + 1;
-  while (i < line.length) {
-    const ch = line[i];
-    if (ch === "\\") {
-      if (i + 1 >= line.length) {
-        return -1;
-      }
-      i += 2;
-      continue;
-    }
-    if (inClass) {
-      if (ch === "]") {
-        inClass = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === "[") {
-      inClass = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "/") {
-      i += 1;
-      while (i < line.length && /[A-Za-z]/.test(line[i])) {
-        i += 1;
-      }
-      return i;
-    }
-    i += 1;
-  }
-  return -1;
-}
-
-/** Advance one non-delimiter token inside a JS/TS decorator expression and
- *  update `canStartRegex` so regex literals are distinguished from `/`. */
-function advanceTsRegexContextToken(
-  line: string,
-  i: number,
-  state: { canStartRegex: boolean; afterDot: boolean },
-): number {
-  const ch = line[i];
-  if (ch === " " || ch === "\t" || ch === "\r") {
-    return i + 1;
-  }
-  if (ch === ".") {
-    state.canStartRegex = false;
-    state.afterDot = true;
-    return i + 1;
-  }
-  if (/[A-Za-z_$]/.test(ch)) {
-    let end = i + 1;
-    while (end < line.length && /[A-Za-z0-9_$]/.test(line[end])) {
-      end += 1;
-    }
-    const word = line.slice(i, end);
-    state.canStartRegex = !state.afterDot && TS_REGEX_PREFIX_KEYWORDS.has(word);
-    state.afterDot = false;
-    return end;
-  }
-  if (/[0-9]/.test(ch)) {
-    state.canStartRegex = false;
-    state.afterDot = false;
-    return i + 1;
-  }
-  if ((ch === "+" && line[i + 1] === "+") || (ch === "-" && line[i + 1] === "-")) {
-    state.afterDot = false;
-    return i + 2;
-  }
-  if (ch === "!") {
-    // Preserve unary `!` (canStartRegex=true -> !/re/) vs postfix TS non-null `x!` (false -> x! / y).
-    state.afterDot = false;
-    return i + 1;
-  }
-  state.canStartRegex = true;
-  state.afterDot = false;
-  return i + 1;
-}
-
-/** Audit whether `[start0, head0 - 1]` consists strictly of contiguous leading
- *  trivia (comments, doc comments, attributes/decorators, or multi-line
- *  attribute/block-comment continuations) with ZERO sibling declaration/code
- *  tokens on any line. Returns `head0` if valid, or the 0-based index of the
- *  offending non-trivia line. When `comments` is supplied, records every
- *  top-level line/block comment encountered outside attributes and strings. */
-function scanLeadingTrivia(
-  lines: readonly string[],
-  start0: number,
-  head0: number,
-  languageId: string,
-  allowAttributeCloseOnHead = false,
-  comments?: LeadingTriviaComment[],
-): number {
-  const isRust = languageId === "rust";
-  const isCSharp = languageId === "csharp";
-  const isPython = languageId === "python";
-  const isTsLike = isTsLikeBodyLanguage(languageId);
-  const isDecoratorLang = isPython || isTsLike;
-
-  let blockCommentDepth = 0;
-  let attrKind: "bracket" | "decorator" | null = null;
-  let attrDepth = 0;
-  let literal: string | undefined;
-  const templateExprBraceDepths: number[] = [];
-  const tsRegexState = { canStartRegex: true, afterDot: false };
-  let rawHashes = -1;
-  let csVerbatimString = false;
-  let csRawQuotes = 0;
-  let topBlockLines: string[] | undefined;
-  let topBlockIsJsDoc = false;
-  let topBlockLineStart = 0;
-
-  for (let idx = start0; idx < head0; idx++) {
-    const line = lines[idx] ?? "";
-    if (blockCommentDepth === 0 && attrKind === null && line.trim() === "") {
-      return idx;
-    }
-    if (topBlockLines !== undefined) {
-      topBlockLineStart = 0;
-    }
-
-    let afterDecoratorChain = false;
-    let literalContinued = false;
-    let i = 0;
-    while (i < line.length) {
-      const ch = line[i];
-
-      if (blockCommentDepth > 0) {
-        if (isRust && ch === "/" && line[i + 1] === "*") {
-          blockCommentDepth += 1;
-          i += 2;
-          continue;
-        }
-        if (ch === "*" && line[i + 1] === "/") {
-          blockCommentDepth -= 1;
-          if (blockCommentDepth === 0 && topBlockLines !== undefined) {
-            topBlockLines.push(line.slice(topBlockLineStart, i));
-            comments?.push({
-              kind: "block",
-              isJsDoc: topBlockIsJsDoc,
-              lines: topBlockLines,
-              closedOnHeadLine: false,
-            });
-            topBlockLines = undefined;
-          }
-          i += 2;
-          continue;
-        }
-        i += 1;
-        continue;
-      }
-
-      if (attrKind !== null) {
-        if (rawHashes >= 0) {
-          if (ch === '"') {
-            let matched = true;
-            for (let h = 1; h <= rawHashes; h++) {
-              if (line[i + h] !== "#") {
-                matched = false;
-                break;
-              }
-            }
-            if (matched) {
-              i += rawHashes + 1;
-              rawHashes = -1;
-              continue;
-            }
-          }
-          i += 1;
-          continue;
-        }
-        if (csRawQuotes > 0) {
-          if (ch === '"') {
-            let q = 0;
-            while (i + q < line.length && line[i + q] === '"') {
-              q += 1;
-            }
-            if (q >= csRawQuotes) {
-              i += csRawQuotes;
-              csRawQuotes = 0;
-              continue;
-            }
-            i += q;
-            continue;
-          }
-          i += 1;
-          continue;
-        }
-        if (csVerbatimString) {
-          if (ch === '"') {
-            if (line[i + 1] === '"') {
-              i += 2;
-              continue;
-            }
-            csVerbatimString = false;
-          }
-          i += 1;
-          continue;
-        }
-        if (literal !== undefined) {
-          if (literal.length === 3) {
-            if (ch === "\\") {
-              i += 2;
-              continue;
-            }
-            if (line.slice(i, i + 3) === literal) {
-              literal = undefined;
-              i += 3;
-              continue;
-            }
-            i += 1;
-            continue;
-          }
-          if (ch === "\\") {
-            if (!isCSharp && (i === line.length - 1 || (i === line.length - 2 && line[i + 1] === "\r"))) {
-              literalContinued = true;
-            }
-            i += 2;
-            continue;
-          }
-          if (literal === "`" && isTsLike && ch === "$" && line[i + 1] === "{") {
-            literal = undefined;
-            templateExprBraceDepths.push(0);
-            tsRegexState.canStartRegex = true;
-            tsRegexState.afterDot = false;
-            i += 2;
-            continue;
-          }
-          if (ch === literal) {
-            literal = undefined;
-            tsRegexState.canStartRegex = false;
-            tsRegexState.afterDot = false;
-          }
-          i += 1;
-          continue;
-        }
-        if (!isPython && ch === "/" && line[i + 1] === "/") {
-          break;
-        }
-        if (isPython && ch === "#") {
-          break;
-        }
-        if (!isPython && ch === "/" && line[i + 1] === "*") {
-          blockCommentDepth = 1;
-          i += 2;
-          continue;
-        }
-        if (isTsLike && attrKind === "decorator" && ch === "/" && tsRegexState.canStartRegex) {
-          const regexEnd = trySkipTsRegexLiteral(line, i);
-          if (regexEnd > i) {
-            tsRegexState.canStartRegex = false;
-            tsRegexState.afterDot = false;
-            i = regexEnd;
-            continue;
-          }
-        }
-        if (isRust && (ch === "r" || ch === "b" || ch === "c")) {
-          const prev = i > 0 ? line[i - 1] : "";
-          if (!/[A-Za-z0-9_]/.test(prev)) {
-            let rIdx = i;
-            if ((ch === "b" || ch === "c") && line[i + 1] === "r") {
-              rIdx = i + 1;
-            }
-            if (line[rIdx] === "r") {
-              let k = rIdx + 1;
-              while (k < line.length && line[k] === "#") {
-                k += 1;
-              }
-              if (line[k] === '"') {
-                rawHashes = k - (rIdx + 1);
-                i = k + 1;
-                continue;
-              }
-            }
-          }
-        }
-        if (isCSharp) {
-          if (ch === "@" && line[i + 1] === '"') {
-            csVerbatimString = true;
-            i += 2;
-            continue;
-          }
-          if (
-            ((ch === "$" && line[i + 1] === "@") || (ch === "@" && line[i + 1] === "$")) &&
-            line[i + 2] === '"'
-          ) {
-            csVerbatimString = true;
-            i += 3;
-            continue;
-          }
-          if (ch === '"' && line[i + 1] === '"' && line[i + 2] === '"') {
-            let q = 3;
-            while (i + q < line.length && line[i + q] === '"') {
-              q += 1;
-            }
-            csRawQuotes = q;
-            i += q;
-            continue;
-          }
-        }
-        if (isPython && (line.slice(i, i + 3) === '"""' || line.slice(i, i + 3) === "'''")) {
-          literal = line.slice(i, i + 3);
-          i += 3;
-          continue;
-        }
-        if (ch === '"') {
-          literal = '"';
-          i += 1;
-          continue;
-        }
-        if (ch === "`" && isTsLike) {
-          literal = "`";
-          i += 1;
-          continue;
-        }
-        if (ch === "'") {
-          if (isRust) {
-            const m = RUST_CHAR_LITERAL_RE.exec(line.slice(i, i + 16));
-            if (m !== null) {
-              i += m[0].length;
-              continue;
-            }
-          } else {
-            literal = "'";
-            i += 1;
-            continue;
-          }
-        }
-        if (isTsLike && templateExprBraceDepths.length > 0) {
-          if (ch === "{") {
-            templateExprBraceDepths[templateExprBraceDepths.length - 1] += 1;
-            tsRegexState.canStartRegex = true;
-            tsRegexState.afterDot = false;
-            i += 1;
-            continue;
-          }
-          if (ch === "}") {
-            const topIdx = templateExprBraceDepths.length - 1;
-            if (templateExprBraceDepths[topIdx] > 0) {
-              templateExprBraceDepths[topIdx] -= 1;
-              tsRegexState.canStartRegex = true;
-              tsRegexState.afterDot = false;
-            } else {
-              templateExprBraceDepths.pop();
-              literal = "`";
-            }
-            i += 1;
-            continue;
-          }
-        }
-        if (attrKind === "bracket") {
-          if (ch === "[") {
-            attrDepth += 1;
-          } else if (ch === "]") {
-            attrDepth -= 1;
-            if (attrDepth <= 0) {
-              attrKind = null;
-              attrDepth = 0;
-            }
-          }
-        } else {
-          if (ch === "(" || ch === "[" || ch === "{") {
-            attrDepth += 1;
-            tsRegexState.canStartRegex = true;
-            tsRegexState.afterDot = false;
-          } else if (ch === ")" || ch === "]" || ch === "}") {
-            attrDepth -= 1;
-            tsRegexState.canStartRegex = ch === "}";
-            tsRegexState.afterDot = false;
-            if (attrDepth <= 0 && templateExprBraceDepths.length === 0) {
-              attrKind = null;
-              attrDepth = 0;
-              afterDecoratorChain = true;
-            }
-          } else if (isTsLike) {
-            i = advanceTsRegexContextToken(line, i, tsRegexState);
-            continue;
-          }
-        }
-        i += 1;
-        continue;
-      }
-
-      if (ch === " " || ch === "\t") {
-        i += 1;
-        continue;
-      }
-      if (!isPython && ch === "/" && line[i + 1] === "/") {
-        comments?.push({ kind: "line", text: line.slice(i) });
-        break;
-      }
-      if (isPython && ch === "#") {
-        comments?.push({ kind: "line", text: line.slice(i) });
-        break;
-      }
-      if (!isPython && ch === "/" && line[i + 1] === "*") {
-        blockCommentDepth = 1;
-        if (comments !== undefined) {
-          topBlockIsJsDoc = line[i + 2] === "*" && line[i + 3] !== "*" && line[i + 3] !== "/";
-          topBlockLines = [];
-          topBlockLineStart = Math.min(line.length, i + (topBlockIsJsDoc ? 3 : 2));
-        }
-        i += 2;
-        continue;
-      }
-      if (isRust && ch === "#") {
-        let p = i + 1;
-        while (p < line.length && (line[p] === " " || line[p] === "\t")) {
-          p += 1;
-        }
-        if (line[p] === "!") {
-          p += 1;
-          while (p < line.length && (line[p] === " " || line[p] === "\t")) {
-            p += 1;
-          }
-        }
-        if (line[p] === "[") {
-          attrKind = "bracket";
-          attrDepth = 1;
-          i = p + 1;
-          continue;
-        }
-        return idx;
-      }
-      if (isCSharp && ch === "[") {
-        attrKind = "bracket";
-        attrDepth = 1;
-        i += 1;
-        continue;
-      }
-      if (isDecoratorLang && afterDecoratorChain) {
-        if (ch === ".") {
-          let j = i + 1;
-          while (j < line.length && (line[j] === " " || line[j] === "\t")) {
-            j += 1;
-          }
-          if (!/[A-Za-z_$]/.test(line[j] ?? "")) {
-            return idx;
-          }
-          j += 1;
-          while (j < line.length && /[A-Za-z0-9_$]/.test(line[j])) {
-            j += 1;
-          }
-          i = j;
-          continue;
-        }
-        if (ch === "(" || ch === "[") {
-          attrKind = "decorator";
-          attrDepth = 1;
-          tsRegexState.canStartRegex = true;
-          tsRegexState.afterDot = false;
-          afterDecoratorChain = false;
-          i += 1;
-          continue;
-        }
-        if (isTsLike && ch === "<") {
-          let angle = 1;
-          let k = i + 1;
-          let innerQuote: string | undefined;
-          const innerTplBraces: number[] = [];
-          while (k < line.length && angle > 0) {
-            const c = line[k];
-            if (innerQuote !== undefined) {
-              if (c === "\\") {
-                k += 2;
-                continue;
-              }
-              if (innerQuote === "`" && c === "$" && line[k + 1] === "{") {
-                innerQuote = undefined;
-                innerTplBraces.push(0);
-                k += 2;
-                continue;
-              }
-              if (c === innerQuote) {
-                innerQuote = undefined;
-              }
-              k += 1;
-              continue;
-            }
-            if (innerTplBraces.length > 0) {
-              if (c === "{") {
-                innerTplBraces[innerTplBraces.length - 1] += 1;
-                k += 1;
-                continue;
-              }
-              if (c === "}") {
-                const top = innerTplBraces.length - 1;
-                if (innerTplBraces[top] > 0) {
-                  innerTplBraces[top] -= 1;
-                } else {
-                  innerTplBraces.pop();
-                  innerQuote = "`";
-                }
-                k += 1;
-                continue;
-              }
-            }
-            if (c === '"' || c === "'" || c === "`") {
-              innerQuote = c;
-              k += 1;
-              continue;
-            }
-            if (c === "=" && line[k + 1] === ">") {
-              k += 2;
-              continue;
-            }
-            if (c === "<") angle += 1;
-            else if (c === ">") angle -= 1;
-            k += 1;
-          }
-          if (angle === 0 && innerQuote === undefined && innerTplBraces.length === 0) {
-            i = k;
-            continue;
-          }
-          return idx;
-        }
-      }
-      if (isDecoratorLang && ch === "@") {
-        if (/[A-Za-z_$]/.test(line[i + 1] ?? "")) {
-          let j = i + 2;
-          while (j < line.length && /[A-Za-z0-9_$]/.test(line[j])) {
-            j += 1;
-          }
-          i = j;
-          afterDecoratorChain = true;
-          continue;
-        }
-        if (isPython && line[i + 1] === "(") {
-          attrKind = "decorator";
-          attrDepth = 1;
-          afterDecoratorChain = false;
-          i += 2;
-          continue;
-        }
-        return idx;
-      }
-      // Any other token is real code (e.g. a sibling one-line declaration).
-      return idx;
-    }
-
-    if (blockCommentDepth > 0 && topBlockLines !== undefined) {
-      topBlockLines.push(line.slice(topBlockLineStart));
-    }
-
-    // Regular Rust strings, JS/TS template backticks, Python triple-quoted
-    // strings, and backslash line-continued strings (!isCSharp) legally span
-    // newlines; reset only uncontinued single-line string literals.
-    if (
-      literal !== undefined &&
-      !literalContinued &&
-      literal !== "`" &&
-      literal.length !== 3 &&
-      !(isRust && literal === '"')
-    ) {
-      literal = undefined;
-    }
-  }
-
-  if (
-    blockCommentDepth === 0 &&
-    attrKind === null &&
-    rawHashes < 0 &&
-    !csVerbatimString &&
-    csRawQuotes === 0 &&
-    literal === undefined &&
-    templateExprBraceDepths.length === 0
-  ) {
-    return head0;
-  }
-
-  if (allowAttributeCloseOnHead && (attrKind !== null || blockCommentDepth > 0) && head0 < lines.length) {
-    const headLine = lines[head0] ?? "";
-    let i = 0;
-    while (i < headLine.length) {
-      const ch = headLine[i];
-      if (blockCommentDepth > 0) {
-        if (isRust && ch === "/" && headLine[i + 1] === "*") {
-          blockCommentDepth += 1;
-          i += 2;
-          continue;
-        }
-        if (ch === "*" && headLine[i + 1] === "/") {
-          blockCommentDepth -= 1;
-          if (
-            blockCommentDepth === 0 &&
-            attrKind === null &&
-            rawHashes < 0 &&
-            !csVerbatimString &&
-            csRawQuotes === 0 &&
-            literal === undefined &&
-            templateExprBraceDepths.length === 0
-          ) {
-            if (topBlockLines !== undefined) {
-              topBlockLines.push(headLine.slice(0, i));
-              comments?.push({
-                kind: "block",
-                isJsDoc: topBlockIsJsDoc,
-                lines: topBlockLines,
-                closedOnHeadLine: true,
-              });
-              topBlockLines = undefined;
-            }
-            return head0;
-          }
-          i += 2;
-          continue;
-        }
-        i += 1;
-        continue;
-      }
-      if (rawHashes >= 0) {
-        if (ch === '"') {
-          let matched = true;
-          for (let h = 1; h <= rawHashes; h++) {
-            if (headLine[i + h] !== "#") {
-              matched = false;
-              break;
-            }
-          }
-          if (matched) {
-            i += rawHashes + 1;
-            rawHashes = -1;
-            continue;
-          }
-        }
-        i += 1;
-        continue;
-      }
-      if (csRawQuotes > 0) {
-        if (ch === '"') {
-          let q = 0;
-          while (i + q < headLine.length && headLine[i + q] === '"') {
-            q += 1;
-          }
-          if (q >= csRawQuotes) {
-            i += csRawQuotes;
-            csRawQuotes = 0;
-            continue;
-          }
-          i += q;
-          continue;
-        }
-        i += 1;
-        continue;
-      }
-      if (csVerbatimString) {
-        if (ch === '"') {
-          if (headLine[i + 1] === '"') {
-            i += 2;
-            continue;
-          }
-          csVerbatimString = false;
-        }
-        i += 1;
-        continue;
-      }
-      if (literal !== undefined) {
-        if (literal.length === 3) {
-          if (ch === "\\") {
-            i += 2;
-            continue;
-          }
-          if (headLine.slice(i, i + 3) === literal) {
-            literal = undefined;
-            i += 3;
-            continue;
-          }
-          i += 1;
-          continue;
-        }
-        if (ch === "\\") {
-          i += 2;
-          continue;
-        }
-        if (literal === "`" && isTsLike && ch === "$" && headLine[i + 1] === "{") {
-          literal = undefined;
-          templateExprBraceDepths.push(0);
-          tsRegexState.canStartRegex = true;
-          tsRegexState.afterDot = false;
-          i += 2;
-          continue;
-        }
-        if (ch === literal) {
-          literal = undefined;
-          tsRegexState.canStartRegex = false;
-          tsRegexState.afterDot = false;
-        }
-        i += 1;
-        continue;
-      }
-      if (!isPython && ch === "/" && headLine[i + 1] === "/") {
-        break;
-      }
-      if (isPython && ch === "#") {
-        break;
-      }
-      if (!isPython && ch === "/" && headLine[i + 1] === "*") {
-        blockCommentDepth = 1;
-        i += 2;
-        continue;
-      }
-      if (isTsLike && attrKind === "decorator" && ch === "/" && tsRegexState.canStartRegex) {
-        const regexEnd = trySkipTsRegexLiteral(headLine, i);
-        if (regexEnd > i) {
-          tsRegexState.canStartRegex = false;
-          tsRegexState.afterDot = false;
-          i = regexEnd;
-          continue;
-        }
-      }
-      if (isRust && (ch === "r" || ch === "b" || ch === "c")) {
-        const prev = i > 0 ? headLine[i - 1] : "";
-        if (!/[A-Za-z0-9_]/.test(prev)) {
-          let rIdx = i;
-          if ((ch === "b" || ch === "c") && headLine[i + 1] === "r") {
-            rIdx = i + 1;
-          }
-          if (headLine[rIdx] === "r") {
-            let k = rIdx + 1;
-            while (k < headLine.length && headLine[k] === "#") {
-              k += 1;
-            }
-            if (headLine[k] === '"') {
-              rawHashes = k - (rIdx + 1);
-              i = k + 1;
-              continue;
-            }
-          }
-        }
-      }
-      if (isCSharp) {
-        if (ch === "@" && headLine[i + 1] === '"') {
-          csVerbatimString = true;
-          i += 2;
-          continue;
-        }
-        if (
-          ((ch === "$" && headLine[i + 1] === "@") || (ch === "@" && headLine[i + 1] === "$")) &&
-          headLine[i + 2] === '"'
-        ) {
-          csVerbatimString = true;
-          i += 3;
-          continue;
-        }
-        if (ch === '"' && headLine[i + 1] === '"' && headLine[i + 2] === '"') {
-          let q = 3;
-          while (i + q < headLine.length && headLine[i + q] === '"') {
-            q += 1;
-          }
-          csRawQuotes = q;
-          i += q;
-          continue;
-        }
-      }
-      if (isPython && (headLine.slice(i, i + 3) === '"""' || headLine.slice(i, i + 3) === "'''")) {
-        literal = headLine.slice(i, i + 3);
-        i += 3;
-        continue;
-      }
-      if (ch === '"') {
-        literal = '"';
-        i += 1;
-        continue;
-      }
-      if (ch === "`" && isTsLike) {
-        literal = "`";
-        i += 1;
-        continue;
-      }
-      if (ch === "'") {
-        if (isRust) {
-          const m = RUST_CHAR_LITERAL_RE.exec(headLine.slice(i, i + 16));
-          if (m !== null) {
-            i += m[0].length;
-            continue;
-          }
-        } else {
-          literal = "'";
-          i += 1;
-          continue;
-        }
-      }
-      if (isTsLike && templateExprBraceDepths.length > 0) {
-        if (ch === "{") {
-          templateExprBraceDepths[templateExprBraceDepths.length - 1] += 1;
-          tsRegexState.canStartRegex = true;
-          tsRegexState.afterDot = false;
-          i += 1;
-          continue;
-        }
-        if (ch === "}") {
-          const topIdx = templateExprBraceDepths.length - 1;
-          if (templateExprBraceDepths[topIdx] > 0) {
-            templateExprBraceDepths[topIdx] -= 1;
-            tsRegexState.canStartRegex = true;
-            tsRegexState.afterDot = false;
-          } else {
-            templateExprBraceDepths.pop();
-            literal = "`";
-          }
-          i += 1;
-          continue;
-        }
-      }
-      if (attrKind === "bracket") {
-        if (ch === "[") {
-          attrDepth += 1;
-        } else if (ch === "]") {
-          attrDepth -= 1;
-          if (attrDepth <= 0) {
-            return head0;
-          }
-        }
-      } else {
-        if (ch === "(" || ch === "[" || ch === "{") {
-          attrDepth += 1;
-          tsRegexState.canStartRegex = true;
-          tsRegexState.afterDot = false;
-        } else if (ch === ")" || ch === "]" || ch === "}") {
-          attrDepth -= 1;
-          tsRegexState.canStartRegex = ch === "}";
-          tsRegexState.afterDot = false;
-          if (attrDepth <= 0 && templateExprBraceDepths.length === 0) {
-            return head0;
-          }
-        } else if (isTsLike) {
-          i = advanceTsRegexContextToken(headLine, i, tsRegexState);
-          continue;
-        }
-      }
-      i += 1;
-    }
-  }
-
-  return start0;
-}
-
-function auditPureLeadingTrivia(
-  lines: readonly string[],
-  start0: number,
-  head0: number,
-  languageId: string,
-  allowAttributeCloseOnHead = false,
-): number {
-  return scanLeadingTrivia(lines, start0, head0, languageId, allowAttributeCloseOnHead);
-}
-
-/** Collect top-level line and block comments from validated leading trivia in
- *  `[start0, head0)` without ever reading inside multi-line attribute/decorator
- *  strings or nested non-doc block comments. */
-export function collectLeadingTriviaComments(
-  lines: readonly string[],
-  start0: number,
-  head0: number,
-  languageId: string,
-  allowAttributeCloseOnHead = languageId !== "python",
-): LeadingTriviaComment[] {
-  const comments: LeadingTriviaComment[] = [];
-  const end = scanLeadingTrivia(lines, start0, head0, languageId, allowAttributeCloseOnHead, comments);
-  return end === head0 ? comments : [];
-}
-
-/** Return the earliest 0-based line in `[candidateStart0, head0]` whose entire
- *  suffix up to `head0 - 1` is pure leading trivia (never sibling code). */
-export function findStrictLeadingTriviaStart(
-  lines: readonly string[],
-  candidateStart0: number,
-  head0: number,
-  languageId: string,
-  allowAttributeCloseOnHead = false,
-): number {
-  let start = Math.max(0, Math.min(candidateStart0, head0));
-  while (start < head0) {
-    const badLine = auditPureLeadingTrivia(lines, start, head0, languageId, allowAttributeCloseOnHead);
-    if (badLine === head0) {
-      return start;
-    }
-    start = badLine + 1;
-  }
-  return head0;
-}
-
-/** Return the earliest 0-based line of attached leading trivia (docs, comments,
- *  attributes/decorators) for the declaration heading at `head0`. Runs
- *  `attachRunStart` first, then falls back to a bounded upward
- *  `findStrictLeadingTriviaStart` scan for non-Python languages when a
- *  multi-line attribute/decorator closes at column 0 on `head0` or spans an
- *  internal blank line. */
-export function findAttachedLeadingTriviaStart(
-  lines: readonly string[],
-  head0: number,
-  languageId: string,
-  allowAttrCloseOnHead = languageId !== "python",
-): number {
-  if (head0 <= 0 || head0 >= lines.length) {
-    return Math.max(0, Math.min(head0, lines.length));
-  }
-  const getLine = (idx: number): string => (idx >= 0 && idx < lines.length ? lines[idx] : "");
-  const lineComments = languageId === "python" ? ["#"] : [];
-  const start0 = findStrictLeadingTriviaStart(
-    lines,
-    attachRunStart(getLine, head0, lineComments),
-    head0,
-    languageId,
-    allowAttrCloseOnHead,
-  );
-  if (
-    allowAttrCloseOnHead &&
-    languageId !== "python" &&
-    (start0 === head0 ||
-      (start0 > 0 &&
-        ((lines[start0 - 1] ?? "").trim() === "" ||
-          leadingIndentWidth(lines[start0 - 1] ?? "") > leadingIndentWidth(lines[head0] ?? "") ||
-          /(?:[\])]|\*\/)/.test(lines[start0 - 1] ?? ""))))
-  ) {
-    const fallbackStart0 = findStrictLeadingTriviaStart(
-      lines,
-      Math.max(0, head0 - MAX_LEADING_TRIVIA_FALLBACK_SCAN_LINES),
-      head0,
-      languageId,
-      true,
-    );
-    if (fallbackStart0 < start0) {
-      return fallbackStart0;
-    }
-  }
-  return start0;
-}
 
 export interface SymbolBodySlice {
   startLine: number;
@@ -3944,6 +2975,16 @@ export function formatBodyText(
   return out.join("\n");
 }
 
+const GAP_SNAP_CONTAINER_KINDS: ReadonlySet<OutlineSymbolKind> = new Set([
+  "struct",
+  "enum",
+  "interface",
+  "class",
+  "trait",
+  "impl",
+  "module",
+]);
+
 const REAL_DECLARATION_KINDS: ReadonlySet<OutlineSymbolKind> = new Set([
   "function",
   "method",
@@ -3956,6 +2997,9 @@ const REAL_DECLARATION_KINDS: ReadonlySet<OutlineSymbolKind> = new Set([
   "module",
   "impl",
   "type",
+  "constant",
+  "variable",
+  "macro",
 ]);
 
 interface ImportStatementMatch {
@@ -4163,12 +3207,31 @@ async function bodyWithExtractorInternal(
     };
   };
 
-  const resolved = await resolveAnySymbolTarget(extractor, canonFile, params.target, kindScheme, params.languageId);
+  let resolved = await resolveAnySymbolTarget(extractor, canonFile, params.target, kindScheme, params.languageId);
 
-  // Top-of-file import statement extraction for `<file>:<line>`: fires when
-  // no LSP symbol matched OR when the only LSP symbol(s) at that line lie
-  // strictly inside the import statement's `(line, col)` span and are not real
-  // declarations sharing the same line (e.g. `import ...; export function f()`).
+  const buildHeaderResult = (headerSlice: NonNullable<ReturnType<typeof extractFileHeaderSlice>>): BodyResult => ({
+    symbol: "<header>",
+    kind: "header",
+    file: canonFile,
+    languageId: params.languageId,
+    startLine: headerSlice.startLine,
+    endLine: headerSlice.endLine,
+    ...(headerSlice.symbolStartLine !== undefined ? { symbolStartLine: headerSlice.symbolStartLine } : {}),
+    ...(headerSlice.symbolEndLine !== undefined ? { symbolEndLine: headerSlice.symbolEndLine } : {}),
+    defLine: headerSlice.defLine,
+    totalSymbolLines: headerSlice.totalHeaderLines,
+    truncated: headerSlice.truncated,
+    ...(headerSlice.truncated ? { truncatedBy: "max-lines" as const } : {}),
+    ...(headerSlice.anchoredLine !== undefined ? { anchoredLine: headerSlice.anchoredLine } : {}),
+    body: headerSlice.text,
+  });
+
+  // Top-of-file header/import block and single-statement import extraction for
+  // `<file>:<line>`: when line 1 (or a leading comment contiguous with line-1
+  // imports) has no real non-import declaration on that line, prefer the full
+  // top-of-file header/import block (`kind: "header"`) ahead of single-line
+  // `kind: "import"`. Lines > 1 pointing directly at an import statement keep
+  // returning `kind: "import"`.
   if (params.target.kind === "line") {
     const impMatch = resolveImportStatementAtLine(
       rawText,
@@ -4181,6 +3244,28 @@ async function bodyWithExtractorInternal(
       context,
       imports,
     );
+    const resolvedIsRealDeclaration =
+      resolved.status === "ok" && REAL_DECLARATION_KINDS.has(resolved.target.kind);
+    const resolvedAmbiguousHasRealDecl =
+      resolved.status === "ambiguous" &&
+      resolved.resolvedTargets !== undefined &&
+      resolved.resolvedTargets.some((rt) => REAL_DECLARATION_KINDS.has(rt.target.kind));
+    if (
+      !resolvedIsRealDeclaration &&
+      !resolvedAmbiguousHasRealDecl &&
+      (params.target.line === 1 ||
+        (impMatch !== undefined &&
+          impMatch.fullStartLine === 1 &&
+          params.target.line < impMatch.stmtStartLine1))
+    ) {
+      const headerSlice = extractFileHeaderSlice(rawText, params.languageId, params.target.line, {
+        maxLines: params.maxLines,
+        context,
+      });
+      if (headerSlice !== undefined) {
+        return finishOk(buildHeaderResult(headerSlice));
+      }
+    }
     if (impMatch !== undefined) {
       const resolvedInsideImport =
         resolved.status === "not-found" ||
@@ -4265,24 +3350,28 @@ async function bodyWithExtractorInternal(
         context,
       });
       if (headerSlice !== undefined) {
-        return finishOk({
-          symbol: "<header>",
-          kind: "header",
-          file: canonFile,
-          languageId: params.languageId,
-          startLine: headerSlice.startLine,
-          endLine: headerSlice.endLine,
-          ...(headerSlice.symbolStartLine !== undefined ? { symbolStartLine: headerSlice.symbolStartLine } : {}),
-          ...(headerSlice.symbolEndLine !== undefined ? { symbolEndLine: headerSlice.symbolEndLine } : {}),
-          defLine: headerSlice.defLine,
-          totalSymbolLines: headerSlice.totalHeaderLines,
-          truncated: headerSlice.truncated,
-          ...(headerSlice.truncated ? { truncatedBy: "max-lines" as const } : {}),
-          ...(headerSlice.anchoredLine !== undefined ? { anchoredLine: headerSlice.anchoredLine } : {}),
-          body: headerSlice.text,
-        });
+        return finishOk(buildHeaderResult(headerSlice));
       }
     }
+  }
+
+  // After header/import/macro checks, snap blank-line and comment-gap lines
+  // forward to the next symbol below (never across real code lines or EOF).
+  if (
+    params.target.kind === "line" &&
+    isBlankOrCommentGapLine(lines[params.target.line - 1], params.languageId) &&
+    (resolved.status === "not-found" ||
+      (resolved.status === "ok" && GAP_SNAP_CONTAINER_KINDS.has(resolved.target.kind)))
+  ) {
+    const snapped = await resolveAnySymbolTarget(extractor, canonFile, params.target, kindScheme, params.languageId, {
+      snapGapToNextSymbol: true,
+    });
+    if (snapped.status === "ok" && snapped.target.defLine > params.target.line) {
+      resolved = snapped;
+    }
+  }
+
+  if (resolved.status === "not-found") {
 
     if (params.languageId === "rust" && params.target.kind === "symbol") {
       const parsedSpec = splitQualifiedCallableSpec(params.target.symbolSpec.trim());

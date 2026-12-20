@@ -12,6 +12,8 @@ import { randomUUID } from "crypto";
 import { StringDecoder } from "string_decoder";
 import { fileURLToPath, pathToFileURL } from "url";
 import { canonicalRoot, lockPathFor, socketPathFor } from "./paths";
+import { isIgnoredScanDir } from "./ignoreDirs";
+import { isTestReferenceSite, queryNamesTestContainer, type LineSpan0 } from "./testSite";
 import { currentPidNamespace, isLockOwnerAlive } from "./daemonClient";
 import {
   SKIP_DIRS,
@@ -39,14 +41,18 @@ import {
 import {
   DEFAULT_FIND_BUDGET,
   DEFAULT_FIND_MAX_RESULTS,
+  MAX_FIND_SIGNATURE_CHARS,
   applyBatchFindBudget,
   applyFindBudget,
   canonicalFindLanguage,
+  clampSignature,
   dedupeAndRankFindCandidates,
   extractExplicitOverloadSuffix,
   extractFindQueryTerm,
   findRelPath,
   flattenDocumentSymbolsForFind,
+  matchesFindFileFilter,
+  normalizeFindFileFilter,
   normalizeWorkspaceSymbols,
   preserveExplicitTargetSuffix,
   resolveFindResultLanguageId,
@@ -63,6 +69,7 @@ import {
   DEFAULT_OUTLINE_BUDGET,
   DEFAULT_OUTLINE_DEPTH,
   allocateBatchOutlineBudgets,
+  extractCompactSignature,
   outlineWithExtractor,
   type OutlineResult,
 } from "./outlineCore";
@@ -871,6 +878,128 @@ async function queryDirectWorkspaceSymbols(
   };
 }
 
+async function queryRustImplFindCandidates(
+  rustTargets: readonly FindTargetRoot[],
+  workspaceRoot: string,
+  rawQuery: string,
+  rustImplSpec: ParsedRustImplSpec,
+  fileFilter?: string,
+): Promise<RankedFindCandidate[]> {
+  const canonWs = canonicalRoot(workspaceRoot);
+  const scan = scanRustWorkspaceImplCandidateFiles(canonWs, rustImplSpec);
+  const normFilter = fileFilter !== undefined ? normalizeFindFileFilter(fileFilter, canonWs) : "";
+  const candidateFiles =
+    normFilter.length > 0
+      ? scan.files.filter((f) => matchesFindFileFilter(findRelPath(f.file, canonWs), normFilter))
+      : scan.files;
+  if (candidateFiles.length === 0) {
+    return [];
+  }
+
+  const grouped = new Map<string, { projectRoot: string; files: Array<{ file: string; uri: string }> }>();
+  for (const f of candidateFiles) {
+    const directRoot = projectRootForFile(f.file, "rust");
+    const projectRoot = directRoot !== undefined ? canonicalRoot(directRoot) : rustTargets[0].projectRoot;
+    let grp = grouped.get(projectRoot);
+    if (grp === undefined) {
+      grp = { projectRoot, files: [] };
+      grouped.set(projectRoot, grp);
+    }
+    grp.files.push({ file: f.file, uri: pathToFileURL(f.file).href });
+  }
+
+  const rustCfgTestCache = new Map<string, LineSpan0[]>();
+  const out: RankedFindCandidate[] = [];
+
+  for (const grp of grouped.values()) {
+    try {
+      await ensureOpenAndSync(
+        grp.projectRoot,
+        "rust",
+        grp.files.map((f) => f.uri),
+      );
+      await pool.withRead(grp.projectRoot, "rust", async (handle) => {
+        for (const f of grp.files) {
+          let resolved;
+          try {
+            resolved = await resolveAnySymbolTarget(
+              handle,
+              f.file,
+              { kind: "symbol", symbolSpec: rawQuery },
+              "lsp",
+              "rust",
+              { allowRustImplBlocks: true },
+            );
+          } catch {
+            continue;
+          }
+          const targets =
+            resolved.status === "ok"
+              ? [resolved.target]
+              : resolved.status === "ambiguous" && resolved.resolvedTargets !== undefined
+                ? resolved.resolvedTargets.map((rt) => rt.target)
+                : [];
+          if (targets.length === 0) {
+            continue;
+          }
+          let text: string;
+          try {
+            text = fs.readFileSync(f.file, "utf8");
+          } catch {
+            continue;
+          }
+          const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+          const lines = normalized.endsWith("\n") ? normalized.slice(0, -1).split("\n") : normalized.split("\n");
+          const relPath = findRelPath(f.file, canonWs);
+          const labelCounts = new Map<string, number>();
+          for (const t of targets) {
+            labelCounts.set(t.symbol, (labelCounts.get(t.symbol) ?? 0) + 1);
+          }
+          for (const t of targets) {
+            const defLine0 = Math.max(0, Math.min(lines.length - 1, t.defLine - 1));
+            const endLine0 = Math.max(defLine0, Math.min(lines.length - 1, t.rangeEndLine - 1));
+            const sigEndLine0 = Math.max(endLine0, Math.min(lines.length - 1, defLine0 + 16));
+            const signature = clampSignature(
+              extractCompactSignature(lines, defLine0, sigEndLine0, "impl", "rust", t.symbol),
+              MAX_FIND_SIGNATURE_CHARS,
+            );
+            const isTest = isTestReferenceSite({
+              languageId: "rust",
+              filePath: f.file,
+              workspaceRoot: canonWs,
+              inWorkspace: true,
+              lines,
+              line0: defLine0,
+              rustCfgTestCache,
+            });
+            const hasCollision = (labelCounts.get(t.symbol) ?? 0) > 1;
+            out.push({
+              entry: {
+                symbol: t.symbol,
+                qualifiedName: t.symbol,
+                kind: "impl",
+                file: f.file,
+                line: t.defLine,
+                languageId: "rust",
+                signature,
+                isTest,
+                target: hasCollision ? `${relPath}:${t.defLine}` : `${relPath}::${t.symbol}`,
+              },
+              relPath,
+              exported: true,
+              matchTier: 0,
+              adjustedLine: false,
+            });
+          }
+        }
+      });
+    } catch {
+      // Skip a single failing project root while keeping other roots' matches.
+    }
+  }
+  return dedupeAndRankFindCandidates(out);
+}
+
 async function queryWorkspaceSymbolsFor(
   readyTargets: readonly FindTargetRoot[],
   workspaceRoot: string,
@@ -881,6 +1010,28 @@ async function queryWorkspaceSymbolsFor(
     fileFilter?: string;
   },
 ): Promise<RankedFindCandidate[]> {
+  if (
+    (opts.filterLanguageId === undefined || opts.filterLanguageId === "rust") &&
+    (opts.kindFilter === undefined || opts.kindFilter.has("impl"))
+  ) {
+    const rustTargets = readyTargets.filter((t) => t.languageId === "rust");
+    if (rustTargets.length > 0) {
+      const rustImplSpec = parseRustImplSpec(rawQuery);
+      if (rustImplSpec !== undefined) {
+        const implCandidates = await queryRustImplFindCandidates(
+          rustTargets,
+          workspaceRoot,
+          rawQuery,
+          rustImplSpec,
+          opts.fileFilter,
+        );
+        if (implCandidates.length > 0) {
+          return implCandidates;
+        }
+      }
+    }
+  }
+
   const direct = await queryDirectWorkspaceSymbols(readyTargets, workspaceRoot, rawQuery, opts);
   const term = extractFindQueryTerm(rawQuery);
   const needsContainerFallback =
@@ -1170,7 +1321,7 @@ function scanRustWorkspaceImplCandidateFiles(
         continue;
       }
       if (ent.isDirectory()) {
-        if (ent.name.startsWith(".") || SKIP_DIRS.has(ent.name.toLowerCase())) {
+        if (isIgnoredScanDir(ent.name, { skipHidden: true }) || SKIP_DIRS.has(ent.name.toLowerCase())) {
           continue;
         }
         if (current.depth + 1 <= RUST_IMPL_SCAN_MAX_DEPTH) {
@@ -1230,6 +1381,7 @@ async function resolveBareTargetInDaemon(
   explicitLang?: string,
   prepCache?: Map<string, PreparedFindCacheEntry>,
   allowRustImpl = false,
+  noTests = false,
 ): Promise<BareTargetResolution> {
   const rustTraitImplMemberSpec = parseRustTraitImplMemberSpec(rawBareSymbol);
   const rustImplSpec = parseRustImplSpec(rawBareSymbol);
@@ -1328,6 +1480,8 @@ async function resolveBareTargetInDaemon(
             keepFieldCollisionsAmbiguous: true,
             allowLineFallback: true,
             allowRustImplBlocks: allowRustImpl,
+            noTests,
+            workspaceRoot: canonWs,
           },
         ),
       );
@@ -1402,6 +1556,38 @@ async function resolveBareTargetInDaemon(
             }
           }
         }
+      }
+    }
+
+    if (noTests && hits.length >= 2 && !queryNamesTestContainer(rawBareSymbol)) {
+      const diskLineCache = new Map<string, readonly string[] | undefined>();
+      const rustCfgTestCache = new Map<string, LineSpan0[]>();
+      const csharpTestSpanCache = new Map<string, LineSpan0[]>();
+      const nonTestHits = hits.filter((h) => {
+        let lines = diskLineCache.get(h.file);
+        if (!diskLineCache.has(h.file)) {
+          try {
+            const raw = fs.readFileSync(h.file, "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+            lines = raw.endsWith("\n") ? raw.slice(0, -1).split("\n") : raw.length === 0 ? [] : raw.split("\n");
+          } catch {
+            lines = undefined;
+          }
+          diskLineCache.set(h.file, lines);
+        }
+        return !isTestReferenceSite({
+          languageId: h.languageId,
+          filePath: h.file,
+          workspaceRoot: canonWs,
+          inWorkspace: isInsideWorkspace(h.file, canonWs),
+          lines,
+          line0: h.line - 1,
+          rustCfgTestCache,
+          csharpTestSpanCache,
+        });
+      });
+      if (nonTestHits.length >= 1) {
+        hits.length = 0;
+        hits.push(...nonTestHits);
       }
     }
 
@@ -1506,7 +1692,13 @@ async function resolveBareTargetInDaemon(
   const candidates = await queryWorkspaceSymbolsFor(readyTargets, canonWs, rawBareSymbol, {
     ...(filterLanguageId !== undefined ? { filterLanguageId } : {}),
   });
-  const exact = selectExactBareCandidates(candidates);
+  let exact = selectExactBareCandidates(candidates);
+  if (noTests && exact.length > 1 && !queryNamesTestContainer(rawBareSymbol)) {
+    const nonTest = exact.filter((m) => !m.isTest);
+    if (nonTest.length >= 1) {
+      exact = nonTest;
+    }
+  }
   const hasExplicitSuffix = extractExplicitOverloadSuffix(rawBareSymbol).length > 0;
 
   if (exact.length === 1) {
@@ -1991,7 +2183,15 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
 
       if (typeof params.bareSymbol === "string" && params.bareSymbol.trim().length > 0) {
         const bareLang = languageId.length > 0 ? languageId : undefined;
-        const resolved = await resolveBareTargetInDaemon(params, params.bareSymbol.trim(), workspaceRoot, bareLang);
+        const resolved = await resolveBareTargetInDaemon(
+          params,
+          params.bareSymbol.trim(),
+          workspaceRoot,
+          bareLang,
+          undefined,
+          false,
+          params.noTests === true,
+        );
         if (resolved.status === "warming") {
           return { warming: true, languageId: resolved.languageId, projectRoot: resolved.projectRoot };
         }
@@ -2138,6 +2338,8 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
             workspaceRoot,
             entryLang,
             barePrepCache,
+            false,
+            noTests,
           );
           if ("warnings" in resolved && Array.isArray(resolved.warnings)) {
             for (const w of resolved.warnings) {
@@ -2345,7 +2547,15 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
 
       if (typeof params.bareSymbol === "string" && params.bareSymbol.trim().length > 0) {
         const bareLang = languageId.length > 0 ? languageId : undefined;
-        const resolved = await resolveBareTargetInDaemon(params, params.bareSymbol.trim(), workspaceRoot, bareLang);
+        const resolved = await resolveBareTargetInDaemon(
+          params,
+          params.bareSymbol.trim(),
+          workspaceRoot,
+          bareLang,
+          undefined,
+          false,
+          params.noTests === true,
+        );
         if (resolved.status === "warming") {
           return { warming: true, languageId: resolved.languageId, projectRoot: resolved.projectRoot };
         }
@@ -2483,6 +2693,8 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
             workspaceRoot,
             entryLang,
             barePrepCache,
+            false,
+            noTests,
           );
           if ("warnings" in resolved && Array.isArray(resolved.warnings)) {
             for (const w of resolved.warnings) {
@@ -3334,7 +3546,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       const noShapes = params.noShapes === true;
       const noReach = params.noReach === true;
       const noCallers = params.noCallers === true;
-      const noTests = params.noTests === true && !noCallers;
+      const noTests = params.noTests === true;
       const usages = params.usages === true && !noCallers;
       const packContext =
         typeof params.context === "number" &&

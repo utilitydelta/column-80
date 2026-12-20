@@ -7,6 +7,7 @@
  */
 import * as fs from "fs";
 import * as path from "path";
+import { isIgnoredScanDir } from "../ignoreDirs";
 import { canonicalRoot, repoRootFor, resolveCommandFilePath, validateExplicitRoot } from "../paths";
 import { requestWithRetry } from "../daemonClient";
 import { languagesAtRoot, projectRootForFile, projectRootForLanguage } from "../projectPool";
@@ -711,20 +712,6 @@ export function parseShapeTargetSpec(raw: string): ParsedShapeTarget {
   return { raw, filePath: lhs, typeName: trimmedType };
 }
 
-const SHAPE_DIR_SKIP_NAMES = new Set([
-  ".git",
-  "node_modules",
-  "target",
-  "bin",
-  "obj",
-  ".venv",
-  "venv",
-  "__pycache__",
-  "vendor",
-  "dist",
-  "build",
-]);
-
 function detectDirectoryShapeLanguages(dirPath: string): string[] {
   const found = new Set<string>();
   const stack: string[] = [dirPath];
@@ -748,7 +735,7 @@ function detectDirectoryShapeLanguages(dirPath: string): string[] {
       continue;
     }
     for (const ent of entries) {
-      if (ent.name.startsWith(".") || SHAPE_DIR_SKIP_NAMES.has(ent.name)) {
+      if (isIgnoredScanDir(ent.name, { skipHidden: true })) {
         continue;
       }
       const full = path.join(cur, ent.name);

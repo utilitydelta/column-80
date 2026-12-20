@@ -116,7 +116,6 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
   }
   const ignoredNoTestsWarnings =
     opts.noTests && opts.noCallers ? ["--no-tests ignored because --no-callers is set"] : [];
-  const effectiveNoTests = opts.noTests === true && !opts.noCallers;
   if (!Number.isInteger(opts.budget) || opts.budget < 0) {
     return failure(
       fallbackWorkspaceRoot,
@@ -240,7 +239,7 @@ export async function runPack(opts: PackOptions): Promise<PackOutcome> {
         noShapes: opts.noShapes,
         noReach: opts.noReach,
         noCallers: opts.noCallers,
-        noTests: effectiveNoTests,
+        noTests: opts.noTests === true,
         usages: opts.usages,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,

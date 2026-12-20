@@ -377,6 +377,8 @@ export async function refsWithExtractor(
     keepFieldCollisionsAmbiguous: true,
     allowLineFallback: !fromReexportLineFallback,
     allowRustImplBlocks: false,
+    noTests: params.noTests === true,
+    workspaceRoot,
   });
   if (resolved.status !== "ok") {
     if (resolved.status === "not-found" && params.languageId === "rust" && params.target.kind === "symbol") {

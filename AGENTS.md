@@ -17,12 +17,12 @@ Read `../column-80-bots/docs/product-architecture/ARCHITECTURE.md` first (`~/wor
 
 ## Code Navigation (`c80`)
 
-- On multi-file tasks, unknown filepaths, large files (>500 lines), or cross-file types, prefer `c80` over `Read`/`grep`/`sed` (overrides Bash habits): locate symbols with `c80 find <Symbol...>` (or bare targets with `--lang`), batch types with `c80 shape <Type...> --lang <lang>`, orient with `c80 outline <file|dir> --match <re>` (or `--exported --depth 1`), read with `c80 body <target...> --with-imports`, or pack context with `c80 pack <file>::<fn> --with-imports`.
-- On cross-file refactors, name collisions, or struct-field renames (skip on trivial 1-file unique-name edits), use `c80 callers <target...> --usages [--context <n>] [--no-tests] [--reach]` or `c80 refs <target...> [--context <n>] [--no-tests]` (includes `definitionWindow`; edit straight from verbatim windows; skip confirmation grep; check `provenZero` & inactive `#[cfg]`) instead of `grep`, and run `c80 verify <file> --remediate`.
+- On multi-file tasks, unknown filepaths, large files (>500 lines), or cross-file types, prefer `c80` over `Read`/`grep`/`sed` (pass `--actor <id>` for stats attribution): locate symbols with `c80 find <Symbol...>`, batch types with `c80 shape <Type...> --lang <lang>`, orient with `c80 outline <file|dir> --match <re>` (or `--all`), read with `c80 body <target...> --with-imports`, or pack context with `c80 pack <file>::<fn> --with-imports`.
+- On cross-file refactors, name collisions, or struct-field renames (skip trivial 1-file unique-name edits), use `c80 callers <target...> --usages [--context <n>] [--no-tests] [--reach]` or `c80 refs <target...> [--context <n>] [--no-tests]` (edit straight from verbatim windows; check `provenZero` & inactive `#[cfg]`), then run `c80 verify <file> --remediate`.
 
 ### Session `c80` Telemetry Mechanics
 
-- Tag subagent `c80` commands with `C80_AGENT_ID=<session>-<phase>-<step>-<role>` (for example `C80_AGENT_ID=v91-p1-l1-impl`) so `c80 stats` attributes calls cleanly per actor.
+- Tag subagent `c80` commands with `--actor <session>-<phase>-<step>-<role>` (for example `--actor v91-p1-l1-impl`) so `c80 stats` attributes calls cleanly per actor.
 - Snapshot daemon stats atomically after each phase step and before long test runs: `c80 stats --reset --json > <session>/c80-stats/<phase>-<step>.json`.
 - Record any `c80` truncation, miss, error, or raw `read_file`/`rg` fallback in `<session>/c80-friction.tsv` (`phase\tcard\trole\tcommand\toutcome\tfallback_used\tnotes`).
 - At session close (or phase close), summarize `<session>/c80-stats/*.json`, `<session>/c80-friction.tsv`, and transcript audit metrics via `scripts/c80-audit.py`.

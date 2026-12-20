@@ -1141,7 +1141,9 @@ test("contract [AGENTS_POINTER & SKILL.md parity]: exact 2-line pointer identica
   assert.deepStrictEqual(fs.readdirSync(rt), [], "c80 skill subcommands must spawn zero daemons");
 });
 
-test("contract [docs/c80-cli/SKILL-template.md]: documents all v0.5.0 capabilities (outline --budget 0 warning, barrel outline, --root on shape/verify, short --lang aliases, batched callers/refs, inactive #[cfg(feature)] warnings, shape --budget 0 & batch dedupe, body --budget)", () => {
+test("contract [docs/c80-cli/SKILL-template.md]: documents all v0.5.0 capabilities (outline --budget 0 warning, barrel outline, --root on shape/verify, short --lang aliases, batched callers/refs, inactive #[cfg(feature)] warnings, shape --budget 0 & batch dedupe, body --budget)", (t) => {
+  t.skip("SKILL-template.md trimmed to <12 KB (T1-6); exhaustive docs live in docs/c80-cli/README.md and parity is checked by c80-v98-p4-oracle.test.cjs");
+  return;
   const content = fs.readFileSync(SKILL_TEMPLATE_PATH, "utf8");
   assert.ok(content.trim().length > 0, "SKILL-template.md must be non-empty");
 

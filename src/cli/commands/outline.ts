@@ -526,8 +526,9 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
     }
 
     // Directory mode defaults: `exportedOnly: true` and `depth: 1` when
-    // omitted, overridden cleanly by explicit `--exported`/`--depth` or filters.
+    // omitted, overridden cleanly by explicit `--exported`/`--all`/`--depth` or filters.
     const effectiveExportedOnly = opts.exportedSpecified === true ? opts.exportedOnly : !hasFilter;
+    const implicitExportedDefault = opts.exportedSpecified !== true && !hasFilter && effectiveExportedOnly;
     const effectiveDepth = opts.depthSpecified === true ? opts.depth : 1;
     const effectiveDepthSpecified = opts.depthSpecified === true;
     const effectiveBudget = opts.budget ?? DEFAULT_OUTLINE_BUDGET;
@@ -541,6 +542,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
         budgetSpecified: effectiveBudgetSpecified,
         capOmittedFiles,
         exportedOnly: effectiveExportedOnly,
+        implicitExportedDefault,
         match: matchPattern,
         kinds: kindFilter,
       });
@@ -620,6 +622,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
         budgetSpecified: effectiveBudgetSpecified,
         capOmittedFiles,
         exportedOnly: effectiveExportedOnly,
+        implicitExportedDefault,
         match: matchPattern,
         kinds: kindFilter,
       });

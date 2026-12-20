@@ -12,10 +12,19 @@ import * as path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import type { SourceCursor } from "../core/extraction";
 import { goLspSymbolRole, isPlainGoIdentifier, parseGoPackageClause, parseGoReceiverSymbol } from "../core/goExtraction";
-import { attachedCandidateIndex, declarationHeadLine } from "../core/symbols";
+import { declarationHeadLine } from "../core/symbols";
 import type { KindScheme } from "../core/tightenRatify";
+import { skipCSharpStringOrChar } from "./csharpLex";
+import {
+  findAttachedTriviaTargetIndex,
+  findNextGapSymbolIndex,
+  isBlankOrCommentGapLine,
+} from "./leadingTrivia";
 import { canonicalRoot } from "./paths";
 import { scanRustWrapperMacros, type RustWrapperMacroItem } from "./rustMacros";
+import { findCSharpTestMethodSpans, queryNamesTestContainer, scanRustTestSpans } from "./testSite";
+
+export { skipCSharpStringOrChar };
 
 export interface AmbiguousCandidate {
   file: string;
@@ -1266,281 +1275,6 @@ export function matchCSharpOperatorTokenEnd(text: string, pos: number): number {
       return k + op.length;
     }
   }
-  return -1;
-}
-
-type CSharpInterpolationMode = "regular" | "verbatim" | "raw";
-
-/** Scan a C# interpolation format clause (`:format`) starting immediately after
- *  `:`, where `/*`, `//`, `'`, and escaped quotes are raw format text rather
- *  than C# code, stopping at the matching closing brace(s) or terminator. */
-function skipCSharpInterpolationFormatClause(
-  text: string,
-  startIdx: number,
-  closeBraces: number,
-  mode: CSharpInterpolationMode,
-): number {
-  let i = startIdx;
-  const n = text.length;
-  if (mode === "raw") {
-    while (i < n) {
-      if (text[i] === "}") {
-        let count = 0;
-        while (i + count < n && text[i + count] === "}") {
-          count += 1;
-        }
-        if (count >= closeBraces) {
-          return i + closeBraces;
-        }
-        i += count;
-        continue;
-      }
-      i += 1;
-    }
-    return n;
-  }
-  if (mode === "verbatim") {
-    while (i < n) {
-      const ch = text[i];
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          i += 2;
-          continue;
-        }
-        return i;
-      }
-      if (ch === "}") {
-        return i + 1;
-      }
-      i += 1;
-    }
-    return n;
-  }
-  while (i < n) {
-    const ch = text[i];
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === "}") {
-      return i + 1;
-    }
-    if (ch === '"' || ch === "\n") {
-      return i;
-    }
-    i += 1;
-  }
-  return n;
-}
-
-/** Skip a C# interpolation hole `{...}` starting right after the opening
- *  `closeBraces` `{` tokens, tracking nested braces, comments, strings, and
- *  depth-0 `:format` clauses. */
-function skipCSharpInterpolationHole(
-  text: string,
-  startIdx: number,
-  closeBraces: number,
-  mode: CSharpInterpolationMode,
-): number {
-  let i = startIdx;
-  const n = text.length;
-  let braceDepth = 0;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  while (i < n) {
-    const ch = text[i];
-    const next = text[i + 1] ?? "";
-    if (ch === "/" && next === "/") {
-      const nl = text.indexOf("\n", i + 2);
-      i = nl < 0 ? n : nl + 1;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end < 0 ? n : end + 2;
-      continue;
-    }
-    const nestedStr = skipCSharpStringOrChar(text, i);
-    if (nestedStr >= 0) {
-      i = nestedStr;
-      continue;
-    }
-    if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && ch === ":") {
-      if (next === ":") {
-        i += 2;
-        continue;
-      }
-      return skipCSharpInterpolationFormatClause(text, i + 1, closeBraces, mode);
-    }
-    if (ch === "(") {
-      parenDepth += 1;
-    } else if (ch === ")" && parenDepth > 0) {
-      parenDepth -= 1;
-    } else if (ch === "[") {
-      bracketDepth += 1;
-    } else if (ch === "]" && bracketDepth > 0) {
-      bracketDepth -= 1;
-    } else if (ch === "{") {
-      braceDepth += 1;
-    } else if (ch === "}") {
-      if (braceDepth > 0) {
-        braceDepth -= 1;
-      } else if (parenDepth === 0 && bracketDepth === 0) {
-        let count = 0;
-        while (i + count < n && text[i + count] === "}") {
-          count += 1;
-        }
-        if (count >= closeBraces) {
-          return i + closeBraces;
-        }
-        i += count;
-        continue;
-      }
-    }
-    i += 1;
-  }
-  return n;
-}
-
-/** If `text[pos]` begins a C# string or char literal (`"..."`, `'...'`,
- *  `@"..."`, `$"..."`, `$@"..."`, `@$"..."`, `"""..."""`, `$$"""..."""`),
- *  return the index immediately past its closing delimiter (or `text.length`
- *  when unclosed). Returns -1 when `text[pos]` does not start a literal. */
-export function skipCSharpStringOrChar(text: string, pos: number): number {
-  const n = text.length;
-  if (pos < 0 || pos >= n) {
-    return -1;
-  }
-  const c = text[pos];
-  const next = text[pos + 1] ?? "";
-
-  // Raw string literal (`"""..."""`, optionally prefixed with `$+`).
-  if (c === '"' || c === "$") {
-    let k = pos;
-    while (k < n && text[k] === "$") {
-      k += 1;
-    }
-    const dollarCount = k - pos;
-    let q = 0;
-    while (k + q < n && text[k + q] === '"') {
-      q += 1;
-    }
-    if (q >= 3) {
-      let i = k + q;
-      while (i < n) {
-        if (dollarCount > 0 && text[i] === "{") {
-          let openB = 0;
-          while (i + openB < n && text[i + openB] === "{") {
-            openB += 1;
-          }
-          if (openB >= dollarCount) {
-            i = skipCSharpInterpolationHole(text, i + openB, dollarCount, "raw");
-            continue;
-          }
-          i += openB;
-          continue;
-        }
-        if (text[i] === '"') {
-          let closeQ = 0;
-          while (i + closeQ < n && text[i + closeQ] === '"') {
-            closeQ += 1;
-          }
-          if (closeQ >= q) {
-            return i + closeQ;
-          }
-          i += closeQ;
-          continue;
-        }
-        i += 1;
-      }
-      return n;
-    }
-  }
-
-  // Verbatim string literal (`@"..."`, `$@"..."`, `@$"..."`).
-  const isPlainVerbatim = c === "@" && next === '"';
-  const isInterpVerbatim =
-    (c === "$" && next === "@" && text[pos + 2] === '"') ||
-    (c === "@" && next === "$" && text[pos + 2] === '"');
-  if (isPlainVerbatim || isInterpVerbatim) {
-    let i = pos + (isPlainVerbatim ? 2 : 3);
-    while (i < n) {
-      if (isInterpVerbatim && text[i] === "{") {
-        if (text[i + 1] === "{") {
-          i += 2;
-          continue;
-        }
-        i = skipCSharpInterpolationHole(text, i + 1, 1, "verbatim");
-        continue;
-      }
-      if (isInterpVerbatim && text[i] === "}" && text[i + 1] === "}") {
-        i += 2;
-        continue;
-      }
-      if (text[i] === '"') {
-        if (text[i + 1] === '"') {
-          i += 2;
-          continue;
-        }
-        return i + 1;
-      }
-      i += 1;
-    }
-    return n;
-  }
-
-  // Regular interpolated string (`$"..."`).
-  if (c === "$" && next === '"') {
-    let i = pos + 2;
-    while (i < n) {
-      const ch = text[i];
-      if (ch === "\\") {
-        i += 2;
-        continue;
-      }
-      if (ch === "{") {
-        if (text[i + 1] === "{") {
-          i += 2;
-          continue;
-        }
-        i = skipCSharpInterpolationHole(text, i + 1, 1, "regular");
-        continue;
-      }
-      if (ch === "}" && text[i + 1] === "}") {
-        i += 2;
-        continue;
-      }
-      if (ch === '"') {
-        return i + 1;
-      }
-      if (ch === "\n") {
-        return i;
-      }
-      i += 1;
-    }
-    return n;
-  }
-
-  // Regular string or char literal (`"..."` / `'...'`).
-  if (c === '"' || c === "'") {
-    let i = pos + 1;
-    while (i < n) {
-      const ch = text[i];
-      if (ch === "\\") {
-        i += 2;
-        continue;
-      }
-      if (ch === c) {
-        return i + 1;
-      }
-      if (ch === "\n") {
-        return i;
-      }
-      i += 1;
-    }
-    return n;
-  }
-
   return -1;
 }
 
@@ -4573,6 +4307,13 @@ function narrowCallableCursor(
  *  such as `MemStore.Parse(System.ReadOnlySpan<byte>)`. */
 export function splitQualifiedCallableSpec(spec: string): { containers: string[]; name: string } {
   const trimmed = spec.trim();
+  const goPkgRecv = /^([A-Za-z0-9_./-]+)\.\(\s*\*?\s*([^)]+)\s*\)\.([A-Za-z_][A-Za-z0-9_]*)$/.exec(trimmed);
+  if (goPkgRecv !== null) {
+    return {
+      containers: [goPkgRecv[1], containerAliasesFor(goPkgRecv[2]).primary],
+      name: goPkgRecv[3],
+    };
+  }
   const goRecv = /^\(\s*\*?\s*([^)]+)\s*\)\.([A-Za-z_][A-Za-z0-9_]*)$/.exec(trimmed);
   if (goRecv !== null) {
     return { containers: [containerAliasesFor(goRecv[1]).primary], name: goRecv[2] };
@@ -5579,12 +5320,37 @@ function toResolvedTarget(
  * Refuses cleanly with `not-found` or `ambiguous` when resolution is not
  * unique — never silently falls back to an empty caller set.
  */
+// Same-file tie-breaking checks only in-file test spans so ancestor paths
+// (e.g. `/tmp/tests/...`) can never collapse every colliding candidate to test.
+function narrowOutSameFileTestEntries<T extends { resolved: { defLine: number } }>(
+  pairs: T[],
+  languageId: string,
+  canonFile: string,
+  lines: readonly string[],
+): T[] {
+  const spans =
+    languageId === "rust"
+      ? scanRustTestSpans(lines, true, true)
+      : languageId === "csharp"
+        ? findCSharpTestMethodSpans(lines, canonFile)
+        : [];
+  if (spans.length === 0) {
+    return pairs;
+  }
+  const nonTest = pairs.filter((p) => {
+    const line0 = p.resolved.defLine - 1;
+    return !spans.some((span) => line0 >= span.startLine0 && line0 <= span.endLine0);
+  });
+  return nonTest.length >= 1 ? nonTest : pairs;
+}
+
 export async function resolveCallableTarget(
   extractor: DocumentSymbolCapable,
   filePath: string,
   spec: CallableSpec,
   kindScheme: KindScheme = "lsp",
   languageId?: string,
+  options?: { noTests?: boolean; workspaceRoot?: string },
 ): Promise<CallableResolveResult> {
   const canonFile = canonicalRoot(filePath);
   const uri = pathToFileURL(canonFile).href;
@@ -5661,6 +5427,15 @@ export async function resolveCallableTarget(
           candidates: exactLine.map((t) => toCandidate(t.resolved.cursor, t.label, t.resolved.kind)),
           message: `multiple callable symbols defined on ${filePath}:${spec.line}`,
         };
+      }
+      const attachedIdx = findAttachedTriviaTargetIndex(
+        pairedAll.map((p) => p.resolved.defLine - 1),
+        spec.line - 1,
+        lines,
+        languageId,
+      );
+      if (attachedIdx >= 0) {
+        return { status: "ok", target: pairedAll[attachedIdx].resolved };
       }
       const resolvedAll = pairedAll.map((p) => p.resolved);
       const enclosing = resolvedAll
@@ -5862,6 +5637,14 @@ export async function resolveCallableTarget(
   }
   if (uniquePairs.length > 1 && parsed.containers.length > 0) {
     uniquePairs = narrowQualifiedByContainerSpecificity(uniquePairs, parsed.containers, languageId);
+  }
+  if (
+    options?.noTests === true &&
+    uniquePairs.length > 1 &&
+    languageId !== undefined &&
+    !queryNamesTestContainer(spec.symbolSpec)
+  ) {
+    uniquePairs = narrowOutSameFileTestEntries(uniquePairs, languageId, canonFile, lines);
   }
   const rustLabels =
     languageId === "rust" && uniquePairs.length > 1 ? formatRustMemberAmbiguousLabels(uniquePairs, lines) : undefined;
@@ -6441,7 +6224,7 @@ export function statementSliceAtCol(
       }
       continue;
     }
-    if (ch === "/" && line[i + 1] === "/") {
+    if (languageId === "python" ? ch === "#" : ch === "/" && line[i + 1] === "/") {
       break;
     }
     if (ch === "/" && line[i + 1] === "*") {
@@ -8083,7 +7866,10 @@ function flattenAnySymbols(
 
     const defChar0 = cursor.line === defLine0 ? cursor.character : undefined;
     const startChar0 = range.start.line === clampedStart ? range.start.character : undefined;
-    if (isImportOrReexportNode(lines, defLine0, clampedStart, languageId, defChar0, startChar0)) {
+    if (
+      isImportOrReexportNode(lines, defLine0, clampedStart, languageId, defChar0, startChar0) &&
+      !hasSameLineNonImportDeclaration(lines[defLine0] ?? "", bareName, languageId)
+    ) {
       continue;
     }
 
@@ -8774,9 +8560,74 @@ export interface ResolveAnySymbolOptions {
    *  specs (`Trait for Type::member`) still resolve directly to the member.
    *  Defaults to `true` (`c80 body` compatibility). */
   allowRustImplBlocks?: boolean;
+  /** When true, break same-file multi-candidate ambiguity by excluding test
+   *  sites when at least one non-test candidate remains and the query does not
+   *  explicitly name a test container. */
+  noTests?: boolean;
+  /** Optional workspace root used for workspace-relative test-path checks. */
+  workspaceRoot?: string;
+  /** When true, snap blank-line and comment-gap lines strictly forward to the
+   *  next symbol below (never across real code lines or EOF). */
+  snapGapToNextSymbol?: boolean;
 }
 
 const NON_CALLABLE_CONTAINERS = new Set<OutlineSymbolKind>(["struct", "enum", "interface", "class", "trait"]);
+const GAP_SNAP_CONTAINERS = new Set<OutlineSymbolKind>([...NON_CALLABLE_CONTAINERS, "impl", "module"]);
+
+/** True when a single line containing `;` declares `bareName` in a non-import
+ *  statement after an earlier import statement (e.g.
+ *  `import { A } from "./a"; export function useA() {}`). */
+function hasSameLineNonImportDeclaration(line: string, bareName: string, languageId?: string): boolean {
+  if (!line.includes(";") || bareName.length === 0) {
+    return false;
+  }
+  const segments: string[] = [];
+  let start = 0;
+  let quote: string | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote !== undefined) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (languageId === "python" ? ch === "#" : ch === "/" && line[i + 1] === "/") {
+      break;
+    }
+    if (ch === ";") {
+      segments.push(line.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  segments.push(line.slice(start).trim());
+  if (segments.length < 2) {
+    return false;
+  }
+  const escaped = bareName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const declRe = new RegExp(
+    `(?:\\b(?:function|class|interface|type|enum|struct|trait|fn|func|def|mod|const|let|var|static)\\b(?:\\s*\\*)?|\\bmacro_rules!)\\s+${escaped}\\b`,
+  );
+  const pyAssignRe =
+    languageId === "python" ? new RegExp(`^${escaped}\\s*(?::[^=]+)?=(?!=)`) : undefined;
+  for (const seg of segments) {
+    if (seg.length === 0 || isImportDeclarationLine(seg, languageId)) {
+      continue;
+    }
+    if (declRe.test(seg) || (pyAssignRe !== undefined && pyAssignRe.test(seg))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function symbolBareMatches(entryBare: string, queryName: string, languageId: string | undefined): boolean {
   if (entryBare === queryName) {
@@ -8934,13 +8785,11 @@ export async function resolveAnySymbolTarget(
     // line in a method's doc would otherwise fall into its enclosing class or
     // refuse as not-found for top-level declarations.
     const attachPool = isTsLikeLanguage(languageId) ? collapseTsAssignedDuplicatesAny(pairedAll, lines) : pairedAll;
-    const getLine = (idx: number): string => (idx >= 0 && idx < lines.length ? lines[idx] : "");
-    const lineComments = languageId === "python" ? ["#"] : [];
-    const attachedIdx = attachedCandidateIndex(
-      attachPool.map((p) => ({ nameLine: p.entry.defLine0 })),
-      getLine,
+    const attachedIdx = findAttachedTriviaTargetIndex(
+      attachPool.map((p) => p.entry.defLine0),
       spec.line - 1,
-      lineComments,
+      lines,
+      languageId,
     );
     if (attachedIdx >= 0) {
       return {
@@ -8962,6 +8811,39 @@ export async function resolveAnySymbolTarget(
           b.entry.depth - a.entry.depth ||
           Number(a.entry.outlineKind === "impl") - Number(b.entry.outlineKind === "impl"),
       );
+    if (
+      options?.snapGapToNextSymbol === true &&
+      isBlankOrCommentGapLine(lines[spec.line - 1], languageId) &&
+      (enclosing.length === 0 || GAP_SNAP_CONTAINERS.has(enclosing[0].entry.outlineKind))
+    ) {
+      const gapPool =
+        enclosing.length > 0
+          ? attachPool.filter(
+              (p) =>
+                p !== enclosing[0] &&
+                p.entry.defLine0 > spec.line - 1 &&
+                p.entry.defLine0 <= enclosing[0].resolved.rangeEndLine - 1,
+            )
+          : attachPool.filter((p) => p.entry.defLine0 > spec.line - 1);
+      const nextIdx = findNextGapSymbolIndex(
+        gapPool.map((p) => p.entry.defLine0),
+        spec.line - 1,
+        lines,
+        languageId,
+      );
+      if (nextIdx >= 0) {
+        return {
+          status: "ok",
+          target: attachRustRelatedImpls(
+            gapPool[nextIdx].resolved,
+            gapPool[nextIdx].entry,
+            allSymbols,
+            lines,
+            languageId,
+          ),
+        };
+      }
+    }
     if (
       options?.allowLineFallback === true &&
       (enclosing.length === 0 || NON_CALLABLE_CONTAINERS.has(enclosing[0].entry.outlineKind))
@@ -9168,6 +9050,15 @@ export async function resolveAnySymbolTarget(
     if (nonField.length > 0 && nonField.length < surviving.length) {
       surviving = nonField;
     }
+  }
+
+  if (
+    options?.noTests === true &&
+    surviving.length > 1 &&
+    languageId !== undefined &&
+    !queryNamesTestContainer(spec.symbolSpec)
+  ) {
+    surviving = narrowOutSameFileTestEntries(surviving, languageId, canonFile, lines);
   }
 
   if (surviving.length === 0) {

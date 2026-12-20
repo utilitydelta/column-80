@@ -13,6 +13,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
+import { isIgnoredScanDir } from "./ignoreDirs";
 import { RaLspExtractor } from "../core/raLspClient";
 import { GoLspExtractor } from "../core/goLspExtractor";
 import { PyLspExtractor } from "../core/pyLspExtractor";
@@ -1476,7 +1477,7 @@ export function languagesAtRoot(repoRoot: string): Array<{ projectRoot: string; 
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
     for (const entry of entries) {
-      if (!entry.isDirectory() || SKIP_DIRS.has(entry.name.toLowerCase()) || entry.name.startsWith(".")) {
+      if (!entry.isDirectory() || isIgnoredScanDir(entry.name, { skipHidden: true }) || SKIP_DIRS.has(entry.name.toLowerCase())) {
         continue;
       }
       const child = path.join(current.dir, entry.name);
@@ -1654,7 +1655,7 @@ export function discoverWorkspaceLanguages(
       if (byKey.size >= 16) {
         return;
       }
-      if (!entry.isDirectory() || SKIP_DIRS.has(entry.name.toLowerCase()) || entry.name.startsWith(".")) {
+      if (!entry.isDirectory() || isIgnoredScanDir(entry.name, { skipHidden: true }) || SKIP_DIRS.has(entry.name.toLowerCase())) {
         continue;
       }
       scanPackageJson(path.join(dir, entry.name), depth + 1);

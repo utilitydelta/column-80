@@ -89,7 +89,7 @@ const RUST_TEST_ATTRIBUTE = /#\s*\[\s*(?:[A-Za-z_]\w*\s*::\s*)*(?:test|test_case
 // walk, so the destructive Postgres set the exclusion filter exists to catch was
 // never even reaching the filter.
 const CS_TEST_ATTRIBUTE =
-  /\[\s*(?:[A-Za-z_]\w*\s*\.\s*)*(?:Fact|Theory|SkippableFact|SkippableTheory|Test|TestCase|TestCaseSource|TestMethod|DataTestMethod)\s*(?:\]|\(|,)/;
+  /\[\s*(?:[A-Za-z_]\w*\s*\.\s*)*(?:Fact|Theory|SkippableFact|SkippableTheory|Test|TestCase|TestCaseSource|TestMethod|DataTestMethod)(?:Attribute)?\s*(?:\]|\(|,)/;
 
 // The toolchain's own rule (`cmd/go/internal/load.isTest`): the name carries the
 // prefix, and either nothing follows it or the rune that follows is NOT lower

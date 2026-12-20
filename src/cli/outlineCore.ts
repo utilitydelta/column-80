@@ -38,6 +38,7 @@ import {
 } from "./addressing";
 import { collectLeadingTriviaComments, findAttachedLeadingTriviaStart } from "./bodyCore";
 import { languageForFile } from "./language";
+import { isIgnoredScanDir } from "./ignoreDirs";
 import { canonicalRoot } from "./paths";
 import {
   scanRustWrapperMacros,
@@ -3870,14 +3871,7 @@ export function hasInactiveRustCfgItems(rawText: string): boolean {
   return false;
 }
 
-const OUTLINE_DIR_SKIP_DIRS = new Set([
-  ".git",
-  "target",
-  "node_modules",
-  "bin",
-  "obj",
-  ".venv",
-  "vendor",
+const OUTLINE_EXTRA_SKIP_DIRS = new Set([
   "spikes",
   "scratch",
   "sessions",
@@ -4010,7 +4004,7 @@ export function collectOutlineDirectoryFiles(
         }
       }
       if (isDir) {
-        if (name.startsWith(".") || OUTLINE_DIR_SKIP_DIRS.has(name.toLowerCase())) {
+        if (isIgnoredScanDir(name, { skipHidden: true }) || OUTLINE_EXTRA_SKIP_DIRS.has(name.toLowerCase())) {
           continue;
         }
         visitDir(fullPath, allowedRoot);
@@ -4177,7 +4171,13 @@ function collectCompactSummaryGroups(symbols: readonly OutlineSymbol[]): Compact
 export function formatCompactDirectoryOutlineLine(
   result: OutlineResult,
   relPath: string,
-  opts?: { exportedOnly?: boolean; match?: string; kinds?: readonly OutlineSymbolKind[]; maxNames?: number },
+  opts?: {
+    exportedOnly?: boolean;
+    implicitExportedDefault?: boolean;
+    match?: string;
+    kinds?: readonly OutlineSymbolKind[];
+    maxNames?: number;
+  },
 ): string {
   const prefix = `${relPath} (${result.totalLines} lines): `;
   if (result.symbols.length === 0) {
@@ -4192,7 +4192,12 @@ export function formatCompactDirectoryOutlineLine(
     if (result.inactiveCfgHint === true) {
       return `${prefix}(0 active symbols; file contains inactive #[cfg(...)] items)`;
     }
-    return opts?.exportedOnly === true ? `${prefix}(0 exported symbols)` : `${prefix}(0 symbols)`;
+    if (opts?.exportedOnly === true) {
+      return opts.implicitExportedDefault === true
+        ? `${prefix}(0 exported symbols; pass --all to include private/test items)`
+        : `${prefix}(0 exported symbols)`;
+    }
+    return `${prefix}(0 symbols)`;
   }
   const groups = collectCompactSummaryGroups(result.symbols);
   if (groups.length === 0) {
@@ -4227,7 +4232,7 @@ export function formatCompactDirectoryOutlineLine(
 export function formatOutlineResultText(
   result: OutlineResult,
   workspaceRoot: string,
-  opts?: { match?: string; kinds?: readonly OutlineSymbolKind[] },
+  opts?: { match?: string; kinds?: readonly OutlineSymbolKind[]; implicitExportedDefault?: boolean },
 ): string {
   const canonWs = canonicalRoot(workspaceRoot);
   const header = `${outlineRelPath(result.file, canonWs)} (${result.languageId}, ${result.totalLines} lines)`;
@@ -4241,6 +4246,8 @@ export function formatOutlineResultText(
       lines.push(`  (0 symbols matching --kind ${kindList.join(",")})`);
     } else if (result.inactiveCfgHint === true) {
       lines.push("  (0 active symbols; file contains inactive #[cfg(...)] items)");
+    } else if (opts?.implicitExportedDefault === true) {
+      lines.push("  (0 exported symbols; pass --all to include private/test items)");
     }
   } else if (result.symbols.length > 0) {
     for (const sym of result.symbols) {
@@ -4296,12 +4303,27 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
   budgetSpecified: boolean;
   capOmittedFiles: number;
   exportedOnly: boolean;
+  implicitExportedDefault?: boolean;
   match?: string;
   kinds?: readonly OutlineSymbolKind[];
 }): DirectoryOutlineBudgetOutcome<T> {
-  const { items, workspaceRoot, budget, budgetSpecified, capOmittedFiles, exportedOnly, match, kinds } = params;
+  const {
+    items,
+    workspaceRoot,
+    budget,
+    budgetSpecified,
+    capOmittedFiles,
+    exportedOnly,
+    implicitExportedDefault,
+    match,
+    kinds,
+  } = params;
   const canonWs = canonicalRoot(workspaceRoot);
   const hasFilter = (match !== undefined && match.length > 0) || (kinds !== undefined && kinds.length > 0);
+  const defaultNotice =
+    implicitExportedDefault === true
+      ? "(directory default: --exported --depth 1; pass --all to include private/test items)"
+      : "";
   const formatItemFull = (item: T, stripDocs: boolean): string => {
     if (!item.ok || item.result === undefined) {
       const err = item.error ?? { code: "internal", message: "outline failed" };
@@ -4310,7 +4332,7 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
     const res = stripDocs
       ? { ...item.result, symbols: transformOutlineDocs(item.result.symbols, "omit").symbols }
       : item.result;
-    return formatOutlineResultText(res, canonWs, { match, kinds });
+    return formatOutlineResultText(res, canonWs, { match, kinds, implicitExportedDefault });
   };
 
   // In filtered directory mode, skip zero-match files in text rendering so
@@ -4350,7 +4372,7 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
     const full = renderItems.map((it) => formatItemFull(it, false)).join("\n---\n");
     return {
       items: [...items],
-      text: attachFooters(full, [zeroMatchNote, capFooter]),
+      text: attachFooters(full, [zeroMatchNote, defaultNotice, capFooter]),
       compacted: false,
       omittedFiles: capOmittedFiles,
     };
@@ -4361,7 +4383,7 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
   // Tier 0: full standard sections fit untouched.
   const fullText = attachFooters(
     renderItems.map((it) => formatItemFull(it, false)).join("\n---\n"),
-    [zeroMatchNote, capFooter],
+    [zeroMatchNote, defaultNotice, capFooter],
   );
   if (Buffer.byteLength(fullText, "utf8") <= maxBytes) {
     return {
@@ -4376,7 +4398,7 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
   if (!budgetSpecified) {
     const noDocsSections = renderItems.map((it) => formatItemFull(it, true)).join("\n---\n");
     const docsFooter = `... (compacted: doc summaries omitted to fit ${budget}-token budget; filter with --match <re> or --exported)`;
-    const noDocsText = attachFooters(noDocsSections, [zeroMatchNote, docsFooter, capFooter]);
+    const noDocsText = attachFooters(noDocsSections, [zeroMatchNote, defaultNotice, docsFooter, capFooter]);
     if (Buffer.byteLength(noDocsText, "utf8") <= maxBytes) {
       return {
         items: items.map((it) =>
@@ -4416,6 +4438,7 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
     }
     return formatCompactDirectoryOutlineLine(it.result, outlineRelPath(it.result.file, canonWs), {
       exportedOnly,
+      implicitExportedDefault,
       match,
       kinds,
       maxNames: maxNameCaps[idx],
@@ -4425,6 +4448,7 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
   const assembleCompact = (lines: readonly string[], budgetOmitted: number): string =>
     attachFooters(lines.join("\n"), [
       zeroMatchNote,
+      defaultNotice,
       compactFooter,
       formatDirOmittedFooter(capOmittedFiles, budgetOmitted),
     ]);

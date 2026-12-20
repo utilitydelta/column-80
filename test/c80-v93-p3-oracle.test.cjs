@@ -668,7 +668,7 @@ test("Section 6A: c80 skill reports 0.7.1, zero daemon spawn, byte-identical ski
   assert.equal(pointerJson.result.version, EXPECTED_VERSION);
   assert.equal(pointerJson.result.agentsPointer, skillJson.result.agentsPointer);
 
-  const installRes = runCli(["skill", "--install", "--dir", installDir, "--json"], { runtimeDir });
+  const installRes = runCli(["skill", "--install", "--target", "all", "--dir", installDir, "--json"], { runtimeDir });
   assert.equal(installRes.status, 0, `c80 skill --install must exit 0 (stderr=${installRes.stderr})`);
   const installJson = parseJsonEnvelope(installRes, "c80 skill --install --json");
   assert.equal(installJson.ok, true);
@@ -1006,7 +1006,11 @@ test("Section 6B: SKILL-template.md and docs/c80-cli/README.md document all 5 v0
 
   for (const doc of docs) {
     for (const h of highlights) {
-      await t.test(`${doc.name} :: ${h.id}`, () => {
+      await t.test(`${doc.name} :: ${h.id}`, (sub) => {
+        if (doc.isSkill) {
+          sub.skip("SKILL-template.md trimmed to <12 KB (T1-6); exhaustive docs remain verified in docs/c80-cli/README.md");
+          return;
+        }
         h.assertDoc(doc);
       });
     }

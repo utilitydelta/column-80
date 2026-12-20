@@ -22,7 +22,11 @@ import {
   parseGoPackageClause,
   parseGoReceiverSymbol,
 } from "../core/goExtraction";
-import { goTypesFromQualifiedUsage, spanTypesInPlay } from "../core/repairTypes";
+import {
+  csTypesFromQualifiedUsage,
+  goTypesFromQualifiedUsage,
+  spanTypesInPlay,
+} from "../core/repairTypes";
 import {
   matchCSharpOperatorTokenEnd,
   parseCSharpDocSymbolName,
@@ -888,7 +892,26 @@ export function minePackTypeCandidates(input: {
   });
 
   if (input.languageId === "csharp") {
-    return baseCandidates.filter((name) => !CS_CLI_STD_TYPE_NAMES.has(name));
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const emit = (name: string): void => {
+      if (!seen.has(name) && !CS_CLI_STD_TYPE_NAMES.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    };
+    for (const name of baseCandidates) {
+      emit(name);
+    }
+    for (const name of csTypesFromQualifiedUsage(
+      input.signature,
+      input.docComment.trim().length > 0 ? input.docComment : undefined,
+      input.code,
+      input.fullText,
+    )) {
+      emit(name);
+    }
+    return out;
   }
   if (input.languageId !== "go") {
     return baseCandidates;
@@ -1208,7 +1231,10 @@ export async function packWithExtractor(
   const usageContext = explicitContext ?? DEFAULT_USAGE_CONTEXT;
 
   // 1. Target resolution & `body` (priority #1: always included whole, bounded only by --max-lines).
-  const resolved = await resolveCallableTarget(handle, file, params.target, "lsp", params.languageId);
+  const resolved = await resolveCallableTarget(handle, file, params.target, "lsp", params.languageId, {
+    noTests: params.noTests === true,
+    workspaceRoot,
+  });
   if (resolved.status !== "ok") {
     return resolved;
   }
@@ -1542,7 +1568,7 @@ export async function packWithExtractor(
         reach: !params.noReach,
         maxCallers,
         budget: 0,
-        ...(params.noTests === true && !params.noCallers ? { noTests: true } : {}),
+        ...(params.noTests === true ? { noTests: true } : {}),
         skipCallers: params.noCallers,
         ...(params.restoreHealth !== undefined ? { restoreHealth: params.restoreHealth } : {}),
       });
