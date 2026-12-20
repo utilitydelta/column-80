@@ -1071,10 +1071,12 @@ test("F10: store.ts exports readRegistrations(storeDir, editorId) -> { rowId: sh
 // MANAGED_INSTALLER_BUILT x MANAGED_AUTOMATION: managed flow vs guide
 // ===========================================================================
 
-test("M2c: MANAGED_INSTALLER_BUILT ships true; MANAGED_AUTOMATION still has linux-x64 only", () => {
+// REVISED 2026-12-20 under S44 (docs/supersessions.md, ratified by the human):
+// Windows is automated; the spill gate it waited on shipped in 7f55a9a.
+test("M2c: MANAGED_INSTALLER_BUILT ships true; MANAGED_AUTOMATION has linux-x64 and win32-x64 (S44)", () => {
   assert.equal(core.recommend.MANAGED_INSTALLER_BUILT, true, "M2c: MANAGED_INSTALLER_BUILT = true");
   assert.equal(core.recommend.MANAGED_AUTOMATION["linux-x64"], true, "Invariant 6: linux-x64 automated");
-  assert.notEqual(core.recommend.MANAGED_AUTOMATION["win32-x64"], true, "Invariant 6: Windows not automated (spill gate)");
+  assert.equal(core.recommend.MANAGED_AUTOMATION["win32-x64"], true, "Invariant 6 as superseded by S44: Windows automated");
 });
 
 test("F3 built x linux-x64: a managed option asks \"Set it up for me\" / \"Show me the steps\"; nothing downloads while it asks", async () => {
@@ -1156,7 +1158,9 @@ test("F3 MANAGED_AUTOMATION without linux-x64 (variant bundle): the guide, no ma
   assert.equal(mw.calls.filter((c) => c.name !== "freeBytes").length, 0, "F3: no managed dep runs");
 });
 
-test("F3/Invariant 6 Windows RTX 4080 (built): the managed option opens its guide, no managed dep runs", async () => {
+// REVISED 2026-12-20 under S44: the BUILT=true x win32-x64 cell now behaves as
+// the linux-x64 one above. The second pick is dismissed, so nothing may run.
+test("F3/Invariant 6 Windows RTX 4080 (built, S44): a managed option asks \"Set it up for me\" / \"Show me the steps\"; nothing downloads while it asks", async () => {
   const { rec } = await expected("win4080");
   const option = rec.options.find((o) => o.row.runtime === "llama-server");
   assert.ok(option, "RIG: the 4080 has a llama-server option");
@@ -1165,12 +1169,19 @@ test("F3/Invariant 6 Windows RTX 4080 (built): the managed option opens its guid
   const mw = managedFakes(world, {});
   mw.deps.platformKey = "win32-x64";
   const mc = MACHINES.win4080();
-  world.__state.qpQueue = [pick(world, option.label), pick(world, SET_IT_UP)];
+  let seen;
+  world.__state.qpQueue = [
+    pick(world, option.label),
+    (items) => {
+      seen = items;
+      return undefined;
+    },
+  ];
   await runner(world)(storage(world).context(), channel(), surfaceDeps(world, mc, mw.deps).d);
   await settle();
-  assert.ok(!world.__state.quickPicks.some((q) => q.items.some((i) => i.label === SET_IT_UP)), "Invariant 6: Windows managed rows are steps");
-  assert.equal(world.__state.docs.length, 1, "F3: the guide");
-  assert.equal(mw.calls.filter((c) => c.name !== "freeBytes").length, 0, "F3: no managed dep");
+  assert.ok(seen, "S44: a managed option on win32-x64 is followed by the set-up choice");
+  assert.deepEqual(selectable(seen).map((i) => i.label).sort(), [SET_IT_UP, SHOW_STEPS].sort(), "S44: \"Set it up for me\" and \"Show me the steps\"");
+  assert.deepEqual(mw.calls.filter((c) => c.name !== "freeBytes" && c.name !== "connectSupervisor"), [], "Invariant 3: nothing registered or downloaded before the click");
 });
 
 // ===========================================================================

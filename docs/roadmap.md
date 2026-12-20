@@ -1084,9 +1084,9 @@ Its goal (`session-v97/goal.md`) carries three milestones that did not start:
   Basalt's residency floor (it keeps experts in RAM, so the weight-size floor does not apply).
 - **M4, the catalogue-measure harness.** The 23-site compile test cannot rank models (a 2025 model
   scores 18/23 too; Qwen4 ranged 16 to 18 across runs). The harness needs a larger, harder set.
-- **M5, Windows and macOS.** The managed path is gated to `linux-x64`; Windows needs the `.zip`
-  runtime flags, rendezvous naming and the uninstall budget, and a live pass. Mac Ollama rows are
-  unmeasured, and nothing verifies an Ollama set-up: `verifySetup` covers llama-server only, so
+- **M5, Windows and macOS.** Windows shipped in `7f55a9a` (S44), driven end to end against a
+  stand-in server; the live from-nothing setup on the reference RTX 5080 is still to run. Mac
+  Ollama rows are unmeasured, and nothing verifies an Ollama set-up: `verifySetup` covers llama-server only, so
   after Set it up for me on a Mac nothing checks the written model generates (triage 2026-12-20).
 
 Waiting on the human, all built under direction 2026-12-19: S41 (pinned, verified downloads from
@@ -1382,21 +1382,14 @@ Three ways out, each a product call: add the tier tags as catalogue rows (two ro
 that can drift apart); teach `currentRowId` the resolved tier selection; or declare the tier flow
 legacy on machines the catalogue covers and reconcile the two. No code until one is chosen.
 
-### 96. Six frozen v97 rows: Windows automation and a file that cannot load off Linux
+### 96. `blind-v97-m2a-primitives` cannot load on macOS or Windows
 
-Two rulings on `test/blind-v97-*` (frozen; nothing was edited):
-
-- **Windows drift.** On 2026-12-19 (`7f55a9a`) the human made `win32-x64` a managed-automation
-  platform. Five blind rows still assert Linux only, and are red on `main` on every platform:
-  `blind-v97-m1a-decision` "recommend constants" and "recommend (c) Windows x64 RTX 5080";
-  `blind-v97-m1b-setup-models` "B2/Invariant 6 Windows"; `blind-v97-m2c-managed` "M2c constants"
-  and "F3/Invariant 6 Windows RTX 4080". They need a ratifying supersession. Their editable impl
-  copies were brought up to the shipped behaviour in session-v98.
-- **`blind-v97-m2a-primitives` cannot load on macOS or Windows.** Lines 929-930 call
-  `procStart(process.pid)` and `procStart(1)` at module top level, which read `/proc/<pid>/stat`,
-  so the file throws before registering a test: 0 of its 89 run off Linux (87 pass, 2 skip on
-  Linux). Guarding the two reads behind `process.platform === "linux"` would let its non-`/proc`
-  rows run everywhere. Rebinding a frozen oracle is the human's call.
+A frozen-contract ruling (nothing was edited). Lines 929-930 call `procStart(process.pid)` and
+`procStart(1)` at module top level, which read `/proc/<pid>/stat`, so the file throws before
+registering a test: 0 of its 89 run off Linux (87 pass, 2 skip on Linux). Guarding the two reads
+behind `process.platform === "linux"` would let its non-`/proc` rows run everywhere. Rebinding a
+frozen oracle is the human's call. (The five Windows-drift rows this item also listed were
+ratified as S44 on 2026-12-20.)
 
 ### Two v33 surfaces that are correct and may still feel wrong
 

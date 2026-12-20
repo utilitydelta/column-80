@@ -714,11 +714,13 @@ test("CATALOGUE: every NVIDIA band (8/12/24/32 GB) gets at least one llama-serve
 
 // ======================================================== §3 recommend.ts
 
-test("recommend constants: J2_COST_THRESHOLD 0.15, J2_MIN_CTX 16384, MANAGED_AUTOMATION only linux-x64", () => {
+// REVISED 2026-12-20 under S44 (docs/supersessions.md, ratified by the human):
+// win32-x64 joined linux-x64 in MANAGED_AUTOMATION (7f55a9a).
+test("recommend constants: J2_COST_THRESHOLD 0.15, J2_MIN_CTX 16384, MANAGED_AUTOMATION linux-x64 and win32-x64 (S44)", () => {
   assert.strictEqual(J2_COST_THRESHOLD, 0.15, "§3");
   assert.strictEqual(J2_MIN_CTX, 16384, "§3");
-  const on = Object.keys(MANAGED_AUTOMATION).filter((k) => MANAGED_AUTOMATION[k] === true);
-  assert.deepStrictEqual(on, ["linux-x64"], "§3/Invariant 6: managed automation true for linux-x64 and nothing else");
+  const on = Object.keys(MANAGED_AUTOMATION).filter((k) => MANAGED_AUTOMATION[k] === true).sort();
+  assert.deepStrictEqual(on, ["linux-x64", "win32-x64"], "§3/Invariant 6 as superseded by S44: managed automation true for linux-x64 and win32-x64, nothing else");
 });
 
 test("autocompleteCost: real rows (Basalt 18%, Gemma 24%, Qwen3.8 short ctx) do not fit", () => {
@@ -1010,7 +1012,8 @@ test("G1 invariant: same family, same runtime -> more weight bits ranks strictly
   assert.ok(pairs >= 4, `fixture: at least four same-family pairs differ in bits (Qwen4 Basalt, Qwen3.8 x3, Gemma 12B), got ${pairs}`);
 });
 
-test("recommend (c): Windows x64 RTX 5080 -> Basalt and Gemma offered with setUp steps", () => {
+// REVISED 2026-12-20 under S44: Windows managed rows are automatic, as on Linux.
+test("recommend (c): Windows x64 RTX 5080 -> Basalt and Gemma offered, set up automatically (S44)", () => {
   const rec = recommend(win5080());
   const B = basaltRow();
   const G = gemmaRow();
@@ -1019,7 +1022,7 @@ test("recommend (c): Windows x64 RTX 5080 -> Basalt and Gemma offered with setUp
   assert.ok(b.length > 0, "§3(c): Basalt offered on Windows (no glibc gate off Linux)");
   assert.ok(g.length > 0, "§3(c): Gemma offered on Windows");
   for (const o of rec.options) {
-    if (isManaged(o.row)) assert.strictEqual(o.setUp, "steps", `§3(c)/Invariant 6: win32-x64 managed rows are steps (${o.row.id})`);
+    if (isManaged(o.row)) assert.strictEqual(o.setUp, "automatic", `§3(c)/Invariant 6 as superseded by S44: win32-x64 managed rows are automatic (${o.row.id})`);
   }
 });
 

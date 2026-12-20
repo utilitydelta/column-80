@@ -2152,3 +2152,33 @@ zero survivors: it asserts every survivor is undocumented, which is exactly what
 
 **Pinned by.** `test/impl-tdd-nodoc.test.cjs`, including the gesture driven end to end in all five
 languages with a capturing backend.
+
+## S44. Windows x64 with an NVIDIA card gets the one-click managed setup
+
+**Ruled by the human, 2026-12-19, recorded 2026-12-20:** Windows is a managed-automation platform
+(shipped in `7f55a9a`, "one-click managed llama-server on Windows"); on 2026-12-20, "we need ci
+green" ratified the contract rows that still said otherwise.
+
+**What changed.** `MANAGED_AUTOMATION` (`src/core/recommend.ts`) is `linux-x64` and `win32-x64`.
+On Windows, as on Linux, `recommend()` marks managed options `setUp: "automatic"` (steps over a
+remote window), and picking a llama-server option with the installer built asks Set it up for me /
+Show me the steps. The guide is unchanged and still carries the Sysmem Fallback step; it is reached
+through Show me the steps, and a failed setup opens it too. Basalt stays guide-only on every
+platform until M3. Session-v97 held Windows back for a spill detector, and `7f55a9a` built it:
+residency reads the device's `memory.used` against the row's `weightMiB` (WDDM reports
+per-process VRAM as `[N/A]`), and a speed under `WINDOWS_SPILL_FRACTION` of the measured tok/s
+fails as a spill, naming the NVIDIA setting.
+
+**What this supersedes.** Session-v97 Invariant 6 ("managed automation for `linux-x64` only")
+and worked example (c) ("Windows gets the same options, as steps"). Five frozen rows, each marked
+`REVISED 2026-12-20 under S44`:
+
+- `blind-v97-m1a-decision` "recommend constants": `MANAGED_AUTOMATION` is the two keys.
+- `blind-v97-m1a-decision` "recommend (c)": Windows managed rows are `automatic`.
+- `blind-v97-m1b-setup-models` "B2/Invariant 6 Windows": the set-up choice is offered, and Show
+  me the steps opens `renderGuide` for Windows verbatim, Sysmem Fallback step included.
+- `blind-v97-m2c-managed` "M2c constants": `win32-x64` is automated.
+- `blind-v97-m2c-managed` "F3/Invariant 6 Windows RTX 4080 (built)": mirrors the linux-x64 F3
+  row; the choice is asked and no managed dep runs before a click.
+
+Their impl copies (`impl-v97-m1a-decision`, `impl-v97-m2a-primitives`) moved in `03efb07`.

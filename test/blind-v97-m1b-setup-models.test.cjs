@@ -1060,13 +1060,16 @@ test("B2/B5 RTX 5080: every managed option opens an untitled markdown tab equal 
   }
 });
 
-test("B2/Invariant 6 Windows: the managed option's guide is renderGuide for Windows (with the Sysmem Fallback step), never a set-up pick", async () => {
+// REVISED 2026-12-20 under S44 (docs/supersessions.md, ratified by the human):
+// Windows managed rows are automatic, so the guide is reached through "Show me
+// the steps". The guide's content, the point of this row, is pinned unchanged.
+test("B2/Invariant 6 Windows (S44): \"Show me the steps\" on the managed option is renderGuide for Windows (with the Sysmem Fallback step)", async () => {
   const { m, rec } = await expected("win4080");
   const option = rec.j2.with;
-  assert.equal(option.setUp, "steps", "RIG (worked example c): Windows managed rows are steps");
+  assert.equal(option.setUp, "automatic", "RIG (worked example c, as superseded by S44): Windows managed rows are automatic");
   const world = newHost();
-  const { st, mc } = await runSurface(world, { machineName: "win4080", picks: [option.label] });
-  assert.ok(!st.quickPicks.some(isSetupChoice), "Invariant 6: no \"Set it up for me\" for a managed row on Windows");
+  const { st, mc } = await runSurface(world, { machineName: "win4080", picks: [option.label, SHOW_STEPS] });
+  assert.ok(st.quickPicks.some(isSetupChoice), "S44: a managed row on Windows offers the set-up choice");
   assert.equal(st.docs.length, 1, "one guide tab");
   assert.equal(
     st.docs[0].content,
