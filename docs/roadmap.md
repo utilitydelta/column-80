@@ -1086,7 +1086,8 @@ Its goal (`session-v97/goal.md`) carries three milestones that did not start:
   scores 18/23 too; Qwen4 ranged 16 to 18 across runs). The harness needs a larger, harder set.
 - **M5, Windows and macOS.** The managed path is gated to `linux-x64`; Windows needs the `.zip`
   runtime flags, rendezvous naming and the uninstall budget, and a live pass. Mac Ollama rows are
-  unmeasured.
+  unmeasured, and nothing verifies an Ollama set-up: `verifySetup` covers llama-server only, so
+  after Set it up for me on a Mac nothing checks the written model generates (triage 2026-12-20).
 
 Waiting on the human, all built under direction 2026-12-19: S41 (pinned, verified downloads from
 named hosts), S42 (the first-run offer as the top tier-picker item), S43 (a frozen m1b row rebound
@@ -1366,6 +1367,36 @@ See item 28: Python and C# share G3's gap for their own reasons.
 **Go housekeeping.** Install golang.go in your editor and record its gopls version beside the proven
 v0.23.0; the drift canary is green, 30/30. And pick the GOENV split-brain option: keep GOENV=off,
 per-knob pins, or hybrid. The divergence log already ships.
+
+### 95. The tier flow's Mac model is not a catalogue row
+
+From the macOS triage (2026-12-20, `docs/triage-2026-12-20-macos-setup.md` F3, PROVEN on an M4 Max).
+The tier flow puts a 24 GB-and-up Mac on `qwen3.8:27b-mlx` (`TIER_TABLE`'s `appleSiliconModel`), and
+no `CATALOGUE` row names that tag. So `currentRowId` (`src/vscode/setupModels.ts`) never matches it:
+a Mac already running the model its tier picked still gets the "Set up the smartest models" nudge,
+Set Up Models cannot mark what is installed as current, and its only path to a recognised model is
+a different tag. The two systems can disagree about what a Mac should run, and no evidence line
+says so.
+
+Three ways out, each a product call: add the tier tags as catalogue rows (two rows for one model
+that can drift apart); teach `currentRowId` the resolved tier selection; or declare the tier flow
+legacy on machines the catalogue covers and reconcile the two. No code until one is chosen.
+
+### 96. Six frozen v97 rows: Windows automation and a file that cannot load off Linux
+
+Two rulings on `test/blind-v97-*` (frozen; nothing was edited):
+
+- **Windows drift.** On 2026-12-19 (`7f55a9a`) the human made `win32-x64` a managed-automation
+  platform. Five blind rows still assert Linux only, and are red on `main` on every platform:
+  `blind-v97-m1a-decision` "recommend constants" and "recommend (c) Windows x64 RTX 5080";
+  `blind-v97-m1b-setup-models` "B2/Invariant 6 Windows"; `blind-v97-m2c-managed` "M2c constants"
+  and "F3/Invariant 6 Windows RTX 4080". They need a ratifying supersession. Their editable impl
+  copies were brought up to the shipped behaviour in session-v98.
+- **`blind-v97-m2a-primitives` cannot load on macOS or Windows.** Lines 929-930 call
+  `procStart(process.pid)` and `procStart(1)` at module top level, which read `/proc/<pid>/stat`,
+  so the file throws before registering a test: 0 of its 89 run off Linux (87 pass, 2 skip on
+  Linux). Guarding the two reads behind `process.platform === "linux"` would let its non-`/proc`
+  rows run everywhere. Rebinding a frozen oracle is the human's call.
 
 ### Two v33 surfaces that are correct and may still feel wrong
 
@@ -1866,6 +1897,15 @@ every one of them at once.
 ## 4. Deferred fixes - small, do on next touch of the named file
 
 Each entry waits for its trigger, the next touch of the named file, not for a slice of its own.
+
+- **An Ollama row's download is priced at its whole manifest (triage 2026-12-20 F2, PROVEN).**
+  Set Up Models and the guide now say "up to" the row's `downloadBytes` (session-v98), which is
+  honest but loose: on an M4 Max with `qwen3.8:27b-mlx` installed, the 19.4 GB
+  `qwen3.8:27b-dflash2-nvfp4` shared 1208 of 1295 layer digests and fetched 1.27 GB. To quote the
+  real figure, pin each Ollama row's manifest layer digests in `src/core/catalogue.ts` and subtract
+  what the local store holds. `/api/tags` gives a model digest, not layers, so the local side reads
+  the manifests under the Ollama models dir; no registry call, which the offline invariant forbids.
+  Trigger: the next edit to an Ollama row in the catalogue.
 
 - **Outline-sourced Rust members drop `async` and `unsafe` (S76-1, PROVEN).** rust-analyzer's
   documentSymbol detail prints `async fn settle` and `unsafe fn level_unchecked` both as plain
