@@ -26,7 +26,9 @@ jobs:
           - target: linux-x64
             os: ubuntu-22.04
           - target: darwin-arm64
-            os: macos-14
+            # macos-14 was retired ("configuration 'macos-14-arm64-us-default' is not
+            # supported", v3.10.0's first release run, 2026-12-20).
+            os: macos-15
           - target: darwin-x64
             # macos-13 was retired 2025-12-08; this is GitHub's Intel replacement.
             os: macos-15-intel
