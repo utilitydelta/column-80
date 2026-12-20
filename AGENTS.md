@@ -1,6 +1,6 @@
 # Agent notes
 
-Read `ARCHITECTURE.md` first. It is the root map; descend into `docs/architecture/*.md` only for the subsystem you are touching. Any change must trace to an invariant or goal named there.
+Read `ARCHITECTURE.md` first. It is the root map; descend into `docs/architecture/*.md` only for the subsystem you are touching. Any change must trace to an invariant or goal named there. Sessions, living roadmaps, verification gates, and decision/risk registers live in the private dark-factory control repo `../column-80-bots` (`~/work/utilitydelta/column-80-bots`).
 
 ## Tests
 
