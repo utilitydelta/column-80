@@ -1,5 +1,37 @@
 # Changelog
 
+## 3.10.0
+
+- **Set Up Models picks the smartest models your machine can run.** Run **Column 80: Set Up Models**.
+  It reads your GPU, driver, VRAM, RAM and OS and lists what fits, smartest first by published
+  coding benchmarks, with speed only breaking a tie. Each line says what you get and why it is
+  there, a model that is faster but less accurate says so, and the one you run now is marked
+  `(current)`. Models it leaves out are listed with the reason, and a driver you can update gets
+  its own section. On first run the tier picker offers it as its top line. Upgrading? A **Set Up
+  Models** button shows in the status bar, once.
+- **One-click setup on Linux and Windows with an NVIDIA card.** **Set it up for me** downloads
+  llama.cpp, the model and the autocomplete model into one folder, with nothing to install first,
+  not even Ollama. It asks once with the size, the sites and your free disk, and checks the
+  download against pinned hashes. Then it starts the server, confirms with one real generation
+  that the model runs on the GPU, and only then switches over. Every VS Code window shares that
+  one server. On Windows, if the card spills into system RAM, the message names the NVIDIA
+  setting that fixes it. Anywhere else, and for Basalt, **Show me the steps** opens a guide
+  written for your machine.
+- **On a Mac, Set Up Models checks your Ollama version.** The Mac models need Ollama 0.40 or
+  newer. If yours is older, Column 80 says so and how to update, and downloads nothing. Download
+  sizes for Ollama models now read "up to": Ollama skips the parts it already has.
+- **Generation on your own local server.** `column80.fnGenProvider: "local-openai"` with
+  `column80.localApiBase` sends function generation to an OpenAI-compatible server on this machine
+  (llama-server, Basalt, LM Studio). It sends no key and refuses non-loopback addresses and
+  redirects, so your code stays on the box.
+- **Autocomplete can be switched off entirely.** `column80.fimMode: "off"` removes the ghosts,
+  code-line dictation and the autocomplete model, and gives the whole GPU to generation. Comment
+  and markdown dictation keep working.
+- **Autocomplete stops running past your code on Ollama 0.40.** Ollama 0.40 changed its default
+  sampling, and large completions ran on to the length limit. Column 80 now sends the sampling
+  it was tuned on.
+- **No console windows flash on Windows** when a check, a language server or the setup runs.
+
 ## 3.9.1
 
 Docs only. No change to the extension.
