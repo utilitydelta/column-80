@@ -90,7 +90,9 @@ function whatYouGet(c: Ctx): string[] {
     `- **Function generation:** ${row.name}, ${speed}.`,
     `- **Context window:** ${option.ctx.toLocaleString("en-US")} tokens.`,
     `- **Autocomplete:** ${option.autocomplete ? "on" : "off"}.`,
-    `- **Download:** about ${gbText(downloadBytesFor(row, c.key))}.`,
+    row.runtime === "ollama"
+      ? `- **Download:** up to ${gbText(downloadBytesFor(row, c.key))}; Ollama skips any layers it already has, so a sibling tag of a model you have costs less.`
+      : `- **Download:** about ${gbText(downloadBytesFor(row, c.key))}.`,
     `- **Why this one:** ${row.why}.`,
   ];
   if (row.awaitingLiveCheck) {

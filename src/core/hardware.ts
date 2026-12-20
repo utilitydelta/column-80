@@ -140,6 +140,31 @@ export async function ollamaInstalled(run: ProbeCommandFn): Promise<boolean> {
   }
 }
 
+/** The RUNNING server's version from `ollama --version` output. The CLI asks
+ *  the server and prints `ollama version is X` for it; with no server reachable
+ *  it prints only warnings and its own client version, which says nothing about
+ *  what will load the model, so that reads as unknown. So does `0.0.0`, the
+ *  version an unstamped source build reports. */
+export function parseOllamaServerVersion(stdout: string): string | undefined {
+  const m = /^ollama version is (\d+(?:\.\d+)+)/m.exec(stdout);
+  if (m === null || /^0(\.0)+$/.test(m[1])) {
+    return undefined;
+  }
+  return m[1];
+}
+
+/** The running Ollama server's version, or undefined when the CLI is absent,
+ *  fails, or reaches no server. Never throws. Same injectable runner as
+ *  `ollamaInstalled`. */
+export async function ollamaServerVersion(run: ProbeCommandFn): Promise<string | undefined> {
+  try {
+    const result = await run("ollama", ["--version"]);
+    return result.exitCode === 0 ? parseOllamaServerVersion(result.stdout) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Runner factory for the default probe spawn: rejects when the binary
  *  could not be spawned (the RunCommandFn split) OR when the child
  *  outlives timeoutMs, in which case it is SIGKILLed - a hung driver query

@@ -1,8 +1,8 @@
 import * as os from "os";
 import * as vscode from "vscode";
-import { ProbeCommandFn } from "../core/hardware";
+import { DEFAULT_PROBE_TIMEOUT_MS, ProbeCommandFn, ollamaServerVersion, probeCommandRunner } from "../core/hardware";
 import { hasModel, listModels } from "../core/ollama";
-import { CATALOGUE, CatalogueRow, downloadBytesFor, driverFloor } from "../core/catalogue";
+import { CATALOGUE, CatalogueRow, downloadBytesFor, driverFloor, ollamaFloor } from "../core/catalogue";
 import {
   Machine,
   ProbeMachineOptions,
@@ -362,7 +362,9 @@ function optionDetail(option: Option, machine: Machine): string {
   const bytes = downloadBytesFor(option.row, platformKey(machine));
   const parts = [option.row.what];
   if (bytes > 0) {
-    parts.push(`${gbText(bytes)} download`);
+    // An Ollama tag's size is its whole manifest, and Ollama skips every layer
+    // already on disk: a sibling tag of the same model can cost a fraction.
+    parts.push(option.row.runtime === "ollama" ? `up to ${gbText(bytes)} download` : `${gbText(bytes)} download`);
   }
   parts.push(option.row.why);
   return parts.join(" · ");
@@ -550,8 +552,24 @@ async function setUpOllama(
     }
     return;
   }
+  // The floor gates the whole set-up, tag on disk or not: an Ollama too old to
+  // load the tag leaves fn-gen dead whether it was pulled today or last week.
+  const floor = ollamaFloor(row, option.autocomplete);
+  let floorNote = "";
+  if (floor !== undefined) {
+    const version = await ollamaServerVersion(deps.ollamaCheck ?? probeCommandRunner(DEFAULT_PROBE_TIMEOUT_MS));
+    if (version === undefined) {
+      output.appendLine(`[setup] ollama version unknown row=${row.id} floor=${floor}: \`ollama --version\` reached no server, so the download offer states the floor`);
+      floorNote = `, which runs only on Ollama ${floor} or newer (check with \`ollama --version\`)`;
+    } else if (compareVersions(version, floor) < 0) {
+      await refuseOldOllama(row, tag, version, floor, output);
+      return;
+    } else {
+      output.appendLine(`[setup] ollama version=${version} floor=${floor} row=${row.id}`);
+    }
+  }
   if (!hasModel(models, tag)) {
-    const landed = await offerModelPull(apiBase, tag, output, `function generation on ${row.name} needs ${tag}`, pullDeps(deps));
+    const landed = await offerModelPull(apiBase, tag, output, `function generation on ${row.name} needs ${tag}${floorNote}`, pullDeps(deps));
     if (!landed) {
       output.appendLine(`[setup] not applied row=${row.id}: ${tag} was not downloaded, so no setting changed`);
       return;
@@ -577,6 +595,22 @@ async function setUpOllama(
   const fim = readConfig();
   if (option.autocomplete && fim.fimMode !== "off" && !hasModel(models, fim.model)) {
     await offerModelPull(apiBase, fim.model, output, "tab completion needs its model", pullDeps(deps));
+  }
+}
+
+/** The honest refusal when the running Ollama is older than the tag needs:
+ *  nothing is pulled and no setting changes. */
+async function refuseOldOllama(row: CatalogueRow, tag: string, version: string, floor: string, output: vscode.OutputChannel): Promise<void> {
+  const how = process.platform === "darwin" ? " (from ollama.com/download, or `brew upgrade ollama` if Homebrew installed it)" : " from ollama.com/download";
+  output.appendLine(
+    `[setup] not applied row=${row.id}: Ollama ${version} is older than ${floor}, the oldest that runs ${tag}; nothing was downloaded and no setting changed`,
+  );
+  const choice = await vscode.window.showWarningMessage(
+    `Column 80: ${row.name} needs Ollama ${floor} or newer, and the running Ollama is ${version}. Update Ollama${how}, restart it, then run "Column 80: Set Up Models" again. Nothing was downloaded.`,
+    "Get Ollama",
+  );
+  if (choice === "Get Ollama") {
+    void vscode.env.openExternal(vscode.Uri.parse("https://ollama.com/download"));
   }
 }
 

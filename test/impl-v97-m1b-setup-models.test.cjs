@@ -90,6 +90,15 @@ export * as __transition from "../src/vscode/setupTransition";
 );
 esbuild.buildSync({ entryPoints: [entry], bundle: true, outfile, format: "cjs", platform: "node", alias: { vscode: stubFile } });
 const M = require(outfile);
+
+/** `ollama --version` with a running server, as the CLI prints it. */
+const ollamaAt = (v) => async (cmd, args) => {
+  assert.deepEqual([cmd, args], ["ollama", ["--version"]]);
+  return { stdout: `ollama version is ${v}\n`, exitCode: 0 };
+};
+/** Every set-up here answers the version check from a current Ollama unless the
+ *  test says otherwise, so no test spawns the host's real `ollama`. */
+const runSetup = (c, out, deps = {}, ...rest) => M.runSetupModels(c, out, { ollamaCheck: ollamaAt("0.40.24"), ...deps }, ...rest);
 const { __state: S } = M;
 
 test.after(() => {
@@ -159,7 +168,7 @@ function fresh() {
 test("B1: a 5080 on driver 560 lists the llama-server and Basalt rows under 'Needs a newer NVIDIA driver' with the full version", async () => {
   fresh();
   const p = probe({ gpu: "NVIDIA GeForce RTX 5080, 12.0, 560.35.03, 16303" });
-  await M.runSetupModels(ctx({}), channel(), { probe: p.opts });
+  await runSetup(ctx({}), channel(), { probe: p.opts });
   const items = S.quickPicks[0].items;
   const sep = items.findIndex((i) => i.label === "Needs a newer NVIDIA driver");
   assert.ok(sep > 0, "the driver separator is present");
@@ -174,7 +183,7 @@ test("B1: a 5080 on driver 560 lists the llama-server and Basalt rows under 'Nee
 test("B1: a row that also fails compute capability is not offered as a driver fix", async () => {
   fresh();
   const p = probe({ gpu: "NVIDIA GeForce RTX 4080, 8.9, 560.35.03, 16376" });
-  await M.runSetupModels(ctx({}), channel(), { probe: p.opts });
+  await runSetup(ctx({}), channel(), { probe: p.opts });
   const items = S.quickPicks[0].items;
   assert.ok(items.some((i) => i.label.startsWith("Gemma 4 26B + MTP — update the driver to 570+")));
   assert.ok(!items.some((i) => /update the driver/.test(i.label) && /Qwen4|Basalt/.test(i.label)), "compute 8.9 is not a driver problem");
@@ -185,7 +194,7 @@ test("B1: picking a driver item opens that row's guide, whose Before-you-start n
   const p = probe({ gpu: "NVIDIA GeForce RTX 5080, 12.0, 560.35.03, 16303" });
   S.respond.quickPick = byLabel(/^Gemma 4 26B \+ MTP — update the driver/);
   const out = channel();
-  await M.runSetupModels(ctx({}), out, { probe: p.opts });
+  await runSetup(ctx({}), out, { probe: p.opts });
   assert.equal(S.docs.length, 1);
   assert.equal(S.docs[0].language, "markdown");
   assert.match(S.docs[0].content, /Before you start/);
@@ -201,14 +210,14 @@ test("'Why are some models missing?' opens every exclusion reason; absent when n
   const p = probe({ gpu: "NVIDIA GeForce RTX 4080, 8.9, 580.95.05, 16376" });
   S.respond.quickPick = byLabel(/^Why are some models missing\?$/);
   const out = channel();
-  await M.runSetupModels(ctx({}), out, { probe: p.opts });
+  await runSetup(ctx({}), out, { probe: p.opts });
   assert.equal(S.docs.length, 1);
   assert.match(S.docs[0].content, /compute 12\.x/);
   assert.ok(setupLines(out).some((l) => l.startsWith("[setup] why missing opened")));
 
   fresh();
   const rows = [];
-  await M.runSetupModels(ctx({}), channel(), { probe: probe().opts, rows });
+  await runSetup(ctx({}), channel(), { probe: probe().opts, rows });
   assert.ok(!labels(S.quickPicks[0].items).includes("Why are some models missing?"));
 });
 
@@ -218,7 +227,7 @@ test("'Why are some models missing?' opens every exclusion reason; absent when n
 
 test("surface: summary separator first, recommended first option, fixed items, and a remote line when remote", async () => {
   fresh();
-  await M.runSetupModels(ctx({}), channel(), { probe: probe({ remoteName: "ssh-remote" }).opts });
+  await runSetup(ctx({}), channel(), { probe: probe({ remoteName: "ssh-remote" }).opts });
   const items = S.quickPicks[0].items;
   assert.equal(items[0].kind, -1);
   assert.match(items[0].label, /RTX 5080/);
@@ -234,7 +243,7 @@ test("surface: an Ollama row whose tag is column80.fnGenModel is marked (current
   fresh();
   const mac = { gpu: undefined, platform: "darwin", arch: "arm64", ramGB: 48 };
   S.config["column80.fnGenModel"] = "gemma4:26b-nvfp4";
-  await M.runSetupModels(ctx({}), channel(), { probe: probe(mac).opts });
+  await runSetup(ctx({}), channel(), { probe: probe(mac).opts });
   const current = S.quickPicks[0].items.filter((i) => i.label.endsWith(" (current)"));
   assert.equal(current.length, 1);
   assert.match(current[0].label, /^Gemma 4 26B \(MLX\)/);
@@ -242,7 +251,7 @@ test("surface: an Ollama row whose tag is column80.fnGenModel is marked (current
   fresh();
   S.config["column80.fnGenModel"] = "gemma4:26b-nvfp4";
   S.config["column80.fnGenProvider"] = "local-openai";
-  await M.runSetupModels(ctx({}), channel(), { probe: probe(mac).opts });
+  await runSetup(ctx({}), channel(), { probe: probe(mac).opts });
   assert.equal(S.quickPicks[0].items.filter((i) => i.label.endsWith(" (current)")).length, 0);
 });
 
@@ -251,7 +260,7 @@ test("B3: the autocomplete item reads the setting and writes fimMode at Global w
   S.config["column80.fimMode"] = "off";
   S.respond.quickPick = byLabel(/^Turn autocomplete on$/);
   const out = channel();
-  await M.runSetupModels(ctx({}), out, { probe: probe().opts });
+  await runSetup(ctx({}), out, { probe: probe().opts });
   assert.deepEqual(S.updates, [{ key: "column80.fimMode", value: "on", target: 1 }]);
   assert.ok(setupLines(out).includes("[setup] autocomplete on"));
 });
@@ -264,7 +273,7 @@ test("B4: browsing, opening a guide and dismissing make no network request and r
   // Show me the steps; the steps open its guide and nothing else runs.
   S.respond.quickPick = (items) =>
     n++ === 0 ? items.find((i) => i.description === "recommended") : items.find((i) => i.label === "Show me the steps");
-  const { calls } = await countingFetch(() => M.runSetupModels(ctx({}), channel(), { probe: p.opts }));
+  const { calls } = await countingFetch(() => runSetup(ctx({}), channel(), { probe: p.opts }));
   assert.deepEqual(calls, []);
   assert.deepEqual(p.ran.map((c) => c.split(" ")[0]), ["nvidia-smi"]);
   assert.equal(S.docs.length, 1, "Show me the steps opens the guide");
@@ -300,7 +309,7 @@ test("Ollama set up: tag already on disk writes provider+model with no pull offe
     "gemma4:12b-mlx",
     "qwen2.5-coder:1.5b-base",
   ];
-  await M.runSetupModels(ctx({}), out, {
+  await runSetup(ctx({}), out, {
     probe: probe(MAC).opts,
     listModels: list,
     pull: async (...a) => pulls.push(a),
@@ -321,7 +330,7 @@ test("Ollama set up: a declined pull writes nothing; a server that does not answ
   fresh();
   S.respond.quickPick = macPick("Set it up for me");
   const out = channel();
-  await M.runSetupModels(ctx({}), out, { probe: probe(MAC).opts, listModels: async () => [], pull: async () => assert.fail("declined") });
+  await runSetup(ctx({}), out, { probe: probe(MAC).opts, listModels: async () => [], pull: async () => assert.fail("declined") });
   assert.deepEqual(S.updates, []);
   assert.equal(S.messages.length, 1);
   assert.deepEqual(S.messages[0].actions, ["Download"]);
@@ -330,7 +339,7 @@ test("Ollama set up: a declined pull writes nothing; a server that does not answ
   fresh();
   S.respond.quickPick = macPick("Set it up for me");
   const out2 = channel();
-  await M.runSetupModels(ctx({}), out2, { probe: probe(MAC).opts, listModels: async () => undefined });
+  await runSetup(ctx({}), out2, { probe: probe(MAC).opts, listModels: async () => undefined });
   assert.deepEqual(S.updates, []);
   assert.deepEqual(S.messages[0].actions, ["Start ollama serve"]);
 });
@@ -340,7 +349,7 @@ test("Ollama set up: a landed model is followed by autocomplete's model offer wh
   S.respond.quickPick = macPick("Set it up for me");
   S.respond.info = () => "Download";
   const pulled = [];
-  await M.runSetupModels(ctx({}), channel(), {
+  await runSetup(ctx({}), channel(), {
     probe: probe(MAC).opts,
     listModels: async () => [],
     pull: async (_base, model) => pulled.push(model),
@@ -359,7 +368,7 @@ test("connect: default value, loopback writes provider+base and tells the sessio
   S.respond.input = () => " http://127.0.0.1:8081/v1 ";
   let changed = 0;
   const out = channel();
-  await M.runSetupModels(ctx({}), out, { probe: probe().opts, fnGenModelChanged: () => changed++ });
+  await runSetup(ctx({}), out, { probe: probe().opts, fnGenModelChanged: () => changed++ });
   assert.equal(S.inputs[0].value, "http://127.0.0.1:8080/v1");
   assert.deepEqual(
     S.updates.map((u) => [u.key, u.value, u.target]),
@@ -371,7 +380,7 @@ test("connect: default value, loopback writes provider+base and tells the sessio
   S.respond.quickPick = byLabel(/^Connect to a server I started$/);
   S.respond.input = () => "http://192.168.1.9:8080/v1\n[setup] forged";
   const out2 = channel();
-  await M.runSetupModels(ctx({}), out2, { probe: probe().opts });
+  await runSetup(ctx({}), out2, { probe: probe().opts });
   assert.deepEqual(S.updates, []);
   assert.ok(S.messages[0].message.includes(M.LOCAL_OPENAI_LOOPBACK_RULE));
   assert.ok(!out2.lines.includes("[setup] forged"), "the typed URL is escaped on the channel");
@@ -639,7 +648,7 @@ test("item 1: Use Ollama from local-openai with fimMode off clears the model, sw
     n++ === 0 ? items.find((i) => i.label === "Use Ollama (the tier picker)") : items.find((i) => i.label.startsWith("$(check) Use detected tier"));
   const t = tierDeps();
   const out = channel();
-  await M.runSetupModels(ctx({}), out, { ...t.deps });
+  await runSetup(ctx({}), out, { ...t.deps });
   assert.deepEqual(keysWritten(), [["fnGenModel", undefined], ["fnGenProvider", "ollama"]]);
   assert.deepEqual(t.probes, ["nvidia-smi", "nvidia-smi"], "Set Up Models' probe and the tier flow's both ran on the injected runner");
   assert.equal(S.config["column80.fimMode"], "off", "fimMode untouched");
@@ -654,13 +663,13 @@ test("item 1: on Ollama, a catalogue tag is cleared but a tag the user typed sta
   S.config["column80.fnGenModel"] = "gemma4:26b-nvfp4";
   S.config["column80.hardwareTier"] = "16gb-low-ram";
   S.respond.quickPick = byLabel(/^Use Ollama \(the tier picker\)$/);
-  await M.runSetupModels(ctx({}), channel(), { probe: probe(MAC).opts, runTierFlow: async () => {} });
+  await runSetup(ctx({}), channel(), { probe: probe(MAC).opts, runTierFlow: async () => {} });
   assert.deepEqual(keysWritten(), [["fnGenModel", undefined]]);
 
   fresh();
   S.config["column80.fnGenModel"] = "my-own:7b";
   S.respond.quickPick = byLabel(/^Use Ollama \(the tier picker\)$/);
-  await M.runSetupModels(ctx({}), channel(), { probe: probe(MAC).opts, runTierFlow: async () => {} });
+  await runSetup(ctx({}), channel(), { probe: probe(MAC).opts, runTierFlow: async () => {} });
   assert.deepEqual(keysWritten(), []);
 });
 
@@ -670,7 +679,7 @@ test("item 2: Connect while already on local-openai keeps the model id; base fir
   S.config["column80.fnGenModel"] = "gemma4-26b";
   S.respond.quickPick = byLabel(/^Connect to a server I started$/);
   S.respond.input = () => "http://127.0.0.1:8081/v1";
-  await M.runSetupModels(ctx({}), channel(), { probe: probe().opts });
+  await runSetup(ctx({}), channel(), { probe: probe().opts });
   assert.deepEqual(keysWritten(), [["localApiBase", "http://127.0.0.1:8081/v1"], ["fnGenProvider", "local-openai"]]);
   assert.equal(S.config["column80.fnGenModel"], "gemma4-26b");
 });
@@ -682,7 +691,7 @@ test("item 3/6a/7: Ollama set up writes model, fimMode per option, tier back to 
   S.respond.quickPick = macPick("Set it up for me");
   S.respond.info = () => "Download";
   const pulled = [];
-  await M.runSetupModels(ctx({}), channel(), {
+  await runSetup(ctx({}), channel(), {
     probe: probe(MAC).opts,
     listModels: async () => ["qwen3.8:27b-dflash2-nvfp4"],
     pull: async (_b, m) => pulled.push(m),
@@ -703,7 +712,7 @@ test("item 3: the 24 GB Mac's no-autocomplete lead turns fimMode off and offers 
   S.respond.quickPick = macPick("Set it up for me");
   S.respond.info = () => "Download";
   const pulled = [];
-  await M.runSetupModels(ctx({}), channel(), {
+  await runSetup(ctx({}), channel(), {
     probe: probe({ ...MAC, ramGB: 24 }).opts,
     listModels: async () => ["gemma4:26b-nvfp4"],
     pull: async (_b, m) => pulled.push(m),
@@ -717,7 +726,7 @@ test("item 4: a blocked driver opens a guide that names the version, the range a
   fresh();
   const p = probe({ gpu: "NVIDIA GeForce RTX 5080, 12.0, 615.20.00, 16303" });
   S.respond.quickPick = (items) => items.find((i) => i.label.includes("update the driver to 615.71.09+"));
-  await M.runSetupModels(ctx({}), channel(), { probe: p.opts });
+  await runSetup(ctx({}), channel(), { probe: p.opts });
   const guide = S.docs[0].content;
   assert.match(guide, /- NVIDIA driver 580 or newer; this machine has 615\.20\.00\./);
   assert.match(guide, /- This driver \(615\.20\.00\) is in a blocked range, 615 builds before 615\.71\.09: .+\. Update to 615\.71\.09 or newer\./);
@@ -740,7 +749,7 @@ test("item 6b: a workspace override defeats a Global write: one warning, an over
   S.workspace["column80.fimMode"] = "off";
   S.respond.quickPick = byLabel(/^Turn autocomplete on$/);
   const out = channel();
-  await M.runSetupModels(ctx({}), out, { probe: probe().opts });
+  await runSetup(ctx({}), out, { probe: probe().opts });
   assert.equal(S.messages.length, 1);
   assert.equal(S.messages[0].message, "Column 80: a workspace or folder setting still sets column80.fimMode. Change it there.");
   assert.ok(setupLines(out).includes("[setup] fimMode wrote on at Global but the effective value is off (overridden in another scope)"));
@@ -752,7 +761,7 @@ test("item 6b: a workspace override defeats a Global write: one warning, an over
   S.respond.quickPick = byLabel(/^Connect to a server I started$/);
   S.respond.input = () => "http://127.0.0.1:8080/v1";
   const out2 = channel();
-  await M.runSetupModels(ctx({}), out2, { probe: probe().opts });
+  await runSetup(ctx({}), out2, { probe: probe().opts });
   assert.ok(setupLines(out2).includes("[setup] localApiBase wrote http://127.0.0.1:8080/v1 at Global but the effective value is http://127.0.0.1:9999/v1 (overridden in another scope)"));
   assert.ok(!setupLines(out2).some((l) => l.startsWith("[setup] connect fnGenProvider=")), "no applied line");
 });
@@ -787,7 +796,7 @@ for (const [from, set] of [
     S.respond.quickPick = (items) => (n++ === 0 ? items.find((i) => i.label === "Use Ollama (the tier picker)") : undefined);
     const t = tierDeps();
     const out = channel();
-    await M.runSetupModels(ctx({}), out, { ...t.deps });
+    await runSetup(ctx({}), out, { ...t.deps });
     assert.equal(S.quickPicks.length, 2, "the tier picker was shown");
     for (const [k, v] of Object.entries(set)) assert.equal(S.config[k], v, k);
     assert.equal("column80.fnGenProvider" in S.config, "column80.fnGenProvider" in set);
@@ -832,7 +841,7 @@ for (const [what, pick] of [
       S.respond.input = () => "http://127.0.0.1:8080/v1";
       let tier = 0;
       const out = channel();
-      await M.runSetupModels(ctx({}), out, { probe: probe().opts, runTierFlow: async () => { tier++; } });
+      await runSetup(ctx({}), out, { probe: probe().opts, runTierFlow: async () => { tier++; } });
       assert.deepEqual(S.updates, []);
       assert.equal(S.inputs.length, 0);
       assert.equal(tier, 0);
@@ -850,7 +859,7 @@ test("l2 item 3b: Ollama set up is refused before the download offer when the wo
   S.workspace["column80.fnGenProvider"] = "anthropic";
   S.respond.quickPick = macPick("Set it up for me");
   let listed = 0;
-  await M.runSetupModels(ctx({}), channel(), { probe: probe(MAC).opts, listModels: async () => { listed++; return []; } });
+  await runSetup(ctx({}), channel(), { probe: probe(MAC).opts, listModels: async () => { listed++; return []; } });
   assert.equal(listed, 0);
   assert.deepEqual(S.updates, []);
 });
@@ -862,14 +871,14 @@ test("l2 item 4: a blank workspace value is not an override: no warning, the app
   S.respond.quickPick = byLabel(/^Connect to a server I started$/);
   S.respond.input = () => "http://127.0.0.1:8080/v1";
   const out = channel();
-  await M.runSetupModels(ctx({}), out, { probe: probe().opts });
+  await runSetup(ctx({}), out, { probe: probe().opts });
   assert.deepEqual(S.messages, []);
   assert.ok(setupLines(out).some((l) => l.startsWith("[setup] connect fnGenProvider=local-openai")));
 });
 
 test("item 8: the driver group follows recommend() order: Qwen3.8, then Gemma, then Basalt awaiting its live check", async () => {
   fresh();
-  await M.runSetupModels(ctx({}), channel(), { probe: probe({ gpu: "NVIDIA GeForce RTX 5080, 12.0, 560.35.03, 16303" }).opts });
+  await runSetup(ctx({}), channel(), { probe: probe({ gpu: "NVIDIA GeForce RTX 5080, 12.0, 560.35.03, 16303" }).opts });
   const driver = S.quickPicks[0].items.filter((i) => i.label.includes("update the driver to")).map((i) => i.label);
   assert.match(driver[0], /^Qwen3\.8 27B \+ DFlash2/, JSON.stringify(driver));
   const gemma = driver.findIndex((l) => /^Gemma 4 26B \+ MTP/.test(l));
@@ -903,4 +912,126 @@ test("registerSetupModels registers the command; a fault inside it is one warnin
   assert.equal(S.messages[0].kind, "warn");
   assert.ok(out.lines.some((l) => l.startsWith("[setup] Set Up Models failed: Error: boom")));
   assert.ok(!out.lines.includes("[setup] forged"));
+});
+
+// ---------------------------------------------------------------------------
+// session-v98 F1: the Ollama floor gates "Set it up for me"
+// (docs/triage-2026-12-20-macos-setup.md). Live: Ollama 0.33.0 pulled
+// qwen3.8:27b-dflash2-nvfp4 (it needs 0.40.12), then fnGenModel named a model
+// the server could not load.
+// ---------------------------------------------------------------------------
+
+/** The 48 GB Mac's lead: an Ollama row with a floor. */
+function macLead() {
+  const lead = S.quickPicks[0].items.find((i) => i.description === "recommended");
+  assert.ok(lead);
+  return lead;
+}
+
+test("F1: an Ollama older than the row's floor refuses before the download offer; nothing pulled, nothing written", async () => {
+  fresh();
+  S.respond.quickPick = macPick("Set it up for me");
+  S.respond.info = () => "Download";
+  const pulls = [];
+  const out = channel();
+  await runSetup(ctx({}), out, {
+    probe: probe(MAC).opts,
+    listModels: async () => [],
+    pull: async (_b, m) => pulls.push(m),
+    // Server 0.33.0, CLI already upgraded: the server is what loads the model.
+    ollamaCheck: async () => ({ stdout: "ollama version is 0.33.0\nWarning: client version is 0.40.24\n", exitCode: 0 }),
+  });
+  assert.match(macLead().label, /^Qwen3\.8 27B \+ DFlash2 \(MLX\)/);
+  assert.deepEqual(pulls, []);
+  assert.deepEqual(S.updates, []);
+  assert.equal(S.messages.length, 1, JSON.stringify(S.messages));
+  const m = S.messages[0];
+  assert.equal(m.kind, "warn");
+  assert.match(m.message, /needs Ollama 0\.40\.12 or newer, and the running Ollama is 0\.33\.0/);
+  assert.match(m.message, /Nothing was downloaded/);
+  assert.deepEqual(m.actions, ["Get Ollama"]);
+  assert.ok(setupLines(out).some((l) => /^\[setup\] not applied row=mac-qwen38-27b-dflash2-32gb: Ollama 0\.33\.0 is older than 0\.40\.12/.test(l)), setupLines(out).join("\n"));
+});
+
+test("F1: the floor holds with the tag already on disk: an old server cannot load it whenever it was pulled", async () => {
+  fresh();
+  S.respond.quickPick = macPick("Set it up for me");
+  let changed = 0;
+  await runSetup(ctx({}), channel(), {
+    probe: probe(MAC).opts,
+    listModels: async () => ["qwen3.8:27b-dflash2-nvfp4", "qwen2.5-coder:1.5b-base"],
+    pull: async () => assert.fail("no pull"),
+    fnGenModelChanged: () => changed++,
+    ollamaCheck: ollamaAt("0.39.9"),
+  });
+  assert.deepEqual(S.updates, []);
+  assert.equal(changed, 0);
+  assert.equal(S.messages[0].kind, "warn");
+});
+
+test("F1: at the floor exactly, the set-up runs and logs the version it saw", async () => {
+  fresh();
+  S.respond.quickPick = macPick("Set it up for me");
+  S.respond.info = () => "Download";
+  const pulls = [];
+  const out = channel();
+  await runSetup(ctx({}), out, {
+    probe: probe(MAC).opts,
+    listModels: async () => [],
+    pull: async (_b, m) => pulls.push(m),
+    ollamaCheck: ollamaAt("0.40.12"),
+  });
+  assert.equal(pulls[0], "qwen3.8:27b-dflash2-nvfp4");
+  assert.ok(setupLines(out).includes("[setup] ollama version=0.40.12 floor=0.40.12 row=mac-qwen38-27b-dflash2-32gb"));
+  assert.doesNotMatch(S.messages[0].message, /runs only on Ollama/, "a known-good version needs no caveat");
+  assert.equal(S.updates.find((u) => u.key === "column80.fnGenModel").value, "qwen3.8:27b-dflash2-nvfp4");
+});
+
+test("F1: a version the CLI cannot tell (no server reached, or no CLI) does not refuse; the download offer states the floor", async () => {
+  const noServer = async () => ({ stdout: "Warning: could not connect to a running Ollama instance\nWarning: client version is 0.40.24\n", exitCode: 0 });
+  const noCli = async () => { throw Object.assign(new Error("spawn ollama ENOENT"), { code: "ENOENT" }); };
+  for (const [what, ollamaCheck] of [["no server", noServer], ["no CLI", noCli]]) {
+    fresh();
+    S.respond.quickPick = macPick("Set it up for me");
+    S.respond.info = () => "Download";
+    const pulls = [];
+    const out = channel();
+    await runSetup(ctx({}), out, { probe: probe(MAC).opts, listModels: async () => [], pull: async (_b, m) => pulls.push(m), ollamaCheck });
+    const offer = S.messages[0];
+    assert.equal(offer.kind, "info", what);
+    assert.deepEqual(offer.actions, ["Download"], what);
+    assert.match(offer.message, /needs qwen3\.8:27b-dflash2-nvfp4, which runs only on Ollama 0\.40\.12 or newer \(check with `ollama --version`\)\. Download qwen3\.8:27b-dflash2-nvfp4\?$/, what);
+    assert.ok(setupLines(out).some((l) => l.startsWith("[setup] ollama version unknown row=mac-qwen38-27b-dflash2-32gb floor=0.40.12")), what);
+    assert.equal(pulls[0], "qwen3.8:27b-dflash2-nvfp4", what);
+  }
+});
+
+test("F1: a row with no floor asks no version", async () => {
+  fresh();
+  S.respond.quickPick = macPick("Set it up for me");
+  const rows = M.__catalogue.map((r) => (r.runtime === "ollama" ? { ...r, ollamaMinVersion: undefined } : r));
+  await runSetup(ctx({}), channel(), {
+    probe: probe(MAC).opts,
+    rows,
+    listModels: async () => ["qwen3.8:27b-dflash2-nvfp4", "qwen2.5-coder:1.5b-base"],
+    ollamaCheck: async () => assert.fail("no floor, no version check"),
+  });
+  assert.ok(S.updates.some((u) => u.key === "column80.fnGenProvider"));
+});
+
+// ---------------------------------------------------------------------------
+// session-v98 F2: an Ollama tag's size is an upper bound in the picker
+// ---------------------------------------------------------------------------
+
+test("F2: an Ollama option's detail says 'up to' the download; a managed option's does not", async () => {
+  fresh();
+  await runSetup(ctx({}), channel(), { probe: probe(MAC).opts });
+  const lead = macLead();
+  assert.match(lead.detail, / · up to 19\.4 GB download · /, lead.detail);
+
+  fresh();
+  await runSetup(ctx({}), channel(), { probe: probe({ gpu: "NVIDIA GeForce RTX 5080, 12.0, 580.95.05, 16303" }).opts });
+  const managed = S.quickPicks[0].items.find((i) => i.description === "recommended");
+  assert.match(managed.detail, / · \d+\.\d GB download · /);
+  assert.doesNotMatch(managed.detail, /up to/);
 });

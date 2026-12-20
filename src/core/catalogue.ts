@@ -851,6 +851,19 @@ export function driverFloor(row: CatalogueRow, key: string): string | undefined 
   return own === undefined || !versionAtLeast(own, build.minDriver) ? build.minDriver : own;
 }
 
+/** The Ollama an Ollama option needs to RUN its tag: the row's floor, or its
+ *  autocomplete variant's when that runs too and is higher. Running, not
+ *  pulling: the registry serves a tag to any client, so an old Ollama downloads
+ *  a model it cannot load. */
+export function ollamaFloor(row: CatalogueRow, autocomplete: boolean): string | undefined {
+  const own = row.ollamaMinVersion;
+  const fim = autocomplete ? row.fim?.minOllama : undefined;
+  if (fim === undefined) {
+    return own;
+  }
+  return own === undefined || !versionAtLeast(own, fim) ? fim : own;
+}
+
 /** What Basalt's Python side needs (spikes/basalt-install steps 3a-3c). uv is
  *  checked against the `.sha256` file published beside it. */
 export const BASALT_PYTHON = {
