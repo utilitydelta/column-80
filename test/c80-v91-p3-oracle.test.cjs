@@ -67,7 +67,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const ts = require("typescript");
 
-const EXPECTED_VERSION = "0.7.2";
+const EXPECTED_VERSION = "0.8.0";
 const SHELL_SAFE_BYTES = 9_500;
 const SHELL_CAP_BYTES = 10_240;
 const MAX_FIND_SIGNATURE_CHARS = 160;

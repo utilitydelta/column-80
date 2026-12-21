@@ -35,7 +35,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { fileURLToPath } = require("node:url");
 
-const EXPECTED_VERSION = "0.7.2";
+const EXPECTED_VERSION = "0.8.0";
 const FRONTIER_PACK_BUDGET = 2000;
 
 const REPO_ROOT = fs.realpathSync(path.resolve(__dirname, ".."));
@@ -2242,7 +2242,7 @@ test("edge matrix [real Roslyn]: partials, generics, overloads, properties, prim
         const combined = `${ambigText.stdout}\n${ambigText.stderr}`;
         assert.match(
           combined,
-          /MemStore\.PartA\.cs:\d+\s+\([^)]*Process[^)]*\)/,
+          /MemStore\.PartA\.cs:\d+\s+(?:\[[^\]]+\]\s+)?\([^)]*Process[^)]*\)/,
           `${verb} text refusal must render file:line (label); got:\n${combined}`
         );
       }

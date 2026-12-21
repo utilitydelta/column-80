@@ -185,8 +185,6 @@ Across 48 controlled frontier runs (`agy` + `gemini-4-hydrogen-medium`, 12 tasks
 - **-17.8% wall time** (`52.5s` vs `63.8s`)
 - **24/24 pass** (`100%` holdout pass rate)
 
-Full benchmark methodology and negative results: [cli-benchmark-results.md](https://github.com/utilitydelta/column-80/blob/main/docs/cli-benchmark-results.md).
-
 ## License
 
 Apache-2.0. Built from the VS-Code-free core of [Column 80](https://github.com/utilitydelta/column-80).
