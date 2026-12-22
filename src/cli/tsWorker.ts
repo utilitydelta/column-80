@@ -1331,6 +1331,7 @@ parentPort?.on("message", (message: WorkerRequest) => {
               ? { seenTransitive: params.seenTransitive.filter((s): s is string => typeof s === "string") }
               : {}),
             ...(params.batchSlot === true ? { batchSlot: true } : {}),
+            ...(params.docs === true ? { docs: true } : {}),
           });
           reply({ id: message.id, ok: true, result });
           return;

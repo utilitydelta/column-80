@@ -198,9 +198,9 @@ test("applyOutlineBudget enforces exact 60-char doc boundary, UTF-8 byte safety,
     depth: 2,
     depthSpecified: false,
   });
-  assert.strictEqual(t1a.compaction?.stage, "docs-trimmed");
+  assert.strictEqual(t1a.compaction?.stage, "docs-omitted");
   assert.strictEqual(t1a.symbols[0].doc, doc60);
-  assert.ok(t1a.symbols[1].doc.length <= 60 && t1a.symbols[1].doc.endsWith("..."));
+  assert.ok(t1a.symbols.every((s, i) => s.doc === undefined || s.doc === syms[i].doc));
 
   // Explicit budget === DEFAULT_OUTLINE_BUDGET (2000) with budgetSpecified: true MUST NOT compact
   const explicit2000 = mod.applyOutlineBudget(syms, {

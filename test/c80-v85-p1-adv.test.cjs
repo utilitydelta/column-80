@@ -845,7 +845,7 @@ test("P1-F7 [Unit]: applyOutlineBudget compaction metadata must honestly reflect
 // P1-F8 [MEDIUM]: trimDocToCap splits UTF-16 surrogate pairs (emoji) at char 57
 // ===========================================================================
 
-test("P1-F8 [Unit]: docs-trimmed compaction must not split UTF-16 surrogate pairs at the 60-char boundary", () => {
+test("P1-F8 [Unit]: compaction never cuts a doc, so it never splits a UTF-16 surrogate pair", () => {
   // Emoji 🚀 (\uD83D\uDE80) sits at UTF-16 indices 56..57 so slice(0, 57) leaves a lone high surrogate!
   const emojiDoc = "a".repeat(56) + "🚀" + " trailing explanation text exceeding sixty characters by a large margin";
   assert.strictEqual(emojiDoc.isWellFormed(), true);
@@ -862,15 +862,9 @@ test("P1-F8 [Unit]: docs-trimmed compaction must not split UTF-16 surrogate pair
     depth: 2,
     depthSpecified: false,
   });
-  assert.strictEqual(out.compaction?.stage, "docs-trimmed", `rig sanity: expected docs-trimmed, got ${JSON.stringify(out.compaction)}`);
-  for (const sym of out.symbols) {
-    assert.ok(sym.doc !== undefined && sym.doc.length <= 60);
-    assert.strictEqual(
-      sym.doc.isWellFormed(),
-      true,
-      `trimmed doc must be well-formed UTF-16 with no lone surrogates; got ${JSON.stringify(sym.doc)}`,
-    );
-  }
+  assert.strictEqual(out.compaction?.stage, "docs-omitted");
+  assert.ok(out.compaction.docsShown > 0);
+  assert.ok(out.symbols.every((sym) => sym.doc === undefined || sym.doc === emojiDoc));
 });
 
 // ===========================================================================

@@ -87,10 +87,10 @@ const USAGE = `c80 <command> [options]
 Commands:
   find <query...> [--lang <id>] [--kind <kinds>] [--file <path|substr>] [--max-results <n>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   verify <file...> [--remediate] [--root <dir>] [--actor <id>] [--json] [--wait-ready <ms>] [--no-wait]
-  shape <TypeName|file::Type...> [--file <path|dir>|--lang <id>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
+  shape <TypeName|file::Type...> [--file <path|dir>|--lang <id>] [--docs] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   callers <target...> [--lang <id>] [--no-tests] [--usages] [--context <n>] [--reach] [--max-callers <n>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   refs <target...> [--lang <id>] [--no-tests] [--no-def] [--context <n>] [--max-refs <n>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
-  outline <file|dir...> [--exported|--all] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
+  outline <file|dir...> [--exported|--all] [--no-doc] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   body <target...> [--lang <id>] [--no-doc] [--max-lines <n>] [--context <n>] [--budget <tokens>] [--raw] [--with-imports] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   pack <target> [--budget <tokens>] [--max-types <n>] [--max-lines <n>] [--max-callers <n>] [--context <n>] [--with-imports] [--no-shapes] [--no-reach] [--no-callers] [--no-tests] [--usages] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   skill [--pointer] [--install [--target auto|all|claude|agents] [--dir <path>]] [--json]
@@ -839,6 +839,7 @@ async function main(): Promise<void> {
 
   if (command === "shape") {
     const typeNames: string[] = [];
+    let docs = false;
     let file: string | undefined;
     let lang: string | undefined;
     let root: string | undefined;
@@ -859,6 +860,10 @@ async function main(): Promise<void> {
       }
       if (arg === "--no-wait") {
         noWait = true;
+        continue;
+      }
+      if (arg === "--docs") {
+        docs = true;
         continue;
       }
       const opt = parseValueOption(rest, i, ["--file", "--lang", "--budget", "--wait-ready", "--root", "--actor"]);
@@ -929,6 +934,7 @@ async function main(): Promise<void> {
     const outcome = await runShape({
       typeName: typeNames[0],
       typeNames,
+      ...(docs ? { docs: true } : {}),
       ...(file !== undefined ? { file } : {}),
       ...(lang !== undefined ? { lang } : {}),
       ...(root !== undefined ? { root } : {}),
@@ -1301,6 +1307,7 @@ async function main(): Promise<void> {
   if (command === "outline") {
     const files: string[] = [];
     let exportedOnly = false;
+    let noDoc = false;
     let exportedSpecified = false;
     let allSpecified = false;
     let depth = DEFAULT_OUTLINE_DEPTH;
@@ -1321,6 +1328,10 @@ async function main(): Promise<void> {
         return;
       }
       if (arg === "--json") {
+        continue;
+      }
+      if (arg === "--no-doc") {
+        noDoc = true;
         continue;
       }
       if (arg === "--exported") {
@@ -1424,6 +1435,7 @@ async function main(): Promise<void> {
       exportedSpecified,
       depth,
       depthSpecified,
+      ...(noDoc ? { noDoc: true } : {}),
       ...(match !== undefined ? { match } : {}),
       ...(kind !== undefined ? { kind } : {}),
       budget,

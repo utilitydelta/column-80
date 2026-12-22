@@ -23,6 +23,7 @@ import { isPrimitiveAliasHover } from "../core/tsExtraction";
 import { isGoExportedName, parseGoPackageClause } from "../core/goExtraction";
 import { MEMBER_CAP, type CompletionMember, type SourceCursor, type SurfaceExtractor } from "../core/extraction";
 import { canonicalRoot } from "./paths";
+import { collectShapeDocs, type ShapeDefDocs, type ShapeDefLocation } from "./shapeDocs";
 import { extractRustLeadingCfgAttributes, findEnclosingRustBlockCfgs } from "./bodyCore";
 import { isInsideWorkspace } from "./callersCore";
 import {
@@ -55,6 +56,8 @@ export interface ShapeResult {
   dropped: string[];
   droppedBy: Array<{ name: string; cause: string }>;
   macroGenerated?: string[];
+  /** `--docs` only, daemon to CLI: written into `block`/`defs` and removed there. */
+  defDocs?: ShapeDefDocs[];
 }
 
 /** Shell-safe default combined token budget for multi-type `c80 shape` batches
@@ -95,6 +98,8 @@ export interface ShapeParams {
   batchSlot?: boolean;
   /** Optional workspace root used to display relative file paths in budget footers. */
   workspaceRoot?: string;
+  /** `--docs`: also collect doc summaries for the printed definitions. */
+  docs?: boolean;
 }
 
 function canonicalUriKey(uri: string): string {
@@ -602,7 +607,7 @@ function isCallableMethodLine(line: string): boolean {
   return true;
 }
 
-function leadingMemberIdent(line: string): string | undefined {
+export function leadingMemberIdent(line: string): string | undefined {
   let rest = line.trim();
   while (rest.startsWith("#[")) {
     const end = skipRustAttrBrackets(rest, 1);
@@ -3792,6 +3797,7 @@ export async function shapeWithExtractor(
   const block = blockParts.join("\n\n");
 
   const emittedDefKeys: string[] = [];
+  const located: ShapeDefLocation[] = [];
   for (const entry of finalDefs) {
     if (isShownAbovePlaceholder(entry.def)) {
       continue;
@@ -3801,7 +3807,19 @@ export async function shapeWithExtractor(
       defPosByType.get(entry.name)?.uri ??
       (entry.name === walkRootName ? cursor.uri : undefined);
     emittedDefKeys.push(shapeDefKey(entry.name, defUri));
+    if (defUri?.startsWith("file:")) {
+      const pos = defPosByType.get(entry.name);
+      located.push({
+        name: entry.name,
+        file: canonicalRoot(fileURLToPath(defUri)),
+        ...(pos !== undefined && pos.uri === defUri ? { line0: pos.line } : {}),
+      });
+    }
   }
+  const defDocs =
+    params.docs === true && extractor.documentSymbols !== undefined
+      ? await collectShapeDocs({ documentSymbols: (uri) => extractor.documentSymbols!(uri) }, languageId, located)
+      : undefined;
 
   return {
     status: "ok",
@@ -3816,6 +3834,7 @@ export async function shapeWithExtractor(
       block,
       dropped: filteredDropped,
       droppedBy: filteredDroppedBy,
+      ...(defDocs !== undefined ? { defDocs } : {}),
       ...(shape.macroGenerated !== undefined ? { macroGenerated: shape.macroGenerated.map((m) => m.type) } : {}),
     },
   };

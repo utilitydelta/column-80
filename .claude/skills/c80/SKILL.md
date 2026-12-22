@@ -30,9 +30,9 @@ Workspace-only lookup across all 5 languages (auto-detects workspace languages w
 
 ### `c80 outline` — File & Directory Skeleton
 ```bash
-c80 outline <file|dir...> [--exported|--all] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--json]
+c80 outline <file|dir...> [--exported|--all] [--no-doc] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--json]
 ```
-Prints 1-based `L<start>-L<end>` spans, compact signatures, doc summaries, and barrel re-exports (`kind: "reexport"`). Directories default to `--exported --depth 1` (pass `--all` to show non-exported items; max 60 files, production-first). `--match <re>` (case-insensitive) and `--kind <kinds>` filter before budget compaction without collapsing nested members. Defaults to `--depth 2` on files and progressively compacts on overflow.
+Prints 1-based `L<start>-L<end>` spans, compact signatures, doc summaries, and barrel re-exports (`kind: "reexport"`). Directories default to `--exported --depth 1` (pass `--all` to show non-exported items; max 60 files, production-first). `--match <re>` (case-insensitive) and `--kind <kinds>` filter before budget compaction without collapsing nested members. Defaults to `--depth 2` on files and progressively compacts on overflow: every symbol stays before any doc, then doc summaries fill the spare bytes. `--no-doc` leaves docs out.
 
 ### `c80 body` — Surgical Symbol Extraction
 ```bash
@@ -48,9 +48,9 @@ Returns `body`, optional `imports` (`--with-imports`), deduplicated mined `shape
 
 ### `c80 shape` — Bounded Cross-File Type Shapes
 ```bash
-c80 shape <TypeName|file::Type...> [--file <path|dir>|--lang <id>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--json]
+c80 shape <TypeName|file::Type...> [--file <path|dir>|--lang <id>] [--docs] [--budget <tokens>] [--root <dir>] [--actor <id>] [--json]
 ```
-Returns `definedIn:definedLine`, fields/methods, transitive nested types (deduplicated across batches), and `import`/`using` lines. Supports inline `<file>::<Type>`, `--file <dir>` scoping, Go `pkg.Type` and `const` enum variants, TS literal unions, Rust `#[derive(...)]`/visibility/cross-module inherent `impl`s, and C# enum/`partial` types (skipping BCL metadata).
+Returns `definedIn:definedLine`, fields/methods, transitive nested types (deduplicated across batches), and `import`/`using` lines. `--docs` adds a doc summary to each method, type and field where the budget has room: use it to pick the right method to call. Supports inline `<file>::<Type>`, `--file <dir>` scoping, Go `pkg.Type` and `const` enum variants, TS literal unions, Rust `#[derive(...)]`/visibility/cross-module inherent `impl`s, and C# enum/`partial` types (skipping BCL metadata).
 
 ### `c80 callers` — Call Hierarchy, Usages & Reach
 ```bash

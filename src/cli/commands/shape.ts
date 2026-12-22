@@ -22,6 +22,7 @@ import { csharpWarningsFor, isToolchainMissingError } from "../roslynDiscovery";
 import { DEFAULT_SHAPE_BATCH_BUDGET, SHAPE_SHELL_SAFE_BYTES, sliceUtf8Safe, type ShapeResult } from "../shapeCore";
 import type { BatchShapeItem, BatchShapeResult, CliEnvelope, CliErrorCode, CliMeta } from "../protocol";
 import { EXIT_OK, EXIT_REFUSAL } from "../protocol";
+import { applyShapeDocs } from "./shapeDocs";
 
 export interface ShapeOptions {
   typeName?: string;
@@ -33,6 +34,8 @@ export interface ShapeOptions {
   /** True when `--budget` was explicitly passed on the CLI; omitted/false on
    *  multi-type batches applies the shell-safe `DEFAULT_SHAPE_BATCH_BUDGET`. */
   budgetSpecified?: boolean;
+  /** `--docs`: add doc summaries where the budget leaves room. */
+  docs?: boolean;
   /** How long to wait for cold indexing; 0 means `--no-wait`. */
   waitReadyMs: number;
   noWait: boolean;
@@ -402,6 +405,10 @@ function enforceDefaultBatchShapeByteCap(
   return `${textSections.join("\n---\n")}${formatFooter(omittedCount)}`;
 }
 
+function docSpareBytes(budget: number, text: string): number {
+  return budget === 0 ? Infinity : Math.max(0, budget * 4 - Buffer.byteLength(text, "utf8"));
+}
+
 /** Assemble the batch CLI envelope, text sections (`\n---\n`), and exit code
  *  (`0` when at least one symbol resolved, `2` when all failed). */
 export function buildBatchShapeOutcome(params: {
@@ -526,10 +533,26 @@ export function buildBatchShapeOutcome(params: {
     }
   }
 
-  const joinedText =
+  const cappedText =
     byteCeiling !== undefined
       ? enforceDefaultBatchShapeByteCap(items, textSections, workspaceRoot, byteCeiling)
       : textSections.join("\n---\n");
+
+  let joinedText = cappedText;
+  let from = 0;
+  applyShapeDocs(items.map((item) => item.result), docSpareBytes(budget ?? 0, cappedText)).forEach((shape, i) => {
+    const before = items[i].result?.block.trimEnd();
+    if (shape === undefined || before === undefined) {
+      return;
+    }
+    const at = joinedText.indexOf(before, from);
+    if (at >= 0) {
+      const block = shape.block.trimEnd();
+      joinedText = joinedText.slice(0, at) + block + joinedText.slice(at + before.length);
+      from = at + block.length;
+    }
+    items[i] = { ...items[i], result: shape };
+  });
 
   const anyOk = items.some((item) => item.ok);
   const batchResult: BatchShapeResult = { batch: true, results: items };
@@ -1033,6 +1056,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
             budgetSpecified,
             waitReadyMs: opts.waitReadyMs,
             noWait: opts.noWait,
+            ...(opts.docs === true ? { docs: true } : {}),
           },
           opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
         )) as { warming: true } | { items: DaemonBatchItem[] };
@@ -1265,6 +1289,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
           budgetSpecified,
           waitReadyMs: opts.waitReadyMs,
           noWait: opts.noWait,
+          ...(opts.docs === true ? { docs: true } : {}),
           ...(targetFile !== undefined ? { targetFile } : {}),
         },
         opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
@@ -1304,6 +1329,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
         budget: opts.budget,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
+        ...(opts.docs === true ? { docs: true } : {}),
         ...(targetFile !== undefined ? { targetFile } : {}),
       },
       opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
@@ -1342,7 +1368,8 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
         csharpWarningsFor(languageId, root, targetFile),
       );
     }
-    const shape = result as ShapeResult;
+    const bare = result as ShapeResult;
+    const [shape = bare] = applyShapeDocs([bare], docSpareBytes(opts.budget, formatShapeText(bare, workspaceRoot)));
     const text = formatShapeText(shape, workspaceRoot);
     return {
       exitCode: EXIT_OK,

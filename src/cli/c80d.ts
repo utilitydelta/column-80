@@ -1929,6 +1929,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
               ...(targetFile !== undefined ? { targetFile } : {}),
               projectRoot,
               workspaceRoot: shapeWorkspaceRoot,
+              ...(params.docs === true ? { docs: true } : {}),
             },
             onUnopened,
           );
@@ -2112,6 +2113,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   ...(itemTargetFile !== undefined ? { targetFile: itemTargetFile } : {}),
                   projectRoot,
                   workspaceRoot,
+                  ...(params.docs === true ? { docs: true } : {}),
                 },
                 onUnopened,
               );
@@ -2938,6 +2940,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           budget,
           budgetSpecified,
           depthSpecified,
+          ...(params.noDoc === true ? { noDoc: true } : {}),
           ...(match !== undefined ? { match } : {}),
           ...(kinds !== undefined && kinds.length > 0 ? { kinds } : {}),
         }),
@@ -3093,6 +3096,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   exportedOnly,
                   depth,
                   depthSpecified,
+                  ...(params.noDoc === true ? { noDoc: true } : {}),
                   budget: 0,
                   ...(match !== undefined ? { match } : {}),
                   ...(kinds !== undefined && kinds.length > 0 ? { kinds } : {}),

@@ -41,6 +41,8 @@ export interface OutlineOptions {
   budget: number;
   budgetSpecified?: boolean;
   depthSpecified?: boolean;
+  /** `--no-doc`: no doc summaries. */
+  noDoc?: boolean;
   match?: string;
   kind?: string;
   root?: string;
@@ -580,6 +582,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
           depthSpecified: effectiveDepthSpecified,
           ...(matchPattern !== undefined ? { match: matchPattern } : {}),
           ...(kindFilter !== undefined ? { kinds: kindFilter } : {}),
+          ...(opts.noDoc === true ? { noDoc: true } : {}),
           waitReadyMs: opts.waitReadyMs,
           noWait: opts.noWait,
         },
@@ -693,6 +696,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
           ...(opts.depthSpecified !== undefined ? { depthSpecified: opts.depthSpecified } : {}),
           ...(matchPattern !== undefined ? { match: matchPattern } : {}),
           ...(kindFilter !== undefined ? { kinds: kindFilter } : {}),
+          ...(opts.noDoc === true ? { noDoc: true } : {}),
           waitReadyMs: opts.waitReadyMs,
           noWait: opts.noWait,
         },
@@ -886,6 +890,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
         ...(opts.depthSpecified !== undefined ? { depthSpecified: opts.depthSpecified } : {}),
         ...(matchPattern !== undefined ? { match: matchPattern } : {}),
         ...(kindFilter !== undefined ? { kinds: kindFilter } : {}),
+        ...(opts.noDoc === true ? { noDoc: true } : {}),
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
       },

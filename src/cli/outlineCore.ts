@@ -37,6 +37,7 @@ import {
   type OutlineSymbolKind,
 } from "./addressing";
 import { collectLeadingTriviaComments, findAttachedLeadingTriviaStart } from "./bodyCore";
+import { clampDocSummary, sliceUtf16Safe, summarizeDocLines } from "./docSummary";
 import { languageForFile } from "./language";
 import { isIgnoredScanDir } from "./ignoreDirs";
 import { canonicalRoot } from "./paths";
@@ -59,9 +60,12 @@ import {
 
 export type { OutlineSymbolKind };
 
-export type OutlineCompactionStage = "docs-trimmed" | "docs-omitted" | "depth-collapsed";
+export type OutlineCompactionStage = "docs-omitted" | "depth-collapsed";
 
 export interface OutlineCompaction {
+  /** Doc summaries shown / available on the printed symbols (stages that drop docs). */
+  docsShown?: number;
+  docsTotal?: number;
   stage: OutlineCompactionStage;
   budgetTokens: number;
   collapsedChildren?: number;
@@ -115,6 +119,8 @@ export interface OutlineParams {
   /** True when the caller explicitly passed `--depth` (forbids Tier 2
    *  depth-2 child collapsing during default compaction and bounds `--match`/`--kind`). */
   depthSpecified?: boolean;
+  /** `--no-doc`: leave doc summaries out, so they cost no budget. */
+  noDoc?: boolean;
   /** Optional case-insensitive JavaScript regex pattern (`--match <regex>`). */
   match?: string;
   /** Optional canonical symbol kind filter (`--kind <kinds>`). */
@@ -256,8 +262,6 @@ export function filterOutlineSymbols(
   return out;
 }
 
-const MAX_DOC_SUMMARY_CHARS = 240;
-const COMPACTED_DOC_MAX_CHARS = 60;
 const MAX_HEADER_SCAN_LINES = 16;
 
 const OUTLINE_CONTAINER_KINDS = new Set<OutlineSymbolKind>([
@@ -441,29 +445,6 @@ export function extractTsExplicitExports(lines: readonly string[]): Set<string> 
   return exported;
 }
 
-function sliceUtf16Safe(text: string, maxUnits: number): string {
-  let cut = Math.max(0, Math.min(text.length, maxUnits));
-  if (cut > 0 && cut < text.length) {
-    const prev = text.charCodeAt(cut - 1);
-    const next = text.charCodeAt(cut);
-    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
-      cut -= 1;
-    }
-  }
-  return text.slice(0, cut);
-}
-
-function clampDocSummary(raw: string): string | undefined {
-  const cleaned = raw.replace(/\s+/g, " ").trim();
-  if (cleaned.length === 0) {
-    return undefined;
-  }
-  if (cleaned.length <= MAX_DOC_SUMMARY_CHARS) {
-    return cleaned;
-  }
-  return `${sliceUtf16Safe(cleaned, MAX_DOC_SUMMARY_CHARS - 3).trimEnd()}...`;
-}
-
 function findPythonHeaderEndLine(lines: readonly string[], defLine0: number, endLine0: number): number {
   const limit = Math.min(lines.length - 1, endLine0, defLine0 + MAX_HEADER_SCAN_LINES);
   let depth = 0;
@@ -533,22 +514,16 @@ function extractPythonBodyDocstring(lines: readonly string[], defLine0: number, 
     if (closeIdx >= 0) {
       return clampDocSummary(rest.slice(0, closeIdx));
     }
-    const firstSummary = clampDocSummary(rest);
-    if (firstSummary !== undefined) {
-      return firstSummary;
-    }
+    const docLines = [rest];
     for (let j = lineIdx + 1; j <= limit; j++) {
-      const cur = lines[j];
-      const endPos = cur.indexOf(delim);
+      const endPos = lines[j].indexOf(delim);
       if (endPos >= 0) {
-        return clampDocSummary(cur.slice(0, endPos));
+        docLines.push(lines[j].slice(0, endPos));
+        break;
       }
-      const candidate = clampDocSummary(cur);
-      if (candidate !== undefined) {
-        return candidate;
-      }
+      docLines.push(lines[j]);
     }
-    return undefined;
+    return summarizeDocLines(docLines);
   }
   // Single-line string literal docstring (`"Summary."` or `'Summary.'`)
   const singleMatch = /^(?:[rRbBuUfF]{0,2})(["'])((?:\\.|(?!\1).)+)\1\s*(?:#.*)?$/.exec(firstTrimmed);
@@ -558,33 +533,17 @@ function extractPythonBodyDocstring(lines: readonly string[], defLine0: number, 
   return undefined;
 }
 
-/** Extract the first non-tag summary line from the already-delimited interior
- *  lines of a top-level block comment (or the first `@tag` line as fallback). */
+/** Summarise the already-delimited interior lines of a top-level block comment,
+ *  skipping leading `@tag` lines (or using the first one as fallback). */
 function extractBlockDocSummaryFromLines(contentLines: readonly string[]): string | undefined {
-  if (contentLines.length === 0) {
-    return undefined;
-  }
-  const firstCandidate = clampDocSummary(contentLines[0].trim().replace(/^\*+/, ""));
-  if (firstCandidate !== undefined && !firstCandidate.startsWith("@")) {
-    return firstCandidate;
-  }
-  let fallbackTag: string | undefined = firstCandidate;
-  for (let i = 1; i < contentLines.length; i++) {
-    const stripped = contentLines[i].trim().replace(/^\*\s?/, "").trim();
-    if (stripped.length > 0) {
-      if (!stripped.startsWith("@")) {
-        return clampDocSummary(stripped);
-      }
-      if (fallbackTag === undefined) {
-        fallbackTag = clampDocSummary(stripped);
-      }
-    }
-  }
-  return fallbackTag;
+  const stripped = contentLines.map((line, i) => line.trim().replace(i === 0 ? /^\*+/ : /^\*\s?/, "").trim());
+  const proseStart = stripped.findIndex((line) => line.length > 0 && !line.startsWith("@"));
+  return proseStart >= 0
+    ? summarizeDocLines(stripped.slice(proseStart))
+    : clampDocSummary(stripped.find((line) => line.length > 0) ?? "");
 }
 
-/** Extract the first non-empty summary line from contiguous C# `///` XML doc
- *  lines, converting `<see cref="X"/>` / `<seealso>` / `<paramref>` references
+/** Summarise contiguous C# `///` XML doc lines, converting `<see cref="X"/>` / `<seealso>` / `<paramref>` references
  *  to plain names, splitting `<para>` paragraphs, stripping remaining XML tags,
  *  and clamping to 240 chars. */
 export function extractCSharpXmlDocSummary(rawDocLines: readonly string[]): string | undefined {
@@ -617,8 +576,7 @@ export function extractCSharpXmlDocSummary(rawDocLines: readonly string[]): stri
     .replace(/<(?:see|seealso)\b[^>]*\bcref\s*=\s*["'](?:[A-Z]:)?([^"']+)["'][^>]*\/>/gi, "$1")
     .replace(/<(?:see|seealso)\b[^>]*\blangword\s*=\s*["']([^"']+)["'][^>]*\/>/gi, "$1")
     .replace(/<(?:paramref|typeparamref)\b[^>]*\bname\s*=\s*["']([^"']+)["'][^>]*\/?>/gi, "$1")
-    .replace(/<\/?para\b[^>]*>/gi, "\n")
-    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/?(?:para|br|list|item|code|param|typeparam|returns|exception|remarks|example)\b[^>]*>/gi, "\n\n")
     .replace(/<[^>]+>/g, "")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -626,13 +584,7 @@ export function extractCSharpXmlDocSummary(rawDocLines: readonly string[]): stri
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'");
 
-  for (const line of text.split("\n")) {
-    const candidate = clampDocSummary(line);
-    if (candidate !== undefined) {
-      return candidate;
-    }
-  }
-  return undefined;
+  return summarizeDocLines(text.split("\n"));
 }
 
 /** Find the first top-level `=>` expression-body operator in a C# declaration
@@ -684,7 +636,7 @@ export function findCSharpTopLevelArrow(text: string): number {
   return -1;
 }
 
-/** Extract the first non-empty summary line of the attached doc comment for a
+/** Summarise (`summarizeDocLines`) the attached doc comment of a
  *  declaration (including Python triple-quoted body docstrings and Rust/Go/TS/C#
  *  header comments across multi-line attributes/decorators). */
 export function extractAttachedDocSummary(
@@ -706,15 +658,16 @@ export function extractAttachedDocSummary(
     if (triviaStart0 >= defLine0) {
       return undefined;
     }
+    const hashLines: string[] = [];
     for (const comment of collectLeadingTriviaComments(lines, triviaStart0, defLine0, languageId, false)) {
       if (comment.kind === "line") {
         const text = comment.text.replace(/^#+\s*/, "").trim();
-        if (text.length > 0 && !/^(?:type:|noqa\b|pyright:|pylint:|pragma:)/i.test(text)) {
-          return clampDocSummary(text);
+        if (!/^(?:type:|noqa\b|pyright:|pylint:|pragma:)/i.test(text)) {
+          hashLines.push(text);
         }
       }
     }
-    return undefined;
+    return summarizeDocLines(hashLines);
   }
 
   const triviaStart0 = findAttachedLeadingTriviaStart(lines, defLine0, languageId, true);
@@ -724,42 +677,24 @@ export function extractAttachedDocSummary(
 
   const comments = collectLeadingTriviaComments(lines, triviaStart0, defLine0, languageId, true);
 
-  if (languageId === "rust") {
+  if (languageId === "rust" || languageId === "go") {
+    const isRust = languageId === "rust";
+    let run: string[] = [];
     for (const comment of comments) {
       if (comment.kind === "line") {
-        if (/^\/\/\/(?!\/)/.test(comment.text)) {
-          const summary = clampDocSummary(comment.text.slice(3));
-          if (summary !== undefined) {
-            return summary;
-          }
+        if (isRust ? /^\/\/\/(?!\/)/.test(comment.text) : !/^\/\/(?:[a-z0-9]+:[a-z0-9]|nolint\b|line\s|extern\s|export\s|\+build\b)/.test(comment.text)) {
+          // Tab-indented Go comment lines are code samples, not prose.
+          run.push(!isRust && /^\/\/\t/.test(comment.text) ? "" : comment.text.slice(isRust ? 3 : 2));
         }
-      } else if (comment.isJsDoc) {
-        const summary = extractBlockDocSummaryFromLines(comment.lines);
+      } else if (!isRust || comment.isJsDoc) {
+        const summary = summarizeDocLines(run) ?? extractBlockDocSummaryFromLines(comment.lines);
         if (summary !== undefined) {
           return summary;
         }
+        run = [];
       }
     }
-    return undefined;
-  }
-
-  if (languageId === "go") {
-    for (const comment of comments) {
-      if (comment.kind === "line") {
-        if (!/^\/\/(?:go:|line\s|extern\s|\+build\b)/.test(comment.text)) {
-          const summary = clampDocSummary(comment.text.slice(2));
-          if (summary !== undefined) {
-            return summary;
-          }
-        }
-      } else {
-        const summary = extractBlockDocSummaryFromLines(comment.lines);
-        if (summary !== undefined) {
-          return summary;
-        }
-      }
-    }
-    return undefined;
+    return summarizeDocLines(run);
   }
 
   if (isTsLike(languageId)) {
@@ -1432,8 +1367,9 @@ export function renderOutlineSymbolLines(sym: OutlineSymbol, indentLevel = 1): s
     (sym.children === undefined || sym.children.length === 0)
       ? `  (${sym.childCount} ${sym.childCount === 1 ? "member" : "members"})`
       : "";
-  const docSuffix = sym.doc !== undefined ? `  // ${sym.doc}` : "";
-  const out = [`${indent}L${sym.startLine}-L${sym.endLine}  ${sym.signature}${memberSuffix}${docSuffix}`];
+  const out = [
+    `${indent}L${sym.startLine}-L${sym.endLine}  ${sym.signature}${memberSuffix}${outlineDocSuffix(sym.doc)}`,
+  ];
   if (sym.children !== undefined) {
     for (const child of sym.children) {
       out.push(...renderOutlineSymbolLines(child, indentLevel + 1));
@@ -1443,15 +1379,17 @@ export function renderOutlineSymbolLines(sym: OutlineSymbol, indentLevel = 1): s
 }
 
 export function formatOutlineCompactionFooter(compaction: OutlineCompaction): string {
-  const detail =
-    compaction.stage === "docs-trimmed"
-      ? "doc summaries trimmed"
-      : compaction.stage === "docs-omitted"
-        ? "doc summaries omitted"
-        : compaction.collapsedChildren !== undefined && compaction.collapsedChildren > 0
-          ? `${compaction.collapsedChildren} depth-2 ${compaction.collapsedChildren === 1 ? "member" : "members"} collapsed`
-          : "depth-2 members collapsed";
-  return `... (compacted: ${detail} to fit ${compaction.budgetTokens}-token budget; filter with --match <re>, --kind <kinds>, or --exported)`;
+  const { stage, budgetTokens, collapsedChildren = 0, docsShown = 0, docsTotal = 0 } = compaction;
+  const partialDocs = docsShown > 0 && docsShown < docsTotal ? `${docsTotal - docsShown} of ${docsTotal} doc summaries omitted` : "";
+  let detail: string;
+  if (stage === "docs-omitted") {
+    detail = partialDocs || "doc summaries omitted";
+  } else {
+    const members = collapsedChildren === 1 ? "member" : "members";
+    detail = `${collapsedChildren > 0 ? `${collapsedChildren} ` : ""}depth-2 ${members} collapsed`;
+    detail += partialDocs ? `, ${partialDocs}` : "";
+  }
+  return `... (compacted: ${detail} to fit ${budgetTokens}-token budget; filter with --match <re>, --kind <kinds>, or --exported)`;
 }
 
 function formatOutlineOmittedSymbolsFooter(omittedCount: number): string {
@@ -1475,11 +1413,8 @@ function estimateOutlineTokens(size: number): number {
   return size <= 0 ? 0 : Math.ceil(size / 4);
 }
 
-function trimDocToCap(doc: string, maxChars = COMPACTED_DOC_MAX_CHARS): string {
-  if (doc.length <= maxChars) {
-    return doc;
-  }
-  return `${sliceUtf16Safe(doc, Math.max(0, maxChars - 3)).trimEnd()}...`;
+function countOutlineDocs(symbols: readonly OutlineSymbol[]): number {
+  return symbols.reduce((sum, sym) => sum + Number(sym.doc !== undefined) + countOutlineDocs(sym.children ?? []), 0);
 }
 
 function hasAnyOutlineDoc(symbols: readonly OutlineSymbol[]): boolean {
@@ -1508,35 +1443,15 @@ function hasCompactableOutlineContent(
   return false;
 }
 
-function transformOutlineDocs(
-  symbols: readonly OutlineSymbol[],
-  mode: "trim" | "omit",
-): { symbols: OutlineSymbol[]; changed: boolean } {
-  let changed = false;
-  const out = symbols.map((sym) => {
+function withoutOutlineDocs(symbols: readonly OutlineSymbol[]): OutlineSymbol[] {
+  return symbols.map((sym) => {
     const next: OutlineSymbol = { ...sym };
-    if (next.doc !== undefined) {
-      if (mode === "omit") {
-        delete next.doc;
-        changed = true;
-      } else {
-        const trimmed = trimDocToCap(next.doc);
-        if (trimmed !== next.doc) {
-          next.doc = trimmed;
-          changed = true;
-        }
-      }
-    }
-    if (next.children !== undefined) {
-      const childRes = transformOutlineDocs(next.children, mode);
-      next.children = childRes.symbols;
-      if (childRes.changed) {
-        changed = true;
-      }
+    delete next.doc;
+    if (sym.children !== undefined) {
+      next.children = withoutOutlineDocs(sym.children);
     }
     return next;
   });
-  return { symbols: out, changed };
 }
 
 function countOutlineNodes(symbols: readonly OutlineSymbol[]): number {
@@ -1721,9 +1636,107 @@ function tryTrimNextFilteredContainer(
  *  outline's top-level symbol list. Explicit `--budget` preserves strict whole-
  *  symbol truncation with zero mutation on unfiltered outlines (and recursively
  *  trims oversized filtered containers so leading matches survive); default
- *  budget compacts progressively (docs-trimmed -> docs-omitted ->
- *  depth-collapsed -> truncated). */
+ *  budget compacts progressively (docs-omitted -> depth-collapsed ->
+ *  truncated), then spends the spare bytes on whole docs. */
 export function applyOutlineBudget(
+  allTopLevel: readonly OutlineSymbol[],
+  opts: OutlineBudgetOptions,
+): OutlineBudgetOutcome {
+  const sized = sizeOutlineSymbols(allTopLevel, opts);
+  const [filled] = fillOutlineDocs(
+    [{ ...sized, original: allTopLevel }],
+    opts.budget * 4 - renderedOutlineSize(sized.symbols, true),
+  );
+  return { truncated: sized.truncated, omittedCount: sized.omittedCount, ...filled };
+}
+
+export const CALLABLE_KINDS: ReadonlySet<OutlineSymbolKind> = new Set<OutlineSymbolKind>(["function", "method", "constructor"]);
+
+interface DocFillTarget {
+  /** A leading part of `original`, as every compaction tier leaves it. */
+  symbols: readonly OutlineSymbol[];
+  original: readonly OutlineSymbol[];
+  compaction?: OutlineCompaction;
+}
+
+/** Put whole doc summaries back into outlines that dropped them, within
+ *  `spareBytes`: functions before data, exported before private, then source
+ *  order, files taking turns. Picking the right function to call is what a
+ *  reader needs a summary for most.
+ *  Runs only after every skeleton is placed, so docs never cost a symbol. */
+function fillOutlineDocs(
+  targets: readonly DocFillTarget[],
+  spareBytes: number,
+): Array<{ symbols: OutlineSymbol[]; compaction?: OutlineCompaction }> {
+  const candidates: Array<{ sym: OutlineSymbol; doc: string; target: number; order: number }> = [];
+  const totals = targets.map(() => 0);
+  const shown = targets.map(() => 0);
+  const copy = (
+    symbols: readonly OutlineSymbol[],
+    original: readonly OutlineSymbol[],
+    target: number,
+  ): OutlineSymbol[] =>
+    symbols.map((sym, i) => {
+      const next: OutlineSymbol = { ...sym };
+      const doc = original[i].doc;
+      if (doc !== undefined) {
+        candidates.push({ sym: next, doc, target, order: totals[target] });
+        totals[target] += 1;
+      }
+      if (sym.children !== undefined) {
+        next.children = copy(sym.children, original[i].children ?? [], target);
+      }
+      return next;
+    });
+  const out = targets.map((t, target) => {
+    const droppedDocs = t.compaction?.stage === "docs-omitted" || t.compaction?.stage === "depth-collapsed";
+    return {
+      symbols: droppedDocs ? copy(t.symbols, t.original, target) : [...t.symbols],
+      ...(t.compaction !== undefined ? { compaction: t.compaction } : {}),
+    };
+  });
+  candidates.sort(
+    (a, b) =>
+      Number(CALLABLE_KINDS.has(b.sym.kind)) - Number(CALLABLE_KINDS.has(a.sym.kind)) ||
+      Number(b.sym.exported) - Number(a.sym.exported) ||
+      a.order - b.order ||
+      a.target - b.target,
+  );
+  let spare = spareBytes;
+  for (const { sym, doc, target } of candidates) {
+    const cost = Buffer.byteLength(outlineDocSuffix(doc), "utf8");
+    if (cost <= spare) {
+      sym.doc = doc;
+      spare -= cost;
+      shown[target] += 1;
+    }
+  }
+  return out.map((o, i) => {
+    if (o.compaction === undefined || totals[i] === 0) {
+      return o;
+    }
+    return o.compaction.stage === "docs-omitted" && shown[i] === totals[i]
+      ? { symbols: o.symbols }
+      : { ...o, compaction: { ...o.compaction, docsShown: shown[i], docsTotal: totals[i] } };
+  });
+}
+
+function outlineDocSuffix(doc: string | undefined): string {
+  return doc !== undefined ? `  // ${doc}` : "";
+}
+
+/** Most bytes a compaction footer can grow by once it reports partial docs. */
+function partialDocsFooterGrowth(result: OutlineResult): number {
+  const { compaction } = result;
+  if (compaction === undefined) {
+    return 0;
+  }
+  const widest = formatOutlineCompactionFooter({ ...compaction, docsShown: 1, docsTotal: countOutlineNodes(result.symbols) + 1 });
+  return Math.max(0, Buffer.byteLength(widest, "utf8") - Buffer.byteLength(formatOutlineCompactionFooter(compaction), "utf8"));
+}
+
+/** Choose which symbols fit; the tiers that drop docs drop all of them. */
+function sizeOutlineSymbols(
   allTopLevel: readonly OutlineSymbol[],
   opts: OutlineBudgetOptions,
 ): OutlineBudgetOutcome {
@@ -1747,22 +1760,11 @@ export function applyOutlineBudget(
     return { symbols: [...allTopLevel], truncated: false, omittedCount: 0 };
   }
 
-  // Tier 1a: trim doc summaries > 60 chars.
-  const trimmed = transformOutlineDocs(allTopLevel, "trim");
-  if (budget > 0 && trimmed.changed && estimateOutlineTokens(renderedOutlineSize(trimmed.symbols, true)) <= budget) {
+  // Tier 1: set the docs aside; `fillOutlineDocs` puts back what fits.
+  const bare = withoutOutlineDocs(allTopLevel);
+  if (budget > 0 && hasAnyOutlineDoc(allTopLevel) && estimateOutlineTokens(renderedOutlineSize(bare, true)) <= budget) {
     return {
-      symbols: trimmed.symbols,
-      truncated: false,
-      omittedCount: 0,
-      compaction: { stage: "docs-trimmed", budgetTokens: reportBudgetTokens },
-    };
-  }
-
-  // Tier 1b: omit doc summaries completely.
-  const omitted = transformOutlineDocs(allTopLevel, "omit");
-  if (budget > 0 && omitted.changed && estimateOutlineTokens(renderedOutlineSize(omitted.symbols, true)) <= budget) {
-    return {
-      symbols: omitted.symbols,
+      symbols: bare,
       truncated: false,
       omittedCount: 0,
       compaction: { stage: "docs-omitted", budgetTokens: reportBudgetTokens },
@@ -1772,9 +1774,9 @@ export function applyOutlineBudget(
   // Tier 2: collapse depth-2 children only when `--depth` was not explicitly
   // passed and no `--match`/`--kind` filter is active (collapsing a filtered
   // container would hide the exact nested matches the caller searched for).
-  let tier3Input = omitted.symbols;
+  let tier3Input = bare;
   if (!opts.depthSpecified && opts.depth > 1 && opts.filterActive !== true) {
-    const collapsed = collapseOutlineDepth2(omitted.symbols);
+    const collapsed = collapseOutlineDepth2(bare);
     if (collapsed.collapsedChildren > 0) {
       tier3Input = collapsed.symbols;
       if (budget > 0 && estimateOutlineTokens(renderedOutlineSize(collapsed.symbols, true)) <= budget) {
@@ -1825,11 +1827,20 @@ export function applyOutlineBudget(
   };
 }
 
+function zeroMatchLine(match: string | undefined, kinds: readonly OutlineSymbolKind[] | undefined): string | undefined {
+  if (match !== undefined && match.length > 0) {
+    return `  (0 symbols matching /${match}/i)`;
+  }
+  return kinds !== undefined && kinds.length > 0 ? `  (0 symbols matching --kind ${kinds.join(",")})` : undefined;
+}
+
 function renderedOutlineResultBytes(result: OutlineResult, headerText: string): number {
   let bytes = Buffer.byteLength(headerText, "utf8");
   const symBytes = renderedOutlineSize(result.symbols, true);
   if (symBytes > 0) {
     bytes += 1 + symBytes;
+  } else if (!result.truncated && (result.match !== undefined || result.kinds !== undefined)) {
+    bytes += 1 + Buffer.byteLength(zeroMatchLine(result.match, result.kinds) ?? "", "utf8");
   } else if (!result.truncated && result.inactiveCfgHint === true) {
     bytes += 1 + Buffer.byteLength("  (0 active symbols; file contains inactive #[cfg(...)] items)", "utf8");
   }
@@ -1856,20 +1867,27 @@ export function allocateBatchOutlineBudgets(params: {
   totalBatchItems: number;
   extraOverheadBytes?: number;
 }): OutlineResult[] {
-  const { results, headerTexts, budget, budgetSpecified, depth, depthSpecified, totalBatchItems } = params;
-  if (results.length === 0 || !Number.isInteger(budget) || budget <= 0) {
-    return [...results];
+  const { headerTexts, budget, budgetSpecified, depth, depthSpecified, totalBatchItems } = params;
+  if (params.results.length === 0 || !Number.isInteger(budget) || budget <= 0) {
+    return [...params.results];
   }
 
   const sepBytes = Math.max(0, totalBatchItems - 1) * 5; // "\n---\n"
   const baseOverheadBytes = sepBytes + Math.max(0, params.extraOverheadBytes ?? 0);
   const headerBytes = headerTexts.map((h) => Buffer.byteLength(h, "utf8"));
-  const fullFileBytes = results.map((res, i) => renderedOutlineResultBytes(res, headerTexts[i] ?? ""));
-  const totalFullBytes = baseOverheadBytes + fullFileBytes.reduce((a, b) => a + b, 0);
-
-  if (estimateOutlineTokens(totalFullBytes) <= budget) {
-    return [...results];
+  const bytesOf = (files: readonly OutlineResult[]): number[] =>
+    files.map((res, i) => renderedOutlineResultBytes(res, headerTexts[i] ?? ""));
+  const sum = (sizes: readonly number[]): number => sizes.reduce((a, b) => a + b, 0);
+  if (estimateOutlineTokens(baseOverheadBytes + sum(bytesOf(params.results))) <= budget) {
+    return [...params.results];
   }
+
+  // Under a default budget every file's symbols are placed without docs first.
+  const docsOmitted: OutlineCompaction = { stage: "docs-omitted", budgetTokens: budget };
+  const results = budgetSpecified
+    ? params.results
+    : params.results.map((res) => ({ ...res, symbols: withoutOutlineDocs(res.symbols) }));
+  const fullFileBytes = bytesOf(results);
 
   const totalBudgetBytes = budget * 4;
   // Reserve every file's irreducible floor (header + 0-symbol truncation footer,
@@ -1907,7 +1925,7 @@ export function allocateBatchOutlineBudgets(params: {
   }
 
   // Compact remaining oversized files smallest-extra-demand-first so files that
-  // easily fit under docs-trimmed/docs-omitted roll surplus forward to the largest files.
+  // easily fit under docs-omitted roll surplus forward to the largest files.
   const orderedUnsettled = [...unsettled].sort(
     (a, b) => extraDemand[a] - extraDemand[b] || fullFileBytes[a] - fullFileBytes[b] || a - b,
   );
@@ -1925,7 +1943,7 @@ export function allocateBatchOutlineBudgets(params: {
       chosen = full;
     }
 
-    const canCompact = !budgetSpecified && hasCompactableOutlineContent(full.symbols, depth, depthSpecified);
+    const canCompact = !budgetSpecified && hasCompactableOutlineContent(params.results[fileIdx].symbols, depth, depthSpecified);
     const compactReserve = canCompact
       ? Buffer.byteLength(
           formatOutlineCompactionFooter({
@@ -1944,7 +1962,7 @@ export function allocateBatchOutlineBudgets(params: {
     if (chosen === undefined) {
       const symBudgetNoTrunc = Math.floor(Math.max(0, shareBytes - hdrBytes - 1 - compactReserve) / 4);
       if (symBudgetNoTrunc > 0) {
-        const attempt = applyOutlineBudget(full.symbols, {
+        const attempt = sizeOutlineSymbols(full.symbols, {
           budget: symBudgetNoTrunc,
           budgetSpecified,
           depth,
@@ -1975,7 +1993,7 @@ export function allocateBatchOutlineBudgets(params: {
       const symBudgetWithTrunc = Math.floor(
         Math.max(0, shareBytes - hdrBytes - 1 - compactReserve - truncReserve) / 4,
       );
-      const attempt = applyOutlineBudget(full.symbols, {
+      const attempt = sizeOutlineSymbols(full.symbols, {
         budget: symBudgetWithTrunc,
         budgetSpecified,
         depth,
@@ -2001,7 +2019,7 @@ export function allocateBatchOutlineBudgets(params: {
       if (compactReserve > 0 && attempt.compaction === undefined) {
         const symBudgetNoCompact = Math.floor(Math.max(0, shareBytes - hdrBytes - 1 - truncReserve) / 4);
         if (symBudgetNoCompact > symBudgetWithTrunc) {
-          const attempt2 = applyOutlineBudget(full.symbols, {
+          const attempt2 = sizeOutlineSymbols(full.symbols, {
             budget: symBudgetNoCompact,
             budgetSpecified,
             depth,
@@ -2035,7 +2053,29 @@ export function allocateBatchOutlineBudgets(params: {
     remainingFloorBytes -= minFileBytes[fileIdx];
   }
 
-  return output;
+  if (budgetSpecified) {
+    return output;
+  }
+  // Symbols come first, then the notice that docs were left out, then docs.
+  let spareBytes = totalBudgetBytes - baseOverheadBytes - sum(bytesOf(output));
+  const placed = output.map((res, i) => {
+    if (res.compaction !== undefined || !hasAnyOutlineDoc(params.results[i].symbols.slice(0, res.symbols.length))) {
+      return res;
+    }
+    const noticed: OutlineResult = { ...res, compaction: docsOmitted };
+    const cost = 1 + Buffer.byteLength(formatOutlineCompactionFooter(docsOmitted), "utf8");
+    if (cost > spareBytes) {
+      return res;
+    }
+    spareBytes -= cost;
+    return noticed;
+  });
+  spareBytes -= sum(placed.map(partialDocsFooterGrowth));
+  const filled = fillOutlineDocs(
+    placed.map((res, i) => ({ ...res, original: params.results[i].symbols })),
+    spareBytes,
+  );
+  return output.map((res, i) => ({ ...res, ...filled[i] }));
 }
 
 function buildOutlineLineStarts(lines: readonly string[]): number[] {
@@ -3586,6 +3626,9 @@ export async function outlineWithExtractor(
   if (hasFilter) {
     allTopLevel = filterOutlineSymbols(allTopLevel, compiledMatch, kindSet);
   }
+  if (params.noDoc === true) {
+    allTopLevel = withoutOutlineDocs(allTopLevel);
+  }
 
   const budget = Number.isInteger(params.budget) && params.budget > 0 ? params.budget : 0;
   // Preserve explicit-budget contract for direct callers that omit `budgetSpecified`
@@ -4240,10 +4283,9 @@ export function formatOutlineResultText(
   const matchPat = opts?.match ?? result.match;
   const kindList = opts?.kinds ?? result.kinds;
   if (result.symbols.length === 0 && !result.truncated) {
-    if (matchPat !== undefined && matchPat.length > 0) {
-      lines.push(`  (0 symbols matching /${matchPat}/i)`);
-    } else if (kindList !== undefined && kindList.length > 0) {
-      lines.push(`  (0 symbols matching --kind ${kindList.join(",")})`);
+    const zeroMatch = zeroMatchLine(matchPat, kindList);
+    if (zeroMatch !== undefined) {
+      lines.push(zeroMatch);
     } else if (result.inactiveCfgHint === true) {
       lines.push("  (0 active symbols; file contains inactive #[cfg(...)] items)");
     } else if (opts?.implicitExportedDefault === true) {
@@ -4324,15 +4366,12 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
     implicitExportedDefault === true
       ? "(directory default: --exported --depth 1; pass --all to include private/test items)"
       : "";
-  const formatItemFull = (item: T, stripDocs: boolean): string => {
+  const formatItemFull = (item: T): string => {
     if (!item.ok || item.result === undefined) {
       const err = item.error ?? { code: "internal", message: "outline failed" };
       return `${item.file}: ${err.code}: ${err.message}`;
     }
-    const res = stripDocs
-      ? { ...item.result, symbols: transformOutlineDocs(item.result.symbols, "omit").symbols }
-      : item.result;
-    return formatOutlineResultText(res, canonWs, { match, kinds, implicitExportedDefault });
+    return formatOutlineResultText(item.result, canonWs, { match, kinds, implicitExportedDefault });
   };
 
   // In filtered directory mode, skip zero-match files in text rendering so
@@ -4369,7 +4408,7 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
 
   // Unlimited (`--budget 0`): full standard sections.
   if (!Number.isInteger(budget) || budget <= 0) {
-    const full = renderItems.map((it) => formatItemFull(it, false)).join("\n---\n");
+    const full = renderItems.map(formatItemFull).join("\n---\n");
     return {
       items: [...items],
       text: attachFooters(full, [zeroMatchNote, defaultNotice, capFooter]),
@@ -4382,7 +4421,7 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
 
   // Tier 0: full standard sections fit untouched.
   const fullText = attachFooters(
-    renderItems.map((it) => formatItemFull(it, false)).join("\n---\n"),
+    renderItems.map(formatItemFull).join("\n---\n"),
     [zeroMatchNote, defaultNotice, capFooter],
   );
   if (Buffer.byteLength(fullText, "utf8") <= maxBytes) {
@@ -4396,24 +4435,44 @@ export function budgetDirectoryOutlineResults<T extends DirectoryOutlineBudgetIt
 
   // Tier 1: omit docs only (still full line-numbered signatures) if default budget.
   if (!budgetSpecified) {
-    const noDocsSections = renderItems.map((it) => formatItemFull(it, true)).join("\n---\n");
-    const docsFooter = `... (compacted: doc summaries omitted to fit ${budget}-token budget; filter with --match <re> or --exported)`;
-    const noDocsText = attachFooters(noDocsSections, [zeroMatchNote, defaultNotice, docsFooter, capFooter]);
-    if (Buffer.byteLength(noDocsText, "utf8") <= maxBytes) {
+    const compaction: OutlineCompaction = { stage: "docs-omitted", budgetTokens: budget };
+    const bare = renderItems.map((it) =>
+      it.result === undefined
+        ? it
+        : { ...it, result: { ...it.result, symbols: withoutOutlineDocs(it.result.symbols) } },
+    );
+    const assemble = (rendered: readonly T[], docsShown: number, docsTotal: number): string => {
+      const what = docsShown > 0 ? `${docsTotal - docsShown} of ${docsTotal} doc summaries` : "doc summaries";
+      return attachFooters(rendered.map(formatItemFull).join("\n---\n"), [
+        zeroMatchNote,
+        defaultNotice,
+        `... (compacted: ${what} omitted to fit ${budget}-token budget; filter with --match <re> or --exported)`,
+        capFooter,
+      ]);
+    };
+    const docsTotal = renderItems.reduce((sum, it) => sum + countOutlineDocs(it.result?.symbols ?? []), 0);
+    if (Buffer.byteLength(assemble(bare, 0, docsTotal), "utf8") <= maxBytes) {
+      const filled = fillOutlineDocs(
+        bare.map((it, i) => ({
+          symbols: it.result?.symbols ?? [],
+          original: renderItems[i].result?.symbols ?? [],
+          compaction,
+        })),
+        maxBytes - Buffer.byteLength(assemble(bare, 1, docsTotal), "utf8"),
+      );
+      const shown = bare.map((it, i) =>
+        it.result === undefined ? it : { ...it, result: { ...it.result, symbols: filled[i].symbols } },
+      );
+      const docsShown = filled.reduce((sum, f) => sum + countOutlineDocs(f.symbols), 0);
+      const byItem = new Map(renderItems.map((it, i) => [it, i]));
       return {
-        items: items.map((it) =>
-          it.ok && it.result !== undefined
-            ? {
-                ...it,
-                result: {
-                  ...it.result,
-                  symbols: transformOutlineDocs(it.result.symbols, "omit").symbols,
-                  compaction: { stage: "docs-omitted", budgetTokens: budget },
-                },
-              }
-            : it,
-        ),
-        text: noDocsText,
+        items: items.map((it) => {
+          const i = byItem.get(it);
+          return it.result === undefined
+            ? it
+            : { ...it, result: { ...it.result, ...(i !== undefined ? filled[i] : {}) } };
+        }),
+        text: assemble(shown, docsShown, docsTotal),
         compacted: false,
         omittedFiles: capOmittedFiles,
       };

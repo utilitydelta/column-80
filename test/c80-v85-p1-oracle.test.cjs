@@ -2,7 +2,7 @@
 
 // Blind Oracle contract tests for session-v85 Phase 1:
 //   1. `c80 outline` shell-safe default sizing (2000 tokens), progressive
-//      compaction tiers (0 -> docs-trimmed -> docs-omitted -> depth-collapsed ->
+//      compaction tiers (0 -> docs-omitted -> depth-collapsed ->
 //      truncated), explicit flag preservation (`--depth`, `--budget`, `--budget 0`),
 //      and multi-file batch shared budget (< 10,240 bytes).
 //   2. Rust `#[cfg(...)]` multi-arm `c80 body` (`BodyVariant[]`, non-contiguous
@@ -472,7 +472,7 @@ test("Section 1.1: outline default constants are shell-safe (DEFAULT_OUTLINE_BUD
   );
 });
 
-test("Section 1.2: outlineWithExtractor progressive compaction follows exact tier order (0 -> docs-trimmed -> docs-omitted -> depth-collapsed -> truncated) and handles 0-symbol overflow cleanly", async (t) => {
+test("Section 1.2: outlineWithExtractor progressive compaction follows exact tier order (0 -> docs-omitted -> depth-collapsed -> truncated) and handles 0-symbol overflow cleanly", async (t) => {
   const longDoc190 =
     "Validates incoming transaction payloads, verifies monotonic sequence numbers, applies replay protection windows, and computes deterministic routing keys across all active shard replicas.";
   assert.ok(longDoc190.length > 160 && longDoc190.length <= 240, "rig sanity: longDoc190 in (160, 240]");
@@ -509,7 +509,7 @@ test("Section 1.2: outlineWithExtractor progressive compaction follows exact tie
     assert.ok(!text.includes("more symbols omitted by --budget"), `Tier 0 text must have no budget footer:\n${text}`);
   });
 
-  await t.test("Tier 1a (docs-trimmed): trims docs > 60 chars with '...', preserves short docs, truncated === false", async () => {
+  await t.test("Tier 1a (docs nearly fit): keeps whole docs only, never cuts one mid-sentence, truncated === false", async () => {
     // 36 fns * ~260 chars full (~2340 tok > 2000) -> trimmed ~120 chars (~1080 tok < 2000)
     const fx = buildSyntheticTsOutlineFixture({
       tag: "tier1a",
@@ -542,17 +542,13 @@ test("Section 1.2: outlineWithExtractor progressive compaction follows exact tie
     });
     assert.strictEqual(out.status, "ok");
     const r = out.result;
-    assert.deepStrictEqual(r.compaction, { stage: "docs-trimmed", budgetTokens: 2000 });
+    const docsShown = r.symbols.filter((sym) => sym.doc !== undefined).length;
+    assert.deepStrictEqual(r.compaction, { stage: "docs-omitted", budgetTokens: 2000, docsShown, docsTotal: 36 });
     assert.strictEqual(r.truncated, false);
     assert.strictEqual(r.omittedCount, 0);
     assert.strictEqual(r.symbols.length, 36);
-    assert.strictEqual(r.symbols[0].doc, "Short doc summary.", "short doc <= 60 chars must stay intact");
-    for (let i = 1; i < r.symbols.length; i += 1) {
-      const doc = r.symbols[i].doc;
-      assert.strictEqual(typeof doc, "string", `symbol[${i}] must retain trimmed doc`);
-      assert.ok(doc.length <= 60, `symbol[${i}] trimmed doc must be <= 60 chars, got ${doc.length}: ${doc}`);
-      assert.ok(doc.endsWith("..."), `symbol[${i}] trimmed doc must end with '...', got ${JSON.stringify(doc)}`);
-    }
+    assert.ok(docsShown > 18, `most docs still fit whole, got ${docsShown}`);
+    assert.ok(r.symbols.every((sym, k) => sym.doc === undefined || sym.doc === (k === 0 ? "Short doc summary." : longDoc190)));
 
     const text = mod.formatOutlineText(r, fx.dir);
     assert.ok(Buffer.byteLength(text, "utf8") < SHELL_CAP_BYTES, `Tier 1a text must be < 10,240 bytes`);
@@ -560,7 +556,7 @@ test("Section 1.2: outlineWithExtractor progressive compaction follows exact tie
     assert.ok(!text.includes("more symbols omitted by --budget"), "Tier 1a must not emit truncation footer");
   });
 
-  await t.test("Tier 1b (docs-omitted): drops docs completely when trimmed docs still exceed 2000 tokens, truncated === false", async () => {
+  await t.test("Tier 1b (docs-omitted): keeps only the whole docs that fit when trimmed docs still exceed 2000 tokens, truncated === false", async () => {
     // 72 fns: Tier 1a ~72*154=11088 chars (~2772 tok > 2000), Tier 1b ~72*90=6480 chars (~1620 tok << 2000)
     const fx = buildSyntheticTsOutlineFixture({
       tag: "tier1b",
@@ -578,12 +574,13 @@ test("Section 1.2: outlineWithExtractor progressive compaction follows exact tie
     });
     assert.strictEqual(out.status, "ok");
     const r = out.result;
-    assert.deepStrictEqual(r.compaction, { stage: "docs-omitted", budgetTokens: 2000 });
+    const docsShown = r.symbols.filter((s) => s.doc !== undefined).length;
+    assert.deepStrictEqual(r.compaction, { stage: "docs-omitted", budgetTokens: 2000, docsShown, docsTotal: 72 });
     assert.strictEqual(r.truncated, false);
     assert.strictEqual(r.omittedCount, 0);
     assert.strictEqual(r.symbols.length, 72);
     for (const [idx, s] of r.symbols.entries()) {
-      assert.strictEqual(s.doc, undefined, `Tier 1b symbol[${idx}] must omit doc, got ${JSON.stringify(s.doc)}`);
+      assert.ok(s.doc === undefined || s.doc === longDoc190, `Tier 1b symbol[${idx}] doc is whole or absent, got ${JSON.stringify(s.doc)}`);
     }
 
     const text = mod.formatOutlineText(r, fx.dir);
@@ -618,6 +615,8 @@ test("Section 1.2: outlineWithExtractor progressive compaction follows exact tie
       stage: "depth-collapsed",
       budgetTokens: 2000,
       collapsedChildren: 225,
+      docsShown: 16,
+      docsTotal: 16,
     });
     assert.strictEqual(r.truncated, false);
     assert.strictEqual(r.omittedCount, 0);
@@ -625,14 +624,14 @@ test("Section 1.2: outlineWithExtractor progressive compaction follows exact tie
 
     // Leaf top-level function: no childCount, no doc.
     assert.strictEqual(r.symbols[0].kind, "function");
-    assert.strictEqual(r.symbols[0].doc, undefined);
+    assert.strictEqual(r.symbols[0].doc, longDoc190);
     assert.strictEqual(r.symbols[0].childCount, undefined);
 
-    // Collapsed classes: children collapsed, childCount === 15, doc omitted.
+    // Collapsed classes: children collapsed, childCount === 15, doc kept (it fits).
     for (let i = 1; i < r.symbols.length; i += 1) {
       const cls = r.symbols[i];
       assert.strictEqual(cls.kind, "class");
-      assert.strictEqual(cls.doc, undefined, `Tier 2 class[${i}] must omit doc`);
+      assert.strictEqual(cls.doc, longDoc190, `Tier 2 class[${i}] doc fits once members collapse`);
       assert.ok(!cls.children || cls.children.length === 0, `Tier 2 class[${i}] must collapse depth-2 children`);
       assert.strictEqual(cls.childCount, 15, `Tier 2 class[${i}] must carry childCount === 15`);
     }

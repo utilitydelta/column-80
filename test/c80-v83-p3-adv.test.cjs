@@ -375,8 +375,9 @@ test("P3-F2a: c80 outline on column-80 TypeScript emits source order and --budge
       }
     }
 
-    // DEFAULT_SHAPE_BUDGET@L34 (22 tok) + ShapeResult@L36 with 10 fields (107 tok) = 129 tok.
-    const tight = runC80(["outline", "src/cli/shapeCore.ts", "--exported", "--budget", "140", "--json"], {
+    // DEFAULT_SHAPE_BUDGET@L34 (22 tok) + ShapeResult@L36 with 10 fields (107 tok) = 129 tok,
+    // plus the rest of any doc sentence that runs past its first line.
+    const tight = runC80(["outline", "src/cli/shapeCore.ts", "--exported", "--budget", "200", "--json"], {
       cwd: REPO_ROOT,
       runtimeDir: rt,
     });
