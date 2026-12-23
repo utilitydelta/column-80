@@ -56,7 +56,7 @@ export interface ShapeResult {
   dropped: string[];
   droppedBy: Array<{ name: string; cause: string }>;
   macroGenerated?: string[];
-  /** `--docs` only, daemon to CLI: written into `block`/`defs` and removed there. */
+  /** Daemon to CLI: written into `block`/`defs` and removed there. */
   defDocs?: ShapeDefDocs[];
 }
 
@@ -98,7 +98,7 @@ export interface ShapeParams {
   batchSlot?: boolean;
   /** Optional workspace root used to display relative file paths in budget footers. */
   workspaceRoot?: string;
-  /** `--docs`: also collect doc summaries for the printed definitions. */
+  /** Also collect doc summaries for the printed definitions. */
   docs?: boolean;
 }
 

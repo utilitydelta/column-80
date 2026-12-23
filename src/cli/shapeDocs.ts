@@ -1,5 +1,5 @@
 /**
- * Doc summaries for `c80 shape --docs`, collected beside the extractor.
+ * Doc summaries for `c80 shape`, collected beside the extractor.
  * `commands/shapeDocs.ts` writes them into the finished output.
  */
 import * as fs from "fs";

@@ -34,8 +34,8 @@ export interface ShapeOptions {
   /** True when `--budget` was explicitly passed on the CLI; omitted/false on
    *  multi-type batches applies the shell-safe `DEFAULT_SHAPE_BATCH_BUDGET`. */
   budgetSpecified?: boolean;
-  /** `--docs`: add doc summaries where the budget leaves room. */
-  docs?: boolean;
+  /** `--no-doc`: no doc summaries. By default they fill the budget left over. */
+  noDoc?: boolean;
   /** How long to wait for cold indexing; 0 means `--no-wait`. */
   waitReadyMs: number;
   noWait: boolean;
@@ -1056,7 +1056,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
             budgetSpecified,
             waitReadyMs: opts.waitReadyMs,
             noWait: opts.noWait,
-            ...(opts.docs === true ? { docs: true } : {}),
+            ...(opts.noDoc === true ? {} : { docs: true }),
           },
           opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
         )) as { warming: true } | { items: DaemonBatchItem[] };
@@ -1289,7 +1289,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
           budgetSpecified,
           waitReadyMs: opts.waitReadyMs,
           noWait: opts.noWait,
-          ...(opts.docs === true ? { docs: true } : {}),
+          ...(opts.noDoc === true ? {} : { docs: true }),
           ...(targetFile !== undefined ? { targetFile } : {}),
         },
         opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),
@@ -1329,7 +1329,7 @@ export async function runShape(opts: ShapeOptions): Promise<ShapeOutcome> {
         budget: opts.budget,
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
-        ...(opts.docs === true ? { docs: true } : {}),
+        ...(opts.noDoc === true ? {} : { docs: true }),
         ...(targetFile !== undefined ? { targetFile } : {}),
       },
       opts.noWait ? 30_000 : Math.max(120_000, opts.waitReadyMs + 30_000),

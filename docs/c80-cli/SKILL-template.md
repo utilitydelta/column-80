@@ -48,9 +48,9 @@ Returns `body`, optional `imports` (`--with-imports`), deduplicated mined `shape
 
 ### `c80 shape` — Bounded Cross-File Type Shapes
 ```bash
-c80 shape <TypeName|file::Type...> [--file <path|dir>|--lang <id>] [--docs] [--budget <tokens>] [--root <dir>] [--actor <id>] [--json]
+c80 shape <TypeName|file::Type...> [--file <path|dir>|--lang <id>] [--no-doc] [--budget <tokens>] [--root <dir>] [--actor <id>] [--json]
 ```
-Returns `definedIn:definedLine`, fields/methods, transitive nested types (deduplicated across batches), and `import`/`using` lines. `--docs` adds a doc summary to each method, type and field where the budget has room: use it to pick the right method to call. Supports inline `<file>::<Type>`, `--file <dir>` scoping, Go `pkg.Type` and `const` enum variants, TS literal unions, Rust `#[derive(...)]`/visibility/cross-module inherent `impl`s, and C# enum/`partial` types (skipping BCL metadata).
+Returns `definedIn:definedLine`, fields/methods, transitive nested types (deduplicated across batches), and `import`/`using` lines. Doc summaries sit beside each method, type and field where the budget has room: use them to pick the right method to call. `--no-doc` leaves them out. Supports inline `<file>::<Type>`, `--file <dir>` scoping, Go `pkg.Type` and `const` enum variants, TS literal unions, Rust `#[derive(...)]`/visibility/cross-module inherent `impl`s, and C# enum/`partial` types (skipping BCL metadata).
 
 ### `c80 callers` — Call Hierarchy, Usages & Reach
 ```bash

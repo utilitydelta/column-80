@@ -1,5 +1,5 @@
 /**
- * One-line doc-comment summaries for `c80 outline` and `c80 shape --docs`:
+ * One-line doc-comment summaries for `c80 outline` and `c80 shape`:
  * whole sentences from the first paragraph, never a mid-sentence line break.
  */
 

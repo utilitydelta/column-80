@@ -1,5 +1,5 @@
 /**
- * Writes `c80 shape --docs` summaries into finished shapes. Running after every
+ * Writes `c80 shape` doc summaries into finished shapes. Running after every
  * cap, on the bytes they left over, is what keeps docs from costing a field.
  */
 import { leadingMemberIdent, type ShapeResult } from "../shapeCore";

@@ -3,7 +3,7 @@
 // Blind oracle for the comment-intent contract:
 //   P1  extractAttachedDocSummary: which words of a doc comment are the summary.
 //   P2  applyOutlineBudget and `c80 outline`: docs fill the bytes the skeleton leaves.
-//   P3  `c80 shape <Type...> --docs`.
+//   P3  `c80 shape <Type...>`.
 // Written from the contract only. Test titles name the clause they check.
 //
 // "rig:" in a failure message means a fixture did not reach the state the test
@@ -1227,10 +1227,14 @@ function assertOnlyCommentsAdded(docs, plain, ctx) {
   assert.deepStrictEqual(docs.dropped, plain.dropped, `${ctx}: dropped`);
 }
 
-test("P3 c80 shape --docs on TypeScript", async (t) => {
+test("P3 c80 shape docs on TypeScript", async (t) => {
   const sb = createSandbox({ "src/models.ts": SHAPE_SOURCE });
-  const shape = (types, ...flags) => sb.json("shape", ...types, "--lang", "typescript", ...flags);
-  const shapeText = (types, ...flags) => sb.text("shape", ...types, "--lang", "typescript", ...flags);
+  // Docs are the default; a call that does not ask for WITH_DOCS is the --no-doc control.
+  const WITH_DOCS = Symbol("docs");
+  const cliFlags = (flags) =>
+    flags.includes(WITH_DOCS) ? flags.filter((flag) => flag !== WITH_DOCS) : [...flags, "--no-doc"];
+  const shape = (types, ...flags) => sb.json("shape", ...types, "--lang", "typescript", ...cliFlags(flags));
+  const shapeText = (types, ...flags) => sb.text("shape", ...types, "--lang", "typescript", ...cliFlags(flags));
   try {
     await t.test("P3.1 without the flag no doc text is printed", async () => {
       const text = await shapeText(["Order"]);
@@ -1244,7 +1248,7 @@ test("P3 c80 shape --docs on TypeScript", async (t) => {
 
     await t.test("P3.2 type doc above the definition, field docs at line ends", async () => {
       const plain = await shape(["Order"]);
-      const docs = await shape(["Order"], "--docs");
+      const docs = await shape(["Order"], WITH_DOCS);
       for (const [type, summary] of [
         ["Order", "A customer order."],
         ["Customer", "The paying party."],
@@ -1272,7 +1276,7 @@ test("P3 c80 shape --docs on TypeScript", async (t) => {
 
     await t.test("P3.2 enum variants", async () => {
       const before = defOf(await shape(["OrderState"]), "OrderState");
-      const after = defOf(await shape(["OrderState"], "--docs"), "OrderState");
+      const after = defOf(await shape(["OrderState"], WITH_DOCS), "OrderState");
       assert.strictEqual(after.split("\n")[0], "// Where an order stands.");
       assert.strictEqual(lineWith(after, "Open"), `${lineWith(before, "Open")}  // Not paid yet.`);
       assert.strictEqual(lineWith(after, "Closed"), lineWith(before, "Closed"));
@@ -1280,13 +1284,13 @@ test("P3 c80 shape --docs on TypeScript", async (t) => {
 
     await t.test("P3.2 a one-line type gets its own doc and no field docs", async () => {
       const before = defOf(await shape(["OneLine"]), "OneLine");
-      const after = defOf(await shape(["OneLine"], "--docs"), "OneLine");
+      const after = defOf(await shape(["OneLine"], WITH_DOCS), "OneLine");
       assert.ok(before.includes("right_side"), `rig: fields must print\n${before}`);
       assert.strictEqual(after, `// Pair of sides.\n${before}`);
     });
 
     await t.test("P3.2 an undocumented type prints exactly as without the flag", async () => {
-      assert.strictEqual(await shapeText(["Bare"], "--docs"), await shapeText(["Bare"]));
+      assert.strictEqual(await shapeText(["Bare"], WITH_DOCS), await shapeText(["Bare"]));
     });
 
     await t.test("P3.3 at any budget docs only use what is left", async () => {
@@ -1295,7 +1299,7 @@ test("P3 c80 shape --docs on TypeScript", async (t) => {
           const flags = ["--budget", String(budget)];
           const ctx = `${type} --budget ${budget}`;
           const plain = await shape([type], ...flags);
-          const docs = await shape([type], ...flags, "--docs");
+          const docs = await shape([type], ...flags, WITH_DOCS);
           assertOnlyCommentsAdded(docs, plain, ctx);
           if (budget > 0 && docs.block !== plain.block) {
             assert.ok(bytes(docs.block) <= budget * 4, `${ctx}: ${bytes(docs.block)} bytes`);
@@ -1313,7 +1317,7 @@ test("P3 c80 shape --docs on TypeScript", async (t) => {
       const seen = new Set();
       for (let k = 0; k <= order.length; k += 1) {
         const budget = Math.floor((bytes(plain.block) + k * cost + cost / 2) / 4);
-        const docs = await shape(["EvenRoot"], "--budget", String(budget), "--docs");
+        const docs = await shape(["EvenRoot"], "--budget", String(budget), WITH_DOCS);
         const shown = order.filter((d) => docs.block.includes(d));
         assert.deepStrictEqual(shown, order.slice(0, shown.length), `--budget ${budget}: docs out of order`);
         seen.add(shown.length);
@@ -1327,17 +1331,17 @@ test("P3 c80 shape --docs on TypeScript", async (t) => {
     await t.test("P3.4 a doc that does not fit is skipped", async () => {
       const plain = await shape(["SkipRoot"], "--budget", "0");
       const budget = Math.ceil((bytes(plain.block) + 120) / 4);
-      const docs = await shape(["SkipRoot"], "--budget", String(budget), "--docs");
+      const docs = await shape(["SkipRoot"], "--budget", String(budget), WITH_DOCS);
       assert.ok(!docs.block.includes("Long x"), "a 230-byte doc cannot fit in about 120 bytes");
       assert.ok(docs.block.includes("Short one."), `the first field doc must be tried:\n${docs.block}`);
-      const roomy = await shape(["SkipRoot"], "--budget", "0", "--docs");
+      const roomy = await shape(["SkipRoot"], "--budget", "0", WITH_DOCS);
       assert.ok(roomy.block.includes(SKIP_LONG_DOC), "with room the long doc shows whole");
     });
 
     await t.test("P3.5 one type: JSON defs, JSON block and text all carry the docs", async () => {
       const plain = await shape(["Order"]);
-      const docs = await shape(["Order"], "--docs");
-      const text = await shapeText(["Order"], "--docs");
+      const docs = await shape(["Order"], WITH_DOCS);
+      const text = await shapeText(["Order"], WITH_DOCS);
       assertOnlyCommentsAdded(docs, plain, "Order");
       assert.strictEqual(stripComments(text), await shapeText(["Order"]));
       for (const summary of ["// A customer order.", "  // Stable order key.", "// The paying party."]) {
@@ -1350,8 +1354,8 @@ test("P3 c80 shape --docs on TypeScript", async (t) => {
     await t.test("P3.5 a batch: every item carries its docs", async () => {
       const types = ["Customer", "OrderState", "Bare"];
       const plain = await shape(types);
-      const docs = await shape(types, "--docs");
-      const text = await shapeText(types, "--docs");
+      const docs = await shape(types, WITH_DOCS);
+      const text = await shapeText(types, WITH_DOCS);
       assert.strictEqual(docs.results.length, types.length);
       docs.results.forEach((item, i) => {
         assertOnlyCommentsAdded(item.result, plain.results[i].result, types[i]);
@@ -1368,8 +1372,8 @@ test("P3 c80 shape --docs on TypeScript", async (t) => {
       }
     });
 
-    await t.test("P3.6 c80 --help lists --docs", async () => {
-      assert.match(await sb.text("--help"), /--docs\b/);
+    await t.test("P3.6 c80 --help lists shape --no-doc", async () => {
+      assert.match(await sb.text("--help"), /shape .*\[--no-doc\]/);
     });
   } finally {
     await sb.cleanup();

@@ -1,5 +1,5 @@
 "use strict";
-// Whole-sentence doc summaries, docs filling leftover outline budget, `shape --docs`.
+// Whole-sentence doc summaries, docs filling leftover outline budget, `shape` docs.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { bundleCore } = require("./.blind-util.cjs");

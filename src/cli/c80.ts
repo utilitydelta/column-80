@@ -87,7 +87,7 @@ const USAGE = `c80 <command> [options]
 Commands:
   find <query...> [--lang <id>] [--kind <kinds>] [--file <path|substr>] [--max-results <n>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   verify <file...> [--remediate] [--root <dir>] [--actor <id>] [--json] [--wait-ready <ms>] [--no-wait]
-  shape <TypeName|file::Type...> [--file <path|dir>|--lang <id>] [--docs] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
+  shape <TypeName|file::Type...> [--file <path|dir>|--lang <id>] [--no-doc] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   callers <target...> [--lang <id>] [--no-tests] [--usages] [--context <n>] [--reach] [--max-callers <n>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   refs <target...> [--lang <id>] [--no-tests] [--no-def] [--context <n>] [--max-refs <n>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   outline <file|dir...> [--exported|--all] [--no-doc] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
@@ -839,7 +839,7 @@ async function main(): Promise<void> {
 
   if (command === "shape") {
     const typeNames: string[] = [];
-    let docs = false;
+    let noDoc = false;
     let file: string | undefined;
     let lang: string | undefined;
     let root: string | undefined;
@@ -862,8 +862,8 @@ async function main(): Promise<void> {
         noWait = true;
         continue;
       }
-      if (arg === "--docs") {
-        docs = true;
+      if (arg === "--no-doc") {
+        noDoc = true;
         continue;
       }
       const opt = parseValueOption(rest, i, ["--file", "--lang", "--budget", "--wait-ready", "--root", "--actor"]);
@@ -934,7 +934,7 @@ async function main(): Promise<void> {
     const outcome = await runShape({
       typeName: typeNames[0],
       typeNames,
-      ...(docs ? { docs: true } : {}),
+      ...(noDoc ? { noDoc: true } : {}),
       ...(file !== undefined ? { file } : {}),
       ...(lang !== undefined ? { lang } : {}),
       ...(root !== undefined ? { root } : {}),
