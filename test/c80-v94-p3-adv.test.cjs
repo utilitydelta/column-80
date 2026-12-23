@@ -26,7 +26,7 @@ const execFileAsync = promisify(execFile);
 
 const REPO_ROOT = path.resolve(__dirname, "..");
 const CLI_DIST = path.join(REPO_ROOT, "dist", "c80.cjs");
-const TGZ_PATH = path.join(REPO_ROOT, "dist", "c80-pkg", "utilitydelta-c80-0.8.0.tgz");
+const TGZ_PATH = path.join(REPO_ROOT, "dist", "c80-pkg", "utilitydelta-c80-0.9.0.tgz");
 
 function loadTsModule(relEntry) {
   const bundle = esbuild.buildSync({
@@ -503,7 +503,7 @@ test("Control 3 [Phase 3 Release Integrity]: tarball 7 entries, SHA-256 dist par
         { cwd: REPO_ROOT, encoding: "utf8" },
       );
       assert.strictEqual(stageRes.status, 0, `stage-cli-pkg.mjs failed: ${stageRes.stdout}\n${stageRes.stderr}`);
-      tgzPath = path.join(stageOut, "utilitydelta-c80-0.8.0.tgz");
+      tgzPath = path.join(stageOut, "utilitydelta-c80-0.9.0.tgz");
     }
     assert.ok(fs.existsSync(tgzPath), `expected tarball at ${tgzPath}`);
     const entries = spawnSync("tar", ["-tzf", tgzPath], { encoding: "utf8" }).stdout.trim().split("\n").sort();
@@ -520,7 +520,7 @@ test("Control 3 [Phase 3 Release Integrity]: tarball 7 entries, SHA-256 dist par
     const ext = spawnSync("tar", ["-xzf", tgzPath, "-C", tmp], { encoding: "utf8" });
     assert.strictEqual(ext.status, 0, ext.stderr);
     const pkgJson = JSON.parse(fs.readFileSync(path.join(tmp, "package/package.json"), "utf8"));
-    assert.strictEqual(pkgJson.version, "0.8.0");
+    assert.strictEqual(pkgJson.version, "0.9.0");
     assert.deepStrictEqual(Object.keys(pkgJson.dependencies ?? {}), ["pyright"]);
 
     for (const file of ["c80.cjs", "c80d.cjs", "tsWorker.cjs"]) {
