@@ -275,3 +275,34 @@ test("a whole directory over 5 MB arrives through a pipe with no file, symbol or
   const mixed = JSON.parse(run(["big/m0.ts", "big/gone.ts", "--json", "--comments"]).stdout).result.results;
   assert.deepEqual(mixed.map((r) => [r.ok, r.error?.code]), [[true, undefined], [false, "not-found"]]);
 });
+
+const hasRust = ["rust-analyzer", "cargo"].every((bin) => spawnSync(bin, ["--version"], { stdio: "ignore" }).status === 0);
+test("rust: a method three levels deep needs --depth, on a file and on a directory", { skip: skipCli || (hasRust ? false : "rust-analyzer or cargo not installed"), timeout: 180000 }, (t) => {
+  const crate = path.join(dir, "crate");
+  fs.mkdirSync(path.join(crate, "src"), { recursive: true });
+  fs.writeFileSync(path.join(crate, "Cargo.toml"), '[package]\nname = "nested"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n');
+  fs.writeFileSync(
+    path.join(crate, "src", "lib.rs"),
+    [
+      "mod queue {", "    pub struct Head(u32);", "    impl Head {", "        /// Reads the head.", "        ///", "        /// Never blocks.",
+      "        fn read(&self) -> u32 {", "            // step one", "            if self.0 > 1 {", "                // nested", "            }", "            self.0", "        }", "    }", "}", "",
+    ].join("\n"),
+  );
+  const outline = (...args) => {
+    const out = spawnSync(process.execPath, [BIN, "outline", ...args, "--all", "--json", "--comments", "--root", crate], { cwd: crate, env, encoding: "utf8", timeout: 120000 });
+    assert.equal(out.status, 0, out.stdout + out.stderr);
+    const { result } = JSON.parse(out.stdout);
+    return result.batch ? result.results[0].result : result;
+  };
+  t.after(() => spawnSync(process.execPath, [BIN, "stop", "--root", crate], { env, timeout: 15000 }));
+  for (const target of ["src/lib.rs", "src"]) {
+    const [mod_] = outline(target, "--depth", "6").symbols;
+    const impl = mod_.children.find((s) => s.kind === "impl");
+    const [read] = impl.children;
+    assert.deepEqual([mod_.kind, read.name], ["module", "read"], target);
+    assert.equal(read.docText, "Reads the head.\n\nNever blocks.", target);
+    assert.deepEqual(read.bodyComments, ["step one"], target);
+  }
+  // --comments leaves the directory default alone: depth 1, so no members.
+  assert.deepEqual(outline("src").symbols.map((s) => [s.name, s.children]), [["queue", undefined]]);
+});

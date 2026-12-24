@@ -65,15 +65,17 @@ Returns 1-based `L<start>-L<end>` spans, body-stripped signatures, and doc comme
 
 ```bash
 c80 outline src/queue.ts src/head.rs --all --json --comments
-c80 outline src --all --depth 9 --json --comments
+c80 outline src --all --depth 6 --json --comments
 ```
+
+`--comments` covers only the symbols outline returns. For a complete index pass `--all --depth 6`. At the directory default of depth 1, methods are left out.
 
 For programs that build an index, not for agents reading code. Each symbol may gain two fields, left out when empty:
 
 - `docText`: the whole attached doc comment, markers stripped, line and paragraph breaks kept, no length cap. It attaches the way `doc` does. In TypeScript and JavaScript, a declaration with no JSDoc also takes the `//` run directly above it.
 - `bodyComments`: on functions, methods and constructors, the comments at the body's own depth, one entry per comment line, in source order. Comments inside an `if`, loop, match arm, closure, nested function or call argument are left out, and so is the docstring. In Python the line decides: a comment trailing a body-level line (`if x:  # note`, `g(a,  # note`) counts.
 
-The output is never compacted or truncated, and a directory returns every supported file instead of stopping at 60. Generated files (`.d.ts`, `.pb.go`, `.g.cs`) and skipped folders stay out. The other defaults stay: a directory lists exported symbols at `--depth 1`, so pass `--all` and a `--depth` deep enough for the members you want. A file that fails in a batch carries its own `error` while the rest succeed.
+The output is never compacted or truncated, and a directory returns every supported file instead of stopping at 60. Generated files (`.d.ts`, `.pb.go`, `.g.cs`) and skipped folders stay out. A file that fails in a batch carries its own `error` while the rest succeed.
 
 Exits `2` with a `usage` error without `--json`, with `--no-doc`, or with a positive `--budget`.
 
