@@ -70,10 +70,11 @@ c80 outline src --all --depth 6 --json --comments
 
 `--comments` covers only the symbols outline returns. For a complete index pass `--all --depth 6`. At the directory default of depth 1, methods are left out.
 
-For programs that build an index, not for agents reading code. Each symbol may gain two fields, left out when empty:
+For programs that build an index, not for agents reading code. Each symbol may gain three fields, left out when empty:
 
 - `docText`: the whole attached doc comment, markers stripped, line and paragraph breaks kept, no length cap. It attaches the way `doc` does. In TypeScript and JavaScript, a declaration with no JSDoc also takes the `//` run directly above it.
 - `bodyComments`: on functions, methods and constructors, the comments at the body's own depth, one entry per comment line, in source order. Comments inside an `if`, loop, match arm, closure, nested function or call argument are left out, and so is the docstring. In Python the line decides: a comment trailing a body-level line (`if x:  # note`, `g(a,  # note`) counts.
+- `isTest`: `true` when the symbol's declaration line is test code by the rules `--no-tests` uses: test files and folders in every language, plus `#[test]` and `#[cfg(test)]` items in Rust and test-attributed methods and classes in C#. It is never `false`.
 
 The output is never compacted or truncated, and a directory returns every supported file instead of stopping at 60. Generated files (`.d.ts`, `.pb.go`, `.g.cs`) and skipped folders stay out. A file that fails in a batch carries its own `error` while the rest succeed.
 
