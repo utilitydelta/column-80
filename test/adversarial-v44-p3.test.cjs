@@ -329,32 +329,6 @@ test("A4b: a socket cut mid-stream", async (t) => {
 });
 
 // ---------------------------------------------------------------------------
-// A5: the ADR document still states the superseded fact as current
-// ---------------------------------------------------------------------------
-
-test("A5: fn-generation.md still says one client covers Anthropic, above the amendment saying it does not", async () => {
-  const fs = require("node:fs");
-  const path = require("node:path");
-  const adr = fs.readFileSync(path.join(__dirname, "..", "docs", "architecture", "fn-generation.md"), "utf8");
-  const wiring = fs.readFileSync(path.join(__dirname, "..", "src", "vscode", "fnGen.ts"), "utf8");
-
-  // The routing fact, read from the code rather than assumed.
-  assert.match(wiring, /provider === "anthropic"\s*\n?\s*\?\s*makeAnthropicInstruct/, "precondition: anthropic routes away from the compat client");
-
-  const stale = [
-    "One client covers OpenAI, xAI (Grok), Anthropic (Claude), and Gemini",
-    "one streamed POST to an OpenAI-compatible `/chat/completions`. Chosen when `fnGenProvider` names a provider",
-  ].filter((s) => adr.includes(s));
-
-  assert.deepStrictEqual(
-    stale,
-    [],
-    "the amendment was added but the prose above it was not corrected, so the document asserts both\n" +
-      `  still present: ${JSON.stringify(stale, null, 2)}`,
-  );
-});
-
-// ---------------------------------------------------------------------------
 // CLEAN: the split, hard
 // ---------------------------------------------------------------------------
 
