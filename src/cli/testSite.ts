@@ -1582,7 +1582,7 @@ export function isTestReferenceSite(input: {
   if (isTestFilePath(input.languageId, input.filePath, input.workspaceRoot, input.inWorkspace)) {
     return true;
   }
-  if (input.lines === undefined) {
+  if (input.lines === undefined || (input.languageId !== "rust" && input.languageId !== "csharp")) {
     return false;
   }
   const cache = input.languageId === "rust" ? input.rustCfgTestCache : input.csharpTestSpanCache;

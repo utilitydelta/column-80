@@ -17,7 +17,7 @@ test.after(() => {
   fs.rmSync(above, { recursive: true, force: true });
 });
 
-/** One symbol per `name:` marker in the text, nested by indentation, as a language server would report them. */
+/** One symbol per declaration in the text, nested by indentation, as a language server would report them. */
 function symbolsOf(text) {
   const lines = text.split("\n");
   const top = [];
@@ -103,9 +103,15 @@ test("a re-export in a test file is marked", async () => {
   assert.deepEqual(symbols.map((s) => [s.kind, s.isTest]), [["reexport", true]]);
 });
 
-test("--match and --exported keep the marks", async () => {
+test("--match keeps the marks", async () => {
   const { symbols } = await outline("rust", "src/lib.rs", RUST, { comments: true, match: "checks|real" });
   assert.deepEqual(flat(symbols).filter((s) => /checks|real/.test(s.name)).map((s) => [s.name, s.isTest]), [["real", undefined], ["checks", true]]);
+});
+
+test("--exported keeps the marks", async () => {
+  const text = "pub fn real() {}\nfn hidden() {}\n#[cfg(test)]\npub fn helper() {}";
+  const { symbols } = await outline("rust", "src/lib.rs", text, { comments: true, exportedOnly: true });
+  assert.deepEqual(symbols.map((s) => [s.name, s.isTest]), [["real", undefined], ["helper", true]]);
 });
 
 test("without --comments nothing is marked", async () => {
