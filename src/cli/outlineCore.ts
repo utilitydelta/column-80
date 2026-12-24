@@ -10,8 +10,27 @@
 import * as fs from "fs";
 import * as path from "path";
 import { pathToFileURL } from "url";
+import {
+  RUST_CHAR_LIT_RE,
+  createTsRegexLexState,
+  hasLineBreakBetween,
+  readWord,
+  skipBlockComment,
+  skipQuotedString,
+  skipRustRawString,
+  skipTsRegexLiteral,
+  skipTsTemplate,
+  tsLexOnCloseParen,
+  tsLexOnIdent,
+  tsLexOnIncDec,
+  tsLexOnOpenParen,
+  tsLexOnPunct,
+  tsLexOnRegexPrefixPunct,
+  tsLexOnValueEnd,
+} from "../core/codeLiterals";
 import { isGoExportedName, parseGoReceiverSymbol } from "../core/goExtraction";
-import { declarationHeadLine } from "../core/symbols";
+import { bodyTextOfSpan, harvestBodyComments } from "../core/scaffold";
+import { attachRunStart, declarationHeadLine } from "../core/symbols";
 import type { KindScheme } from "../core/tightenRatify";
 import {
   containerAliasesFor,
@@ -37,8 +56,9 @@ import {
   type OutlineSymbolKind,
 } from "./addressing";
 import { collectLeadingTriviaComments, findAttachedLeadingTriviaStart } from "./bodyCore";
-import { clampDocSummary, sliceUtf16Safe, summarizeDocLines } from "./docSummary";
+import { clampDocSummary, dedentDocLines, sliceUtf16Safe, summarizeDocLines } from "./docSummary";
 import { languageForFile } from "./language";
+import { findStrictLeadingTriviaStart } from "./leadingTrivia";
 import { isIgnoredScanDir } from "./ignoreDirs";
 import { canonicalRoot } from "./paths";
 import {
@@ -46,17 +66,6 @@ import {
   type RustMacroHostContainer,
   type RustWrapperMacroItem,
 } from "./rustMacros";
-import {
-  createTsRegexLexState,
-  skipTsRegexLiteral,
-  tsLexOnCloseParen,
-  tsLexOnIdent,
-  tsLexOnIncDec,
-  tsLexOnOpenParen,
-  tsLexOnPunct,
-  tsLexOnRegexPrefixPunct,
-  tsLexOnValueEnd,
-} from "./verbatimWindows";
 
 export type { OutlineSymbolKind };
 
@@ -85,6 +94,11 @@ export interface OutlineSymbol {
   exported: boolean;
   /** Optional first non-empty summary line of attached doc comment (trimmed, <= 240 chars). */
   doc?: string;
+  /** `--comments`: the whole attached doc comment, markers stripped, uncapped. */
+  docText?: string;
+  /** `--comments`, callables only: comments at the body's own depth, one entry
+   *  per comment line, in source order. */
+  bodyComments?: string[];
   /** Count of collapsed nested members when depth-2 compaction omitted `children`. */
   childCount?: number;
   children?: OutlineSymbol[];
@@ -121,6 +135,8 @@ export interface OutlineParams {
   depthSpecified?: boolean;
   /** `--no-doc`: leave doc summaries out, so they cost no budget. */
   noDoc?: boolean;
+  /** `--comments`: add `docText` and `bodyComments`. Callers pass `budget: 0`. */
+  comments?: boolean;
   /** Optional case-insensitive JavaScript regex pattern (`--match <regex>`). */
   match?: string;
   /** Optional canonical symbol kind filter (`--kind <kinds>`). */
@@ -488,7 +504,21 @@ function findPythonHeaderEndLine(lines: readonly string[], defLine0: number, end
   return defLine0;
 }
 
-function extractPythonBodyDocstring(lines: readonly string[], defLine0: number, endLine0: number): string | undefined {
+/** An attached doc comment, delimiters off but not yet cleaned or summarised. */
+type AttachedDoc =
+  /** A run of line comments, openers off. `prose` blanks what a summary must
+   *  skip (code samples) and is absent when that is nothing. */
+  | { kind: "lines"; lines: string[]; prose?: string[] }
+  /** The interior of a block comment. */
+  | { kind: "block"; lines: string[] }
+  /** The interior of a multi-line Python docstring. */
+  | { kind: "docstring"; lines: string[] }
+  /** A docstring opened and closed on one line. */
+  | { kind: "inline"; text: string }
+  /** C# `///` lines as written. */
+  | { kind: "xml"; lines: string[] };
+
+function findPythonBodyDocstring(lines: readonly string[], defLine0: number, endLine0: number): AttachedDoc | undefined {
   const headerEnd0 = findPythonHeaderEndLine(lines, defLine0, endLine0);
   const limit = Math.min(lines.length - 1, endLine0);
   let lineIdx = headerEnd0 + 1;
@@ -512,7 +542,7 @@ function extractPythonBodyDocstring(lines: readonly string[], defLine0: number, 
     const rest = tripleMatch[2];
     const closeIdx = rest.indexOf(delim);
     if (closeIdx >= 0) {
-      return clampDocSummary(rest.slice(0, closeIdx));
+      return { kind: "inline", text: rest.slice(0, closeIdx) };
     }
     const docLines = [rest];
     for (let j = lineIdx + 1; j <= limit; j++) {
@@ -523,12 +553,12 @@ function extractPythonBodyDocstring(lines: readonly string[], defLine0: number, 
       }
       docLines.push(lines[j]);
     }
-    return summarizeDocLines(docLines);
+    return { kind: "docstring", lines: docLines };
   }
   // Single-line string literal docstring (`"Summary."` or `'Summary.'`)
   const singleMatch = /^(?:[rRbBuUfF]{0,2})(["'])((?:\\.|(?!\1).)+)\1\s*(?:#.*)?$/.exec(firstTrimmed);
   if (singleMatch !== null) {
-    return clampDocSummary(singleMatch[2]);
+    return { kind: "inline", text: singleMatch[2] };
   }
   return undefined;
 }
@@ -543,22 +573,10 @@ function extractBlockDocSummaryFromLines(contentLines: readonly string[]): strin
     : clampDocSummary(stripped.find((line) => line.length > 0) ?? "");
 }
 
-/** Summarise contiguous C# `///` XML doc lines, converting `<see cref="X"/>` / `<seealso>` / `<paramref>` references
- *  to plain names, splitting `<para>` paragraphs, stripping remaining XML tags,
- *  and clamping to 240 chars. */
-export function extractCSharpXmlDocSummary(rawDocLines: readonly string[]): string | undefined {
-  if (rawDocLines.length === 0) {
-    return undefined;
-  }
-  const body = rawDocLines
-    .map((line) => line.trim().replace(/^\/\/\/[ \t]?/, ""))
-    .join("\n");
-  const summaryMatch = /<summary(?:\s+[^>]*?)?(?<!\/)>([\s\S]*?)<\/summary>/i.exec(body);
-  if (summaryMatch === null && /<summary\b[^>]*\/>/i.test(body)) {
-    return undefined;
-  }
-  let text = summaryMatch !== null ? summaryMatch[1] : body;
-  text = text
+/** C# XML doc markup as plain text: references become names, block tags become
+ *  paragraph breaks, entities are decoded. */
+function csharpXmlToText(xml: string): string {
+  return xml
     .replace(
       /<(see|seealso)\b([^>]*?)(?<!\/)>([\s\S]*?)<\/\1\s*>/gi,
       (_full, _tag, attrs: string, inner: string) => {
@@ -583,8 +601,37 @@ export function extractCSharpXmlDocSummary(rawDocLines: readonly string[]): stri
     .replace(/&amp;/g, "&")
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'");
+}
 
-  return summarizeDocLines(text.split("\n"));
+/** The text of every section of a C# XML doc comment. A section that documents
+ *  a named thing keeps the name: `<param name="n">` reads `n: ...`. */
+function csharpXmlDocText(rawDocLines: readonly string[]): string[] {
+  const body = rawDocLines
+    .map((line) => line.trim().replace(/^\/\/\/ ?/, ""))
+    .join("\n")
+    .replace(
+      /<(?:param|typeparam|exception)\b[^>]*?\b(?:name|cref)\s*=\s*["'](?:[A-Z]:)?([^"']+)["'][^>]*(?<!\/)>\s*/gi,
+      "\n\n$1: ",
+    )
+    .replace(/<\/?(?:summary|value)\b[^>]*>/gi, "\n\n");
+  return csharpXmlToText(body).split("\n");
+}
+
+/** Summarise contiguous C# `///` XML doc lines, converting `<see cref="X"/>` / `<seealso>` / `<paramref>` references
+ *  to plain names, splitting `<para>` paragraphs, stripping remaining XML tags,
+ *  and clamping to 240 chars. */
+export function extractCSharpXmlDocSummary(rawDocLines: readonly string[]): string | undefined {
+  if (rawDocLines.length === 0) {
+    return undefined;
+  }
+  const body = rawDocLines
+    .map((line) => line.trim().replace(/^\/\/\/[ \t]?/, ""))
+    .join("\n");
+  const summaryMatch = /<summary(?:\s+[^>]*?)?(?<!\/)>([\s\S]*?)<\/summary>/i.exec(body);
+  if (summaryMatch === null && /<summary\b[^>]*\/>/i.test(body)) {
+    return undefined;
+  }
+  return summarizeDocLines(csharpXmlToText(summaryMatch !== null ? summaryMatch[1] : body).split("\n"));
 }
 
 /** Find the first top-level `=>` expression-body operator in a C# declaration
@@ -636,91 +683,170 @@ export function findCSharpTopLevelArrow(text: string): number {
   return -1;
 }
 
-/** Summarise (`summarizeDocLines`) the attached doc comment of a
- *  declaration (including Python triple-quoted body docstrings and Rust/Go/TS/C#
- *  header comments across multi-line attributes/decorators). */
-export function extractAttachedDocSummary(
+/** The doc comments attached to a declaration, best candidate first: Python
+ *  body docstrings, and Rust/Go/TS/C# header comments across multi-line
+ *  attributes/decorators. The one place that decides what counts as attached. */
+function findAttachedDocs(
   lines: readonly string[],
   defLine0: number,
   endLine0: number,
   languageId: string,
-): string | undefined {
+): AttachedDoc[] {
   if (defLine0 < 0 || defLine0 >= lines.length) {
-    return undefined;
+    return [];
   }
 
   if (languageId === "python") {
-    const bodyDoc = extractPythonBodyDocstring(lines, defLine0, endLine0);
-    if (bodyDoc !== undefined) {
-      return bodyDoc;
+    const bodyDoc = findPythonBodyDocstring(lines, defLine0, endLine0);
+    // An empty one-line docstring still counts as no docstring.
+    if (bodyDoc !== undefined && summarizeAttachedDoc(bodyDoc) !== undefined) {
+      return [bodyDoc];
     }
     const triviaStart0 = findAttachedLeadingTriviaStart(lines, defLine0, languageId, false);
     if (triviaStart0 >= defLine0) {
-      return undefined;
+      return [];
     }
     const hashLines: string[] = [];
     for (const comment of collectLeadingTriviaComments(lines, triviaStart0, defLine0, languageId, false)) {
       if (comment.kind === "line") {
-        const text = comment.text.replace(/^#+\s*/, "").trim();
-        if (!/^(?:type:|noqa\b|pyright:|pylint:|pragma:)/i.test(text)) {
+        const text = comment.text.replace(/^#+/, "");
+        if (!/^(?:type:|noqa\b|pyright:|pylint:|pragma:)/i.test(text.trim())) {
           hashLines.push(text);
         }
       }
     }
-    return summarizeDocLines(hashLines);
+    return [{ kind: "lines", lines: hashLines }];
   }
 
   const triviaStart0 = findAttachedLeadingTriviaStart(lines, defLine0, languageId, true);
   if (triviaStart0 >= defLine0) {
-    return undefined;
+    return [];
   }
 
   const comments = collectLeadingTriviaComments(lines, triviaStart0, defLine0, languageId, true);
+  const docs: AttachedDoc[] = [];
 
   if (languageId === "rust" || languageId === "go") {
     const isRust = languageId === "rust";
-    let run: string[] = [];
+    let run = { kind: "lines" as const, lines: [] as string[], prose: [] as string[] };
     for (const comment of comments) {
       if (comment.kind === "line") {
         if (isRust ? /^\/\/\/(?!\/)/.test(comment.text) : !/^\/\/(?:[a-z0-9]+:[a-z0-9]|nolint\b|line\s|extern\s|export\s|\+build\b)/.test(comment.text)) {
+          const text = comment.text.slice(isRust ? 3 : 2);
+          run.lines.push(text);
           // Tab-indented Go comment lines are code samples, not prose.
-          run.push(!isRust && /^\/\/\t/.test(comment.text) ? "" : comment.text.slice(isRust ? 3 : 2));
+          run.prose.push(!isRust && text.startsWith("\t") ? "" : text);
         }
       } else if (!isRust || comment.isJsDoc) {
-        const summary = summarizeDocLines(run) ?? extractBlockDocSummaryFromLines(comment.lines);
-        if (summary !== undefined) {
-          return summary;
-        }
-        run = [];
+        docs.push(run, { kind: "block", lines: comment.lines });
+        run = { kind: "lines", lines: [], prose: [] };
       }
     }
-    return summarizeDocLines(run);
-  }
-
-  if (isTsLike(languageId)) {
+    docs.push(run);
+  } else if (isTsLike(languageId)) {
     for (const comment of comments) {
       if (comment.kind === "block" && comment.isJsDoc) {
-        const summary = extractBlockDocSummaryFromLines(comment.lines);
-        if (summary !== undefined) {
-          return summary;
-        }
+        docs.push({ kind: "block", lines: comment.lines });
       }
     }
-    return undefined;
-  }
-
-  if (languageId === "csharp") {
+  } else if (languageId === "csharp") {
     const xmlLines: string[] = [];
     for (const comment of comments) {
       if (comment.kind === "line" && /^\/\/\/(?!\/)/.test(comment.text)) {
         xmlLines.push(comment.text);
       }
     }
-    return extractCSharpXmlDocSummary(xmlLines);
+    docs.push({ kind: "xml", lines: xmlLines });
   }
+  return docs;
+}
 
+function summarizeAttachedDoc(doc: AttachedDoc): string | undefined {
+  switch (doc.kind) {
+    case "lines":
+      return summarizeDocLines(doc.prose ?? doc.lines);
+    case "docstring":
+      return summarizeDocLines(doc.lines);
+    case "inline":
+      return clampDocSummary(doc.text);
+    case "block":
+      return extractBlockDocSummaryFromLines(doc.lines);
+    case "xml":
+      return extractCSharpXmlDocSummary(doc.lines);
+  }
+}
+
+/** Summarise (`summarizeDocLines`) the attached doc comment of a declaration. */
+export function extractAttachedDocSummary(
+  lines: readonly string[],
+  defLine0: number,
+  endLine0: number,
+  languageId: string,
+): string | undefined {
+  return firstDefined(findAttachedDocs(lines, defLine0, endLine0, languageId), summarizeAttachedDoc);
+}
+
+function firstDefined<T, R>(items: readonly T[], read: (item: T) => R | undefined): R | undefined {
+  for (const item of items) {
+    const value = read(item);
+    if (value !== undefined) {
+      return value;
+    }
+  }
   return undefined;
 }
+
+function attachedDocText(doc: AttachedDoc): string | undefined {
+  switch (doc.kind) {
+    case "lines":
+      // One space after the opener is part of the marker; a Go code sample has a tab instead.
+      return dedentDocLines(doc.lines.map((line) => line.replace(/^ /, "")));
+    case "docstring":
+      return dedentDocLines(doc.lines, true);
+    case "inline":
+      return dedentDocLines([doc.text]);
+    case "xml":
+      return dedentDocLines(csharpXmlDocText(doc.lines));
+    case "block": {
+      // A ` * ` gutter is syntax only when the comment is drawn with one.
+      const guttered = /^\s*\*/.test(doc.lines.slice(1).find((line) => line.trim() !== "") ?? "");
+      return dedentDocLines(
+        doc.lines.map((line, i) => (i === 0 || guttered ? line.replace(/^\s*\* ?/, "") : line)),
+        true,
+      );
+    }
+  }
+}
+
+/** The whole attached doc comment (`--comments`), found the way `doc` is.
+ *  TypeScript/JavaScript with no JSDoc also takes the `//` run directly above
+ *  the declaration, which `doc` ignores. */
+export function extractAttachedDocText(
+  lines: readonly string[],
+  defLine0: number,
+  endLine0: number,
+  languageId: string,
+): string | undefined {
+  const text = firstDefined(findAttachedDocs(lines, defLine0, endLine0, languageId), attachedDocText);
+  if (text !== undefined || !isTsLike(languageId) || defLine0 <= 0 || defLine0 >= lines.length) {
+    return text;
+  }
+  // `attachRunStart` stops at a blank line; a heading above one is not a doc.
+  const runStart0 = attachRunStart((idx) => lines[idx] ?? "", defLine0);
+  const start0 = findStrictLeadingTriviaStart(lines, runStart0, defLine0, languageId, true);
+  let run: string[] = [];
+  for (const comment of collectLeadingTriviaComments(lines, start0, defLine0, languageId, true)) {
+    if (comment.kind === "block") {
+      run = [];
+    } else if (!TS_DIRECTIVE_COMMENT_RE.test(comment.text)) {
+      run.push(comment.text.replace(/^\/+/, ""));
+    }
+  }
+  return dedentDocLines(run);
+}
+
+/** `//` lines addressed to a tool, not a reader. */
+const TS_DIRECTIVE_COMMENT_RE = /^\/\/+\s*(?:@ts-|eslint-|prettier-ignore|biome-ignore|#(?:end)?region\b)/;
 
 function collapseSignatureWhitespace(raw: string): string {
   return raw
@@ -729,27 +855,6 @@ function collapseSignatureWhitespace(raw: string): string {
     .replace(/\s+\)/g, ")")
     .replace(/\s+,/g, ",")
     .trim();
-}
-
-const RUST_CHAR_LIT_RE = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'/;
-
-function skipBlockComment(text: string, openIdx: number, nested: boolean): number {
-  let depth = 1;
-  let i = openIdx + 2;
-  while (i < text.length && depth > 0) {
-    if (nested && text[i] === "/" && text[i + 1] === "*") {
-      depth++;
-      i += 2;
-      continue;
-    }
-    if (text[i] === "*" && text[i + 1] === "/") {
-      depth--;
-      i += 2;
-      continue;
-    }
-    i++;
-  }
-  return i - 1;
 }
 
 function skipBalancedBrace(text: string, openIdx: number, languageId: string): number {
@@ -2102,169 +2207,6 @@ function outlineLineIndexAt(lineStarts: readonly number[], offset: number): numb
   return lo;
 }
 
-function skipRustRawStringOutline(text: string, start: number): number {
-  const prev = start > 0 ? text[start - 1] : "";
-  if (/[A-Za-z0-9_]/.test(prev)) {
-    return -1;
-  }
-  let rIdx = start;
-  if ((text[start] === "b" || text[start] === "c") && text[start + 1] === "r") {
-    rIdx = start + 1;
-  }
-  if (text[rIdx] !== "r") {
-    return -1;
-  }
-  let k = rIdx + 1;
-  while (k < text.length && text[k] === "#") {
-    k += 1;
-  }
-  if (text[k] !== '"') {
-    return -1;
-  }
-  const hashes = k - (rIdx + 1);
-  let i = k + 1;
-  while (i < text.length) {
-    if (text[i] === '"') {
-      let matched = true;
-      for (let h = 1; h <= hashes; h++) {
-        if (text[i + h] !== "#") {
-          matched = false;
-          break;
-        }
-      }
-      if (matched) {
-        return i + hashes + 1;
-      }
-    }
-    i += 1;
-  }
-  return text.length;
-}
-
-function skipQuotedOutlineString(text: string, start: number): number {
-  const quote = text[start];
-  let i = start + 1;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === quote) {
-      return i + 1;
-    }
-    i += 1;
-  }
-  return text.length;
-}
-
-function hasLineBreakBetween(text: string, start: number, end: number): boolean {
-  const nl = text.indexOf("\n", start);
-  if (nl >= 0 && nl < end) {
-    return true;
-  }
-  const cr = text.indexOf("\r", start);
-  return cr >= 0 && cr < end;
-}
-
-function skipTsTemplateOutline(text: string, start: number): number {
-  let i = start + 1;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === "`") {
-      return i + 1;
-    }
-    if (ch === "$" && text[i + 1] === "{") {
-      i += 2;
-      let depth = 1;
-      const lex = createTsRegexLexState();
-      while (i < text.length && depth > 0) {
-        const inner = text[i];
-        if (inner === " " || inner === "\t" || inner === "\n" || inner === "\r" || inner === "\f" || inner === "\v") {
-          if (inner === "\n" || inner === "\r") {
-            lex.sawNewline = true;
-          }
-          i += 1;
-          continue;
-        }
-        if (inner === "/" && text[i + 1] === "/") {
-          const nl = text.indexOf("\n", i + 2);
-          i = nl < 0 ? text.length : nl + 1;
-          lex.sawNewline = true;
-          continue;
-        }
-        if (inner === "/" && text[i + 1] === "*") {
-          const end = skipBlockComment(text, i, false) + 1;
-          if (hasLineBreakBetween(text, i, end)) {
-            lex.sawNewline = true;
-          }
-          i = end;
-          continue;
-        }
-        if (inner === "/" && lex.allowRegex) {
-          const regexEnd = skipTsRegexLiteral(text, i);
-          if (regexEnd > i) {
-            tsLexOnValueEnd(lex);
-            i = regexEnd;
-            continue;
-          }
-        }
-        if (inner === '"' || inner === "'") {
-          i = skipQuotedOutlineString(text, i);
-          tsLexOnValueEnd(lex);
-          continue;
-        }
-        if (inner === "`") {
-          i = skipTsTemplateOutline(text, i);
-          tsLexOnValueEnd(lex);
-          continue;
-        }
-        if (inner === "{") {
-          depth += 1;
-          tsLexOnRegexPrefixPunct(lex);
-          i += 1;
-          continue;
-        }
-        if (inner === "}") {
-          depth -= 1;
-          tsLexOnRegexPrefixPunct(lex);
-          i += 1;
-          continue;
-        }
-        const wordTok = readOutlineWord(text, i, true);
-        if (wordTok !== undefined) {
-          tsLexOnIdent(lex, wordTok.word);
-          i = wordTok.end;
-          continue;
-        }
-        if (/[0-9]/.test(inner)) {
-          let j = i + 1;
-          while (j < text.length && /[0-9A-Za-z_]/.test(text[j])) {
-            j += 1;
-          }
-          tsLexOnValueEnd(lex);
-          i = j;
-          continue;
-        }
-        if ((inner === "+" && text[i + 1] === "+") || (inner === "-" && text[i + 1] === "-")) {
-          tsLexOnIncDec(lex);
-          i += 2;
-          continue;
-        }
-        tsLexOnPunct(lex, inner, text[i + 1] ?? "");
-        i += 1;
-      }
-      continue;
-    }
-    i += 1;
-  }
-  return text.length;
-}
-
 function skipOutlineTrivia(text: string, start: number, nestedBlock: boolean): number {
   let i = start;
   while (i < text.length) {
@@ -2308,23 +2250,6 @@ function skipOutlineSameLineHorizTrivia(text: string, start: number): number {
   return i;
 }
 
-function readOutlineWord(text: string, pos: number, allowDollar: boolean): { word: string; end: number } | undefined {
-  const ch = text[pos];
-  if (ch === undefined) {
-    return undefined;
-  }
-  const startRe = allowDollar ? /[A-Za-z_$]/ : /[A-Za-z_]/;
-  if (!startRe.test(ch)) {
-    return undefined;
-  }
-  const partRe = allowDollar ? /[A-Za-z0-9_$]/ : /[A-Za-z0-9_]/;
-  let end = pos + 1;
-  while (end < text.length && partRe.test(text[end])) {
-    end += 1;
-  }
-  return { word: text.slice(pos, end), end };
-}
-
 function skipRustDelimitedOutline(text: string, openIdx: number, openCh: string, closeCh: string): number {
   let depth = 1;
   let i = openIdx + 1;
@@ -2340,14 +2265,14 @@ function skipRustDelimitedOutline(text: string, openIdx: number, openCh: string,
       continue;
     }
     if (ch === "r" || ch === "b" || ch === "c") {
-      const rawEnd = skipRustRawStringOutline(text, i);
+      const rawEnd = skipRustRawString(text, i);
       if (rawEnd >= 0) {
         i = rawEnd;
         continue;
       }
     }
     if (ch === '"') {
-      i = skipQuotedOutlineString(text, i);
+      i = skipQuotedString(text, i);
       continue;
     }
     if (ch === "'") {
@@ -2396,14 +2321,14 @@ function scanRustReexportSemi(text: string, start: number): number {
       continue;
     }
     if (ch === "r" || ch === "b" || ch === "c") {
-      const rawEnd = skipRustRawStringOutline(text, i);
+      const rawEnd = skipRustRawString(text, i);
       if (rawEnd >= 0) {
         i = rawEnd;
         continue;
       }
     }
     if (ch === '"') {
-      i = skipQuotedOutlineString(text, i);
+      i = skipQuotedString(text, i);
       continue;
     }
     if (ch === "'") {
@@ -2521,7 +2446,7 @@ function extractRustPublicReexports(lines: readonly string[]): BuiltOutlineNode[
       continue;
     }
     if (ch === "r" || ch === "b" || ch === "c") {
-      const rawEnd = skipRustRawStringOutline(text, i);
+      const rawEnd = skipRustRawString(text, i);
       if (rawEnd >= 0) {
         if (braceDepth === 0) {
           atItemStart = false;
@@ -2534,7 +2459,7 @@ function extractRustPublicReexports(lines: readonly string[]): BuiltOutlineNode[
       if (braceDepth === 0) {
         atItemStart = false;
       }
-      i = skipQuotedOutlineString(text, i);
+      i = skipQuotedString(text, i);
       continue;
     }
     if (ch === "'") {
@@ -2575,7 +2500,7 @@ function extractRustPublicReexports(lines: readonly string[]): BuiltOutlineNode[
       i += 1;
       continue;
     }
-    const wordTok = readOutlineWord(text, i, false);
+    const wordTok = readWord(text, i, false);
     if (wordTok !== undefined) {
       if (braceDepth === 0 && atItemStart && wordTok.word === "pub") {
         let cur = skipOutlineTrivia(text, wordTok.end, true);
@@ -2588,7 +2513,7 @@ function extractRustPublicReexports(lines: readonly string[]): BuiltOutlineNode[
           }
           cur = skipOutlineTrivia(text, visEnd, true);
         }
-        const nextTok = readOutlineWord(text, cur, false);
+        const nextTok = readWord(text, cur, false);
         if (nextTok !== undefined && nextTok.word === "use") {
           const semi = scanRustReexportSemi(text, nextTok.end);
           if (semi >= 0) {
@@ -2670,12 +2595,12 @@ function skipTsDelimitedOutline(text: string, openIdx: number, openCh: string, c
       }
     }
     if (ch === '"' || ch === "'") {
-      i = skipQuotedOutlineString(text, i);
+      i = skipQuotedString(text, i);
       tsLexOnValueEnd(lex);
       continue;
     }
     if (ch === "`") {
-      i = skipTsTemplateOutline(text, i);
+      i = skipTsTemplate(text, i);
       tsLexOnValueEnd(lex);
       continue;
     }
@@ -2701,7 +2626,7 @@ function skipTsDelimitedOutline(text: string, openIdx: number, openCh: string, c
       i += 1;
       continue;
     }
-    const wordTok = readOutlineWord(text, i, true);
+    const wordTok = readWord(text, i, true);
     if (wordTok !== undefined) {
       tsLexOnIdent(lex, wordTok.word);
       i = wordTok.end;
@@ -2731,7 +2656,7 @@ function consumeTsReexportTail(text: string, afterSpecifier: number): { endPos: 
   let endPos = afterSpecifier - 1;
   let pos = afterSpecifier;
   const peek = skipOutlineTrivia(text, pos, false);
-  const attrTok = readOutlineWord(text, peek, true);
+  const attrTok = readWord(text, peek, true);
   if (attrTok !== undefined && (attrTok.word === "with" || attrTok.word === "assert")) {
     const bracePos = skipOutlineTrivia(text, attrTok.end, false);
     if (text[bracePos] === "{") {
@@ -2797,12 +2722,12 @@ function extractTsPublicReexports(lines: readonly string[], languageId: string):
       }
     }
     if (ch === '"' || ch === "'") {
-      i = skipQuotedOutlineString(text, i);
+      i = skipQuotedString(text, i);
       tsLexOnValueEnd(lex);
       continue;
     }
     if (ch === "`") {
-      i = skipTsTemplateOutline(text, i);
+      i = skipTsTemplate(text, i);
       tsLexOnValueEnd(lex);
       continue;
     }
@@ -2818,11 +2743,11 @@ function extractTsPublicReexports(lines: readonly string[], languageId: string):
       i += 1;
       continue;
     }
-    const wordTok = readOutlineWord(text, i, true);
+    const wordTok = readWord(text, i, true);
     if (wordTok !== undefined) {
       if (braceDepth === 0 && wordTok.word === "export" && !lex.prevWasDot) {
         let cur = skipOutlineTrivia(text, wordTok.end, false);
-        const maybeType = readOutlineWord(text, cur, true);
+        const maybeType = readWord(text, cur, true);
         if (maybeType !== undefined && maybeType.word === "type") {
           const afterType = skipOutlineTrivia(text, maybeType.end, false);
           if (text[afterType] === "{" || text[afterType] === "*") {
@@ -2832,20 +2757,20 @@ function extractTsPublicReexports(lines: readonly string[], languageId: string):
         let fromPos = -1;
         if (text[cur] === "*") {
           cur = skipOutlineTrivia(text, cur + 1, false);
-          const maybeAs = readOutlineWord(text, cur, true);
+          const maybeAs = readWord(text, cur, true);
           if (maybeAs !== undefined && maybeAs.word === "as") {
             cur = skipOutlineTrivia(text, maybeAs.end, false);
             if (text[cur] === '"' || text[cur] === "'") {
-              cur = skipQuotedOutlineString(text, cur);
+              cur = skipQuotedString(text, cur);
             } else {
-              const nsTok = readOutlineWord(text, cur, true);
+              const nsTok = readWord(text, cur, true);
               if (nsTok !== undefined) {
                 cur = nsTok.end;
               }
             }
             cur = skipOutlineTrivia(text, cur, false);
           }
-          const fromTok = readOutlineWord(text, cur, true);
+          const fromTok = readWord(text, cur, true);
           if (fromTok !== undefined && fromTok.word === "from") {
             fromPos = fromTok.end;
           }
@@ -2853,7 +2778,7 @@ function extractTsPublicReexports(lines: readonly string[], languageId: string):
           const closeEnd = skipTsDelimitedOutline(text, cur, "{", "}");
           if (closeEnd > cur) {
             const afterClose = skipOutlineTrivia(text, closeEnd, false);
-            const fromTok = readOutlineWord(text, afterClose, true);
+            const fromTok = readWord(text, afterClose, true);
             if (fromTok !== undefined && fromTok.word === "from") {
               fromPos = fromTok.end;
             } else {
@@ -2868,7 +2793,7 @@ function extractTsPublicReexports(lines: readonly string[], languageId: string):
         if (fromPos >= 0) {
           const specPos = skipOutlineTrivia(text, fromPos, false);
           if (text[specPos] === '"' || text[specPos] === "'") {
-            const strEnd = skipQuotedOutlineString(text, specPos);
+            const strEnd = skipQuotedString(text, specPos);
             const { endPos, nextPos } = consumeTsReexportTail(text, strEnd);
             const startLine0 = outlineLineIndexAt(lineStarts, i);
             const endLine0 = outlineLineIndexAt(lineStarts, endPos);
@@ -3009,6 +2934,32 @@ export async function outlineWithExtractor(
   const sep = params.languageId === "rust" ? "::" : ".";
   const getLine = (idx: number): string => (idx >= 0 && idx < lines.length ? lines[idx] : "");
   const lineComments = params.languageId === "python" ? ["#"] : [];
+  /** `--comments` fields of a symbol whose source runs from `start` to `end`. */
+  const commentFields = (
+    kind: OutlineSymbolKind,
+    docText: () => string | undefined,
+    start: { line: number; character: number },
+    end: { line: number; character: number },
+  ): Pick<OutlineSymbol, "docText" | "bodyComments"> => {
+    if (params.comments !== true) {
+      return {};
+    }
+    const text = docText();
+    let bodyComments: string[] = [];
+    if (CALLABLE_KINDS.has(kind)) {
+      const span = lines.slice(start.line, end.line + 1);
+      if (end.line < lines.length) {
+        span[span.length - 1] = span[span.length - 1]?.slice(0, end.character) ?? "";
+      }
+      span[0] = span[0]?.slice(start.character) ?? "";
+      bodyComments = harvestBodyComments(
+        bodyTextOfSpan(span.join("\n"), params.languageId),
+        params.languageId,
+        "",
+      ).comments;
+    }
+    return { ...(text !== undefined ? { docText: text } : {}), ...(bodyComments.length > 0 ? { bodyComments } : {}) };
+  };
 
   // Pre-scan Rust top-level declaration visibility so trait `impl` blocks can
   // recognize whether both the trait and target type are file-private.
@@ -3288,6 +3239,12 @@ export async function outlineWithExtractor(
         defLine: defLine0 + 1,
         exported,
         ...(doc !== undefined ? { doc } : {}),
+        ...commentFields(
+          kind,
+          () => (isInlineChild ? undefined : extractAttachedDocText(lines, docAnchorLine0, clampedEnd0, params.languageId)),
+          { line: node.range.start.line, character: rangeStartChar },
+          { line: node.range.end.line, character: adjustLine0Char(node.range.end.line, node.range.end.character) },
+        ),
       };
 
       const startChar = node.range.start.line === effStart0 ? node.range.start.character : 0;
@@ -3425,12 +3382,10 @@ export async function outlineWithExtractor(
         const signature = extractCompactSignature(sigLines, 0, Math.max(0, sigLines.length - 1), item.kind, "rust", item.name);
         const startLineText = lines[item.startLine0] ?? "";
         const hasInlinePrefixBeforeItem = startLineText.slice(0, item.startChar0).trim().length > 0;
-        const doc = hasInlinePrefixBeforeItem
-          ? undefined
-          : (extractAttachedDocSummary(lines, item.declLine0, item.endLine0, "rust") ??
-            (item.startLine0 !== item.declLine0
-              ? extractAttachedDocSummary(lines, item.startLine0, item.endLine0, "rust")
-              : undefined));
+        const readDoc = (extract: typeof extractAttachedDocSummary): string | undefined =>
+          extract(lines, item.declLine0, item.endLine0, "rust") ??
+          (item.startLine0 !== item.declLine0 ? extract(lines, item.startLine0, item.endLine0, "rust") : undefined);
+        const doc = hasInlinePrefixBeforeItem ? undefined : readDoc(extractAttachedDocSummary);
         const builtNode: BuiltOutlineNode = {
           sym: {
             name: item.name,
@@ -3442,6 +3397,12 @@ export async function outlineWithExtractor(
             defLine: item.defLine0 + 1,
             exported,
             ...(doc !== undefined ? { doc } : {}),
+            ...commentFields(
+              item.kind,
+              () => (hasInlinePrefixBeforeItem ? undefined : readDoc(extractAttachedDocText)),
+              { line: item.declLine0, character: item.declChar0 },
+              { line: item.endLine0, character: item.endChar0 > 0 ? item.endChar0 : (lines[item.endLine0] ?? "").length },
+            ),
           },
           rawName: item.rawName,
           startChar: item.startChar0,

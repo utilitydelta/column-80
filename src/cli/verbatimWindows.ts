@@ -7,6 +7,20 @@
  * edit anchors without follow-up file reads.
  */
 import * as fs from "fs";
+import {
+  createTsRegexLexState,
+  skipTsRegexLiteral,
+  tsLexOnCloseParen,
+  tsLexOnIdent,
+  tsLexOnIncDec,
+  tsLexOnOpenParen,
+  tsLexOnPunct,
+  tsLexOnRegexPrefixPunct,
+  tsLexOnValueEnd,
+  type TsRegexLexState,
+} from "../core/codeLiterals";
+
+export { skipTsRegexLiteral, TS_CONTROL_PAREN_KEYWORDS, TS_REGEX_PREFIX_KEYWORDS } from "../core/codeLiterals";
 
 export const DEFAULT_USAGE_CONTEXT = 2;
 export const MIN_CONTEXT_LINES = 0;
@@ -131,193 +145,6 @@ interface DelimScanState {
    *  when top-of-stack returns to 0 on `}`, scanning resumes inside `` ` ``. */
   templateExprBraceDepths: number[];
   tsLex: TsRegexLexState;
-}
-
-/** TS/JS keywords after which `/` begins a regular expression literal rather than division. */
-export const TS_REGEX_PREFIX_KEYWORDS: ReadonlySet<string> = new Set([
-  "return",
-  "case",
-  "throw",
-  "in",
-  "of",
-  "typeof",
-  "void",
-  "delete",
-  "do",
-  "else",
-  "yield",
-  "await",
-  "new",
-  "instanceof",
-  "export",
-  "default",
-]);
-
-/** TS/JS control-flow keywords whose parenthesized header can be immediately
- *  followed by a statement starting with a regular expression literal. */
-export const TS_CONTROL_PAREN_KEYWORDS: ReadonlySet<string> = new Set([
-  "if",
-  "while",
-  "for",
-  "with",
-]);
-
-export type TsPendingControlHeader = "none" | "for" | "ctrl";
-
-export interface TsRegexLexState {
-  /** True when the next `/` in TS/JS code begins a regex literal rather than division. */
-  allowRegex: boolean;
-  /** True when the immediately preceding non-trivia TS/JS token was `.`. */
-  prevWasDot: boolean;
-  /** True when a line terminator occurred since the last non-trivia token
-   *  (disambiguates TS postfix non-null `x! / 2` from prefix `x\n!/re/`). */
-  sawNewline: boolean;
-  /** Tracks `if`/`while`/`for`/`for await`/`with` before their header `(`. */
-  pendingControlHeader: TsPendingControlHeader;
-  /** Stack of booleans per active `(`: true if its matching `)` closes a control header. */
-  parenControlStack: boolean[];
-}
-
-export function createTsRegexLexState(): TsRegexLexState {
-  return {
-    allowRegex: true,
-    prevWasDot: false,
-    sawNewline: false,
-    pendingControlHeader: "none",
-    parenControlStack: [],
-  };
-}
-
-export function tsLexOnValueEnd(state: TsRegexLexState): void {
-  state.allowRegex = false;
-  state.prevWasDot = false;
-  state.sawNewline = false;
-  state.pendingControlHeader = "none";
-}
-
-export function tsLexOnRegexPrefixPunct(state: TsRegexLexState): void {
-  state.allowRegex = true;
-  state.prevWasDot = false;
-  state.sawNewline = false;
-  state.pendingControlHeader = "none";
-}
-
-export function tsLexOnIdent(state: TsRegexLexState, word: string): void {
-  const notDot = !state.prevWasDot;
-  if (notDot && word === "for") {
-    state.pendingControlHeader = "for";
-  } else if (notDot && state.pendingControlHeader === "for" && word === "await") {
-    state.pendingControlHeader = "ctrl";
-  } else if (notDot && TS_CONTROL_PAREN_KEYWORDS.has(word)) {
-    state.pendingControlHeader = "ctrl";
-  } else {
-    state.pendingControlHeader = "none";
-  }
-  state.allowRegex = notDot && TS_REGEX_PREFIX_KEYWORDS.has(word);
-  state.prevWasDot = false;
-  state.sawNewline = false;
-}
-
-export function tsLexOnIncDec(state: TsRegexLexState): void {
-  state.prevWasDot = false;
-  state.sawNewline = false;
-  state.pendingControlHeader = "none";
-}
-
-export function tsLexOnOpenParen(state: TsRegexLexState): void {
-  state.parenControlStack.push(state.pendingControlHeader !== "none");
-  state.pendingControlHeader = "none";
-  state.allowRegex = true;
-  state.prevWasDot = false;
-  state.sawNewline = false;
-}
-
-export function tsLexOnCloseParen(state: TsRegexLexState): void {
-  state.allowRegex = state.parenControlStack.pop() === true;
-  state.pendingControlHeader = "none";
-  state.prevWasDot = false;
-  state.sawNewline = false;
-}
-
-export function tsLexOnPunct(state: TsRegexLexState, ch: string, next: string): void {
-  if (ch === "(") {
-    tsLexOnOpenParen(state);
-    return;
-  }
-  if (ch === ")") {
-    tsLexOnCloseParen(state);
-    return;
-  }
-  if (ch === ".") {
-    state.allowRegex = false;
-    state.prevWasDot = true;
-    state.sawNewline = false;
-    state.pendingControlHeader = "none";
-    return;
-  }
-  if (ch === "]") {
-    tsLexOnValueEnd(state);
-    return;
-  }
-  if (ch === "!" && next !== "=") {
-    state.allowRegex = state.allowRegex || state.sawNewline;
-    state.prevWasDot = false;
-    state.sawNewline = false;
-    state.pendingControlHeader = "none";
-    return;
-  }
-  tsLexOnRegexPrefixPunct(state);
-}
-
-/** Skip a TS/JS regular expression literal starting at `text[slashIdx] === "/"`,
- *  handling `\.` escapes, `[...]` character classes (where `/` does not terminate),
- *  and trailing flag letters. Returns the index immediately after the literal and
- *  flags, or `-1` on comment starts (`//`, `/*`), unescaped newlines, or EOF. */
-export function skipTsRegexLiteral(text: string, slashIdx: number): number {
-  if (text[slashIdx] !== "/") {
-    return -1;
-  }
-  const first = text[slashIdx + 1];
-  if (first === undefined || first === "/" || first === "*" || first === "\n" || first === "\r") {
-    return -1;
-  }
-  let i = slashIdx + 1;
-  let inCharClass = false;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === "\n" || ch === "\r") {
-      return -1;
-    }
-    if (ch === "\\") {
-      const escaped = text[i + 1];
-      if (escaped === undefined || escaped === "\n" || escaped === "\r") {
-        return -1;
-      }
-      i += 2;
-      continue;
-    }
-    if (inCharClass) {
-      if (ch === "]") {
-        inCharClass = false;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === "[") {
-      inCharClass = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "/") {
-      let end = i + 1;
-      while (end < text.length && /[A-Za-z]/.test(text[end])) {
-        end += 1;
-      }
-      return end;
-    }
-    i += 1;
-  }
-  return -1;
 }
 
 const VERBATIM_RUST_CHAR_RE = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'/;

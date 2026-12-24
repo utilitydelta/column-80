@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **`c80 outline --comments` gives indexing tools the comments of a whole repo.** With `--json`, each
+  symbol carries its full doc comment (`docText`) and each function the comments at the top level of
+  its body (`bodyComments`). Nothing is truncated, and a directory returns every supported file.
+  Output without the flag is unchanged.
+- **Generate Function reads sketch comments it used to miss.** A regex such as `/["(]/`, a nested
+  template, a Go `interface{}` result, a Rust or C# raw string, or a TypeScript return type with
+  braces in it could hide the comments after it. They are now read, and long functions are scanned
+  once instead of once per comment.
+
 ## 3.10.0
 
 - **Set Up Models picks the smartest models your machine can run.** Run **Column 80: Set Up Models**.

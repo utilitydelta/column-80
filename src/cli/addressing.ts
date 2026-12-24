@@ -14,7 +14,7 @@ import type { SourceCursor } from "../core/extraction";
 import { goLspSymbolRole, isPlainGoIdentifier, parseGoPackageClause, parseGoReceiverSymbol } from "../core/goExtraction";
 import { declarationHeadLine } from "../core/symbols";
 import type { KindScheme } from "../core/tightenRatify";
-import { skipCSharpStringOrChar } from "./csharpLex";
+import { skipCSharpStringOrChar } from "../core/csharpLex";
 import {
   findAttachedTriviaTargetIndex,
   findNextGapSymbolIndex,

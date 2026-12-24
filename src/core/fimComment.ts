@@ -157,60 +157,77 @@ export interface CommentHit {
   closed: boolean;
 }
 
-// The one scanner the comment rules run on, and the scaffold harvest with them.
-// It answers "where does the first comment start, at or after `from`", skipping
-// string and char literals so `let s = "// not a comment";` is code.
-// `endOfLiteral` is `brackets`'s, not a second copy: a language whose quote
-// rules are wrong should be wrong in one place.
-//
-// Order is load-bearing. A doc opener is tested before the quote that starts
-// it, or Python's `"""` reads as an empty string followed by another string.
-// And a doc opener only counts as a COMMENT at the start of a content line:
-// `x = """a # b"""` is a string literal, and treating it as prose would cut on
-// the `#` inside it.
+/**
+ * The comment starting exactly at `i`, or undefined when none does. The one
+ * test for "is this a comment" that the comment rules and the scaffold harvest
+ * share.
+ *
+ * Order is load-bearing. A doc opener is tested before the quote that starts
+ * it, or Python's `"""` reads as an empty string followed by another string.
+ * And a doc opener only counts as a COMMENT at the start of a content line:
+ * `x = """a # b"""` is a string literal, and treating it as prose would cut on
+ * the `#` inside it.
+ */
+export function commentAt(text: string, syntax: CommentSyntax, i: number): CommentHit | undefined {
+  const doc = openerAt(text, i, syntax.doc);
+  if (doc !== undefined) {
+    if (!ledAt(text, i)) {
+      return undefined;
+    }
+    const close = text.indexOf(doc, i + doc.length);
+    return { index: i, kind: "doc", led: true, end: close < 0 ? text.length : close + doc.length, closed: close >= 0 };
+  }
+  // `opensLineComment` is `brackets`'s, for the reason `endOfLiteral` is: a
+  // `//` this scanner calls a comment and the bracket scan does not (or the
+  // other way round) is two modules disagreeing about the same character.
+  const line = openerAt(text, i, syntax.line);
+  if (line !== undefined && opensLineComment(text, i, line)) {
+    const nl = text.indexOf("\n", i);
+    return {
+      index: i,
+      kind: "line",
+      led: ledAt(text, i),
+      end: nl < 0 ? text.length : nl + 1,
+      closed: nl >= 0,
+    };
+  }
+  const block = syntax.block.find((pair) => text.startsWith(pair[0], i));
+  if (block !== undefined) {
+    const close = text.indexOf(block[1], i + block[0].length);
+    return {
+      index: i,
+      kind: "block",
+      led: ledAt(text, i),
+      end: close < 0 ? text.length : close + block[1].length,
+      closed: close >= 0,
+    };
+  }
+  return undefined;
+}
+
+/** Offset just past the literal a language-blind scan sees at `i`, or -1. */
+export function endOfPlainLiteral(text: string, syntax: CommentSyntax, i: number): number {
+  const doc = openerAt(text, i, syntax.doc);
+  if (doc !== undefined) {
+    const close = text.indexOf(doc, i + doc.length);
+    return close < 0 ? text.length : close + doc.length;
+  }
+  return syntax.quotes.includes(text[i]) ? endOfLiteral(text, i) + 1 : -1;
+}
+
+// "Where does the first comment start, at or after `from`", skipping string and
+// char literals so `let s = "// not a comment";` is code. `endOfLiteral` is
+// `brackets`'s, not a second copy: a language whose quote rules are wrong
+// should be wrong in one place.
 export function nextComment(text: string, syntax: CommentSyntax, from: number): CommentHit | undefined {
   let i = from;
   while (i < text.length) {
-    const doc = openerAt(text, i, syntax.doc);
-    if (doc !== undefined) {
-      const close = text.indexOf(doc, i + doc.length);
-      const end = close < 0 ? text.length : close + doc.length;
-      if (ledAt(text, i)) {
-        return { index: i, kind: "doc", led: true, end, closed: close >= 0 };
-      }
-      i = end;
-      continue;
+    const hit = commentAt(text, syntax, i);
+    if (hit !== undefined) {
+      return hit;
     }
-    // `opensLineComment` is `brackets`'s, for the reason `endOfLiteral` is: a
-    // `//` this scanner calls a comment and the bracket scan does not (or the
-    // other way round) is two modules disagreeing about the same character.
-    const line = openerAt(text, i, syntax.line);
-    if (line !== undefined && opensLineComment(text, i, line)) {
-      const nl = text.indexOf("\n", i);
-      return {
-        index: i,
-        kind: "line",
-        led: ledAt(text, i),
-        end: nl < 0 ? text.length : nl + 1,
-        closed: nl >= 0,
-      };
-    }
-    const block = syntax.block.find((pair) => text.startsWith(pair[0], i));
-    if (block !== undefined) {
-      const close = text.indexOf(block[1], i + block[0].length);
-      return {
-        index: i,
-        kind: "block",
-        led: ledAt(text, i),
-        end: close < 0 ? text.length : close + block[1].length,
-        closed: close >= 0,
-      };
-    }
-    if (syntax.quotes.includes(text[i])) {
-      i = endOfLiteral(text, i) + 1;
-      continue;
-    }
-    i++;
+    const literalEnd = endOfPlainLiteral(text, syntax, i);
+    i = literalEnd < 0 ? i + 1 : literalEnd;
   }
   return undefined;
 }

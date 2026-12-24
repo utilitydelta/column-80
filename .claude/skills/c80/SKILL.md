@@ -30,9 +30,9 @@ Workspace-only lookup across all 5 languages (auto-detects workspace languages w
 
 ### `c80 outline` — File & Directory Skeleton
 ```bash
-c80 outline <file|dir...> [--exported|--all] [--no-doc] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--json]
+c80 outline <file|dir...> [--exported|--all] [--no-doc|--comments] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--json]
 ```
-Prints 1-based `L<start>-L<end>` spans, compact signatures, doc summaries, and barrel re-exports (`kind: "reexport"`). Directories default to `--exported --depth 1` (pass `--all` to show non-exported items; max 60 files, production-first). `--match <re>` (case-insensitive) and `--kind <kinds>` filter before budget compaction without collapsing nested members. Defaults to `--depth 2` on files and progressively compacts on overflow: every symbol stays before any doc, then doc summaries fill the spare bytes. `--no-doc` leaves docs out.
+Prints 1-based `L<start>-L<end>` spans, compact signatures, doc summaries, and barrel re-exports (`kind: "reexport"`). Directories default to `--exported --depth 1` (pass `--all` to show non-exported items; max 60 files, production-first). `--match <re>` (case-insensitive) and `--kind <kinds>` filter before budget compaction without collapsing nested members. Defaults to `--depth 2` on files and progressively compacts on overflow: every symbol stays before any doc, then doc summaries fill the spare bytes. `--no-doc` leaves docs out. `--comments` is for indexing tools, not for reading code: it needs `--json` and prints everything, which your shell will cut off.
 
 ### `c80 body` — Surgical Symbol Extraction
 ```bash

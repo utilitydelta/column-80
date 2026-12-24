@@ -1,7 +1,7 @@
 /**
  * Zero-dependency C# lexical scanner for string and char literals.
  *
- * Shared between `addressing.ts` and `testSite.ts` so both stay acyclic.
+ * Shared by the CLI scanners and the body-comment harvest (`scaffold.ts`).
  */
 
 type CSharpInterpolationMode = "regular" | "verbatim" | "raw";

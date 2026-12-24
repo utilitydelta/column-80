@@ -1,6 +1,7 @@
 /**
- * One-line doc-comment summaries for `c80 outline` and `c80 shape`:
- * whole sentences from the first paragraph, never a mid-sentence line break.
+ * Doc-comment text for `c80 outline` and `c80 shape`: one-line summaries (whole
+ * sentences from the first paragraph, never a mid-sentence line break), and the
+ * whole comment for `outline --comments`.
  */
 
 export const MAX_DOC_SUMMARY_CHARS = 240;
@@ -114,4 +115,28 @@ export function summarizeDocLines(docLines: readonly string[]): string | undefin
   const ends = sentenceEnds(text);
   const onFirstLine = ends.filter((offset) => offset <= first.length);
   return clampDocSummary(text.slice(0, onFirstLine[onFirstLine.length - 1] ?? ends[0] ?? text.length));
+}
+
+/** The whole of a doc comment whose markers are already off: shared indentation
+ *  and outer blank lines removed, line and paragraph breaks kept, no cap.
+ *  `openerLine` says line 0 follows the comment's opener, so its indentation
+ *  says nothing about the rest. */
+export function dedentDocLines(docLines: readonly string[], openerLine = false): string | undefined {
+  const lines = docLines.map((line) => line.trimEnd());
+  let shared: string | undefined;
+  for (const line of lines.slice(openerLine ? 1 : 0)) {
+    if (line !== "") {
+      const indent = line.slice(0, line.length - line.trimStart().length);
+      shared ??= indent;
+      while (!indent.startsWith(shared)) {
+        shared = shared.slice(0, -1);
+      }
+    }
+  }
+  const text = lines
+    .map((line, i) => (openerLine && i === 0 ? line.trimStart() : line.slice(shared?.length ?? 0)))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/^\n+|\n+$/g, "");
+  return text === "" ? undefined : text;
 }

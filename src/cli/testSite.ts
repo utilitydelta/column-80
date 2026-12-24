@@ -5,7 +5,7 @@
  */
 import * as path from "path";
 import { classifyTestNode } from "../core/testClassify";
-import { skipCSharpStringOrChar } from "./csharpLex";
+import { skipCSharpStringOrChar } from "../core/csharpLex";
 import { canonicalRoot } from "./paths";
 
 export interface LineSpan0 {

@@ -90,7 +90,7 @@ Commands:
   shape <TypeName|file::Type...> [--file <path|dir>|--lang <id>] [--no-doc] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   callers <target...> [--lang <id>] [--no-tests] [--usages] [--context <n>] [--reach] [--max-callers <n>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   refs <target...> [--lang <id>] [--no-tests] [--no-def] [--context <n>] [--max-refs <n>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
-  outline <file|dir...> [--exported|--all] [--no-doc] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
+  outline <file|dir...> [--exported|--all] [--no-doc|--comments] [--depth <n>] [--match <regex>] [--kind <kinds>] [--budget <tokens>] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   body <target...> [--lang <id>] [--no-doc] [--max-lines <n>] [--context <n>] [--budget <tokens>] [--raw] [--with-imports] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   pack <target> [--budget <tokens>] [--max-types <n>] [--max-lines <n>] [--max-callers <n>] [--context <n>] [--with-imports] [--no-shapes] [--no-reach] [--no-callers] [--no-tests] [--usages] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   skill [--pointer] [--install [--target auto|all|claude|agents] [--dir <path>]] [--json]
@@ -104,6 +104,7 @@ Notes:
   --actor <id>       Explicit actor label on recorded commands (overrides C80_AGENT_ID and session env vars; on stats, filters by actor)
   --budget <tokens>  Shell-safe default 2200 on shape/body, 2000 on find/callers/refs/outline/pack (0 = explicit unlimited escape hatch; narrow truncated queries with --max-lines, --match, --kind, --no-tests, or smaller batches)
   shape              Accepts bare TypeName or inline <file>::<Type> targets and --file <path|dir> directory scoping
+  outline            --comments is for indexing tools: needs --json, adds docText and bodyComments, never truncates or caps files
   pack               --no-tests with --no-callers is ignored with a warning in meta.warnings
 
 Options:
@@ -1308,6 +1309,7 @@ async function main(): Promise<void> {
     const files: string[] = [];
     let exportedOnly = false;
     let noDoc = false;
+    let comments = false;
     let exportedSpecified = false;
     let allSpecified = false;
     let depth = DEFAULT_OUTLINE_DEPTH;
@@ -1332,6 +1334,10 @@ async function main(): Promise<void> {
       }
       if (arg === "--no-doc") {
         noDoc = true;
+        continue;
+      }
+      if (arg === "--comments") {
+        comments = true;
         continue;
       }
       if (arg === "--exported") {
@@ -1429,6 +1435,20 @@ async function main(): Promise<void> {
       return;
     }
 
+    const commentsConflict = !comments
+      ? undefined
+      : !json
+        ? "--comments needs --json"
+        : noDoc
+          ? "--comments and --no-doc cannot be combined"
+          : budget > 0 && budgetSpecified
+            ? "--comments output is never truncated; drop --budget or pass --budget 0"
+            : undefined;
+    if (commentsConflict !== undefined) {
+      await emitUsageError("outline", commentsConflict, json, rest, root, files[0], actor);
+      return;
+    }
+
     const outcome = await runOutline({
       files,
       exportedOnly,
@@ -1436,6 +1456,7 @@ async function main(): Promise<void> {
       depth,
       depthSpecified,
       ...(noDoc ? { noDoc: true } : {}),
+      ...(comments ? { comments: true } : {}),
       ...(match !== undefined ? { match } : {}),
       ...(kind !== undefined ? { kind } : {}),
       budget,

@@ -43,6 +43,9 @@ export interface OutlineOptions {
   depthSpecified?: boolean;
   /** `--no-doc`: no doc summaries. */
   noDoc?: boolean;
+  /** `--comments`: whole doc text and body comments, for indexing tools. An
+   *  index must have no holes, so nothing is budgeted and directories are not capped. */
+  comments?: boolean;
   match?: string;
   kind?: string;
   root?: string;
@@ -316,7 +319,9 @@ function mapDaemonOutlineItem(raw: DaemonOutlineBatchItem, fallbackFile: string)
   };
 }
 
-export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> {
+export async function runOutline(rawOpts: OutlineOptions): Promise<OutlineOutcome> {
+  const opts = rawOpts.comments === true ? { ...rawOpts, budget: 0, budgetSpecified: true } : rawOpts;
+  const maxDirFiles = opts.comments === true ? Number.MAX_SAFE_INTEGER : DEFAULT_OUTLINE_DIR_MAX_FILES;
   const started = Date.now();
   const cwdRoot = canonicalRoot(process.cwd());
   let explicitRoot = opts.root !== undefined ? canonicalRoot(opts.root) : undefined;
@@ -423,7 +428,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
     const dirPaths = resolvedInputs.filter((e) => e.stat?.isDirectory() === true).map((e) => e.abs);
     const discoveredCanon = new Set<string>();
     const collected = collectOutlineDirectoryFiles(dirPaths, workspaceRoot, {
-      maxFiles: DEFAULT_OUTLINE_DIR_MAX_FILES,
+      maxFiles: maxDirFiles,
       outDiscovered: discoveredCanon,
     });
     const seenCanon = new Set(collected.files.map((f) => f.file));
@@ -470,7 +475,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
       }
       discoveredCanon.add(canon);
       extraTotal += 1;
-      if (seenCanon.size >= DEFAULT_OUTLINE_DIR_MAX_FILES) {
+      if (seenCanon.size >= maxDirFiles) {
         extraCapOmitted += 1;
         continue;
       }
@@ -583,6 +588,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
           ...(matchPattern !== undefined ? { match: matchPattern } : {}),
           ...(kindFilter !== undefined ? { kinds: kindFilter } : {}),
           ...(opts.noDoc === true ? { noDoc: true } : {}),
+          ...(opts.comments === true ? { comments: true } : {}),
           waitReadyMs: opts.waitReadyMs,
           noWait: opts.noWait,
         },
@@ -697,6 +703,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
           ...(matchPattern !== undefined ? { match: matchPattern } : {}),
           ...(kindFilter !== undefined ? { kinds: kindFilter } : {}),
           ...(opts.noDoc === true ? { noDoc: true } : {}),
+          ...(opts.comments === true ? { comments: true } : {}),
           waitReadyMs: opts.waitReadyMs,
           noWait: opts.noWait,
         },
@@ -891,6 +898,7 @@ export async function runOutline(opts: OutlineOptions): Promise<OutlineOutcome> 
         ...(matchPattern !== undefined ? { match: matchPattern } : {}),
         ...(kindFilter !== undefined ? { kinds: kindFilter } : {}),
         ...(opts.noDoc === true ? { noDoc: true } : {}),
+        ...(opts.comments === true ? { comments: true } : {}),
         waitReadyMs: opts.waitReadyMs,
         noWait: opts.noWait,
       },

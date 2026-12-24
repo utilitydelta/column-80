@@ -14,8 +14,23 @@
  * Pure: no vscode, no clock, no I/O.
  */
 
-import { BracketSyntax, endOfLiteral, scanBrackets } from "./brackets";
-import { CommentHit, CommentSyntax, commentSyntaxFor, nextComment } from "./fimComment";
+import { BracketSyntax } from "./brackets";
+import {
+  createTsRegexLexState,
+  endOfTsWord,
+  RUST_CHAR_LIT_RE,
+  skipQuotedString,
+  skipRustRawString,
+  skipTsRegexLiteral,
+  skipTsTemplate,
+  tsLexOnIdent,
+  tsLexOnIncDec,
+  tsLexOnPunct,
+  tsLexOnValueEnd,
+  TsRegexLexState,
+} from "./codeLiterals";
+import { skipCSharpStringOrChar } from "./csharpLex";
+import { commentAt, CommentHit, CommentSyntax, commentSyntaxFor, endOfPlainLiteral } from "./fimComment";
 import { TS_LANGUAGE_IDS, TS_TYPE_GROUP_HEAD } from "./tsExtraction";
 
 export interface ScaffoldHarvest {
@@ -73,28 +88,151 @@ export function bodyCommentHits(bodyText: string, languageId: string, bodyIndent
   if (syntax === undefined) {
     return [];
   }
-  const atBodyDepth =
-    languageId === "python"
-      ? pyBodyDepthTest(bodyText, bodyIndent, syntax)
-      : braceBodyDepthTest(bodyText, languageId, syntax);
-
+  const pyAtBodyDepth = languageId === "python" ? pyBodyDepthTest(bodyText, bodyIndent, syntax) : undefined;
   const hits: BodyCommentHit[] = [];
-  let from = 0;
-  for (;;) {
-    const hit = nextComment(bodyText, syntax, from);
-    if (hit === undefined) {
-      break;
-    }
-    from = hit.end;
-    // A Python docstring is not scaffolding. It is the doc channel already, read
-    // as the spec and preserved outside the span, and harvesting it would put
-    // the same words on the prompt twice.
-    if (hit.kind === "doc") {
+  // The openers the text so far leaves unclosed. A closer with no opener of its
+  // own is ignored: the function's own `}` ends the text.
+  const open: string[] = [];
+  walkCode(bodyText, syntax, languageId, {
+    comment: (hit) => {
+      // A Python docstring is not scaffolding. It is the doc channel already,
+      // read as the spec and preserved outside the span, and harvesting it would
+      // put the same words on the prompt twice.
+      if (hit.kind !== "doc") {
+        const atBodyDepth = pyAtBodyDepth !== undefined ? pyAtBodyDepth(hit.index) : open.length === 0;
+        hits.push({ hit, lines: commentLines(bodyText, hit, syntax), atBodyDepth });
+      }
+    },
+    code: (start, _end, literal) => {
+      const ch = bodyText[start];
+      if (literal) {
+        return;
+      }
+      if (CLOSER_OF[ch] !== undefined) {
+        open.push(CLOSER_OF[ch]);
+      } else if (open.length > 0 && open[open.length - 1] === ch) {
+        open.pop();
+      }
+    },
+  });
+  return hits;
+}
+
+const CLOSER_OF: { readonly [opener: string]: string | undefined } = { "(": ")", "[": "]", "{": "}" };
+
+interface CodeVisitor {
+  comment?(hit: CommentHit): void;
+  /** One code token: a literal, a TypeScript word or number, or a single
+   *  non-blank character. Return true to stop the walk. */
+  code(start: number, end: number, literal: boolean): boolean | void;
+}
+
+// One forward pass over code: every comment, every literal as one token, every
+// other character. Both questions this module asks (where the body opens, how
+// deep a comment sits) run on it, so they cannot disagree about a quote.
+function walkCode(text: string, syntax: CommentSyntax, languageId: string, visit: CodeVisitor): void {
+  const lex = TS_LANGUAGE_IDS.has(languageId) ? createTsRegexLexState() : undefined;
+  let i = 0;
+  while (i < text.length) {
+    if (text[i].trim() === "") {
+      if (lex !== undefined && text[i] === "\n") {
+        lex.sawNewline = true;
+      }
+      i++;
       continue;
     }
-    hits.push({ hit, lines: commentLines(bodyText, hit, syntax), atBodyDepth: atBodyDepth(hit.index) });
+    // A regex is tested before a comment: the `//` in `/[//]/` is neither.
+    const regexEnd = lex !== undefined ? tsRegexEnd(text, i, lex) : -1;
+    const hit = regexEnd < 0 ? commentAt(text, syntax, i) : undefined;
+    if (hit !== undefined) {
+      visit.comment?.(hit);
+      if (lex !== undefined && text.slice(hit.index, hit.end).includes("\n")) {
+        lex.sawNewline = true;
+      }
+      i = hit.end;
+      continue;
+    }
+    const literalEnd = regexEnd >= 0 ? regexEnd : endOfCodeLiteral(text, i, syntax, languageId);
+    let end = literalEnd;
+    if (literalEnd >= 0) {
+      if (lex !== undefined) {
+        tsLexOnValueEnd(lex);
+      }
+    } else {
+      end = lex !== undefined ? tsTokenEnd(text, i, lex) : i + 1;
+    }
+    if (visit.code(i, end, literalEnd >= 0) === true) {
+      return;
+    }
+    i = end;
   }
-  return hits;
+}
+
+// JSX has no regex: `</p>` and `{...props} />` are markup.
+function tsRegexEnd(text: string, i: number, lex: TsRegexLexState): number {
+  if (text[i] !== "/" || !lex.allowRegex || text[i - 1] === "<") {
+    return -1;
+  }
+  if (text[i + 1] === ">" && text.slice(0, i).trimEnd().endsWith("}")) {
+    return -1;
+  }
+  return skipTsRegexLiteral(text, i);
+}
+
+// Consumes one TypeScript word, number or punctuator, and tells the lexer.
+function tsTokenEnd(text: string, i: number, lex: TsRegexLexState): number {
+  const wordEnd = endOfTsWord(text, i);
+  if (wordEnd >= 0) {
+    tsLexOnIdent(lex, text.slice(i, wordEnd));
+    return wordEnd;
+  }
+  if (/[0-9]/.test(text[i])) {
+    let end = i + 1;
+    while (end < text.length && /[0-9A-Za-z_]/.test(text[end])) {
+      end++;
+    }
+    tsLexOnValueEnd(lex);
+    return end;
+  }
+  if ((text[i] === "+" || text[i] === "-") && text[i + 1] === text[i]) {
+    tsLexOnIncDec(lex);
+    return i + 2;
+  }
+  tsLexOnPunct(lex, text[i], text[i + 1] ?? "");
+  return i + 1;
+}
+
+// Offset just past the literal starting at `i`, by the language's own rules, or
+// -1 when none starts there.
+function endOfCodeLiteral(text: string, i: number, syntax: CommentSyntax, languageId: string): number {
+  const ch = text[i];
+  if (languageId === "csharp") {
+    return skipCSharpStringOrChar(text, i);
+  }
+  if (languageId === "rust") {
+    // `'` is a lifetime tick unless the text has char-literal shape.
+    if (ch === "'") {
+      const shape = RUST_CHAR_LIT_RE.exec(text.slice(i, i + 12));
+      return shape === null ? -1 : i + shape[0].length;
+    }
+    const rawEnd = skipRustRawString(text, i);
+    if (rawEnd >= 0) {
+      return rawEnd;
+    }
+  } else if (languageId === "go" && ch === "`") {
+    const close = text.indexOf("`", i + 1);
+    return close < 0 ? text.length : close + 1;
+  } else if (TS_LANGUAGE_IDS.has(languageId)) {
+    if (ch === "`") {
+      return skipTsTemplate(text, i);
+    }
+    if (ch === "'" || ch === '"') {
+      // A string ends on its own line. An apostrophe in JSX text is not one.
+      const end = Math.min(text.length, skipQuotedString(text, i));
+      return text.slice(i, end).replace(/\\\r?\n/g, "").includes("\n") ? i + 1 : end;
+    }
+  }
+  return endOfPlainLiteral(text, syntax, i);
 }
 
 /**
@@ -122,83 +260,93 @@ export function bodyTextOfSpan(spanText: string, languageId: string, spanStartsI
   // language opens at the declaration's `{`; a `{` in a destructured parameter
   // or a generic argument sits at depth > 0 and is skipped for that reason.
   const opener = languageId === "python" ? ":" : "{";
-  const at = firstAtDepthZero(spanText, syntax, opener, languageId);
+  const at = bodyOpenerAt(spanText, syntax, opener, languageId);
   return at < 0 ? "" : spanText.slice(at + 1);
 }
 
-// The first `opener` the text reaches with no bracket left open, skipping string
-// literals and comments. `nextComment` is the comment scanner the FIM rules run
-// on, not a second copy, and `endOfLiteral` is `brackets`'s for the same reason.
+// The first `opener` the text reaches with no bracket left open, skipping
+// literals and comments.
 //
 // Language rules on top:
 // - A C# `=>` reached before any body `{` is an expression body. The body is the
 //   expression after it, so the index returned is the `>`. A `{` after it (a
 //   switch expression, an object initializer) sits inside that expression.
-// - A TypeScript `{` after a type-position token is a braced type
-//   (`Promise<{ ok: boolean }> {`), counted as depth like any bracket. The token
-//   test reads code only: `// TODO:` before an Allman brace is a comment, and
-//   its colon must not turn the body into a type group.
+// - A `{` that opens a braced type is depth like any bracket. The code before it
+//   says so in most cases (`Promise<{ ok: boolean }>`, Go's `interface{}`). In
+//   TypeScript `=> {` is a body in `(a) => {` and a type in
+//   `f(): (a) => { b: string } {`, so there the code after the matching `}`
+//   decides: only a type is followed by more signature. Rust's braced const
+//   generic (`-> Vec<u8, { N }> {`) is told apart the same way. Both tests read code
+//   only: `// TODO:` before an Allman brace must not turn the body into a type.
 // - A TypeScript span with no body `{` is a concise arrow (`(a) => a + 1;`),
 //   whose body starts after the LAST depth-0 `=>`, so a function-type annotation
 //   (`const f: (a: number) => number = ...`) is skipped.
-function firstAtDepthZero(text: string, syntax: CommentSyntax, opener: string, languageId: string): number {
+function bodyOpenerAt(text: string, syntax: CommentSyntax, opener: string, languageId: string): number {
   const csharp = languageId === "csharp";
   const typescript = TS_LANGUAGE_IDS.has(languageId);
-  let hit = nextComment(text, syntax, 0);
+  const typeHead = typescript ? TS_TYPE_GROUP_HEAD : languageId === "go" ? GO_TYPE_GROUP_HEAD : undefined;
   let depth = 0;
   // Just past the last code character so far: not whitespace, not a comment.
   let codeEnd = 0;
   let lastArrow = -1;
-  for (let i = 0; i < text.length; i++) {
-    while (hit !== undefined && hit.index < i) {
-      hit = nextComment(text, syntax, i);
-    }
-    if (hit !== undefined && hit.index === i) {
-      i = hit.end - 1;
-      continue;
-    }
-    const ch = text[i];
-    if (syntax.quotes.includes(ch)) {
-      i = endOfLiteral(text, i);
-      codeEnd = i + 1;
-      continue;
-    }
-    if (depth === 0 && ch === "=" && text[i + 1] === ">") {
-      if (csharp) {
-        return i + 1;
+  const looksAhead = typescript || languageId === "rust";
+  // A `{` that is the body unless what follows its `}` says type.
+  let candidate = -1;
+  let found = -1;
+  walkCode(text, syntax, languageId, {
+    code: (start, end, literal) => {
+      const previousEnd = codeEnd;
+      codeEnd = end;
+      if (candidate >= 0 && depth === 0) {
+        if (literal || !(typescript ? continuesTsSignature(text, previousEnd, start) : ">,".includes(text[start]))) {
+          return true;
+        }
+        candidate = -1;
       }
-      lastArrow = i + 1;
-      i++;
-      codeEnd = i + 1;
-      continue;
-    }
-    if (ch === "(" || ch === "[" || ch === "{") {
-      if (ch === opener && depth === 0 && !(typescript && TS_TYPE_GROUP_HEAD.test(text.slice(0, codeEnd)))) {
-        return i;
+      if (literal) {
+        return false;
       }
-      depth++;
-    } else if (ch === ")" || ch === "]" || ch === "}") {
-      depth = Math.max(0, depth - 1);
-    } else if (ch === opener && depth === 0) {
-      return i;
-    }
-    if (ch.trim() !== "") {
-      codeEnd = i + 1;
-    }
+      const ch = text[start];
+      if (depth === 0 && ch === "=" && text[start + 1] === ">") {
+        if (csharp) {
+          found = start + 1;
+          return true;
+        }
+        lastArrow = start + 1;
+      }
+      if (ch === "(" || ch === "[" || ch === "{") {
+        // The longest head is `interface`; slicing keeps the test O(1).
+        const head = text.slice(Math.max(0, previousEnd - 10), previousEnd);
+        if (ch === opener && depth === 0 && typeHead?.test(head) !== true) {
+          if (!looksAhead) {
+            found = start;
+            return true;
+          }
+          candidate = start;
+        }
+        depth++;
+      } else if (ch === ")" || ch === "]" || ch === "}") {
+        depth = Math.max(0, depth - 1);
+      } else if (ch === opener && depth === 0) {
+        found = start;
+        return true;
+      }
+      return false;
+    },
+  });
+  if (candidate >= 0) {
+    return candidate;
   }
-  return typescript ? lastArrow : -1;
+  return found < 0 && typescript ? lastArrow : found;
 }
 
-// Brace languages count depth off the one bracket scan. `blockComment` is passed
-// because `/* step 1 { */` is a comment, not an unclosed brace, and comment-shaped
-// scaffolding is exactly the input this harvest invites.
-function braceBodyDepthTest(
-  bodyText: string,
-  languageId: string,
-  syntax: CommentSyntax,
-): (index: number) => boolean {
-  const bracketSyntax = bracketSyntaxFrom(syntax, languageId);
-  return (index) => scanBrackets(bodyText.slice(0, index), bracketSyntax).stack.length === 0;
+const GO_TYPE_GROUP_HEAD = /\b(?:interface|struct)$/;
+
+// Whether the code at `at`, the first after a `}` ending at `closeEnd`, carries
+// on a signature. Nothing here can follow a function body, except that `[` on a
+// later line opens the next class member.
+function continuesTsSignature(text: string, closeEnd: number, at: number): boolean {
+  return "|&={:".includes(text[at]) || (text[at] === "[" && !text.slice(closeEnd, at).includes("\n"));
 }
 
 // The comment table already names each language's line openers, block pairs and

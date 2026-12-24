@@ -24,7 +24,7 @@ const { mod, cleanup } = bundleCore(
   [
     'export { isIgnoredWorkspaceDepDir, isIgnoredScanDir } from "../src/cli/ignoreDirs";',
     'export { isTestFilePath, queryNamesTestContainer, findCSharpTestMethodSpans, isTestReferenceSite } from "../src/cli/testSite";',
-    'export { skipCSharpStringOrChar } from "../src/cli/csharpLex";',
+    'export { skipCSharpStringOrChar } from "../src/core/csharpLex";',
     'export { callersWithExtractor, isWorkspaceOwnedFile, isTestCaller } from "../src/cli/callersCore";',
     'export { resolveCallableTarget, resolveAnySymbolTarget } from "../src/cli/addressing";',
     'export { isWorkspaceOwnedFindFile } from "../src/cli/findCore";',
