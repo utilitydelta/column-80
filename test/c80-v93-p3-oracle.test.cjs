@@ -22,7 +22,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
 
-const EXPECTED_VERSION = "0.9.0";
+const EXPECTED_VERSION = "0.10.0";
 const EXPECTED_PKG_NAME = "@utilitydelta/c80";
 const EXPECTED_TARBALL_NAME = `utilitydelta-c80-${EXPECTED_VERSION}.tgz`;
 const EXPECTED_TARBALL_ENTRIES = [
