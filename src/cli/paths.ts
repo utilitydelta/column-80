@@ -123,6 +123,14 @@ export function canonicalRoot(root: string): string {
   }
 }
 
+/** Strict canonical path-boundary check. Trailing `path.sep` prevents sibling
+ *  prefix collisions such as `/tmp/ws` matching `/tmp/ws-external/file.ts`. */
+export function isInsideWorkspace(candidatePath: string, canonicalWorkspaceRoot: string): boolean {
+  const realCandidate = canonicalRoot(candidatePath);
+  const realRoot = canonicalRoot(canonicalWorkspaceRoot);
+  return realCandidate === realRoot || realCandidate.startsWith(`${realRoot}${path.sep}`);
+}
+
 export type ExplicitRootValidation =
   | { ok: true; canonical: string }
   | { ok: false; code: "not-found"; message: string };

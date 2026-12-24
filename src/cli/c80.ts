@@ -104,7 +104,7 @@ Notes:
   --actor <id>       Explicit actor label on recorded commands (overrides C80_AGENT_ID and session env vars; on stats, filters by actor)
   --budget <tokens>  Shell-safe default 2200 on shape/body, 2000 on find/callers/refs/outline/pack (0 = explicit unlimited escape hatch; narrow truncated queries with --max-lines, --match, --kind, --no-tests, or smaller batches)
   shape              Accepts bare TypeName or inline <file>::<Type> targets and --file <path|dir> directory scoping
-  outline            --comments is for indexing tools: needs --json, adds docText and bodyComments, never truncates or caps files.
+  outline            --comments is for indexing tools: needs --json, adds docText, bodyComments and isTest, never truncates or caps files.
                      --comments covers only the symbols outline returns. For a complete index pass --all --depth 6.
                      At the directory default of depth 1, methods are left out.
   pack               --no-tests with --no-callers is ignored with a warning in meta.warnings

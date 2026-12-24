@@ -1552,6 +1552,19 @@ export function findCSharpTestMethodSpans(lines: readonly string[], filePath: st
   return spans;
 }
 
+/** The test items inside a file whose path does not make it a test file. Only
+ *  Rust and C# mark tests in the source; the others go by path alone. */
+export function findTestSpans(languageId: string, filePath: string, lines: readonly string[]): LineSpan0[] {
+  if (languageId === "rust") {
+    return scanRustTestSpans(lines, true, true);
+  }
+  return languageId === "csharp" ? findCSharpTestMethodSpans(lines, filePath) : [];
+}
+
+export function isInSpans(spans: readonly LineSpan0[], line0: number): boolean {
+  return spans.some((span) => line0 >= span.startLine0 && line0 <= span.endLine0);
+}
+
 /** Deterministic 5-language test-site classifier for reference lines, sharing
  *  file/directory rules with `isTestFilePath` plus brace-balanced Rust
  *  `#[cfg(test)]`/`#[test]` and C# `[Fact]`/`[Theory]`/`[Test]`/`[TestMethod]`/
@@ -1572,21 +1585,11 @@ export function isTestReferenceSite(input: {
   if (input.lines === undefined) {
     return false;
   }
-  if (input.languageId === "rust") {
-    let spans = input.rustCfgTestCache?.get(input.filePath);
-    if (spans === undefined) {
-      spans = scanRustTestSpans(input.lines, true, true);
-      input.rustCfgTestCache?.set(input.filePath, spans);
-    }
-    return spans.some((span) => input.line0 >= span.startLine0 && input.line0 <= span.endLine0);
+  const cache = input.languageId === "rust" ? input.rustCfgTestCache : input.csharpTestSpanCache;
+  let spans = cache?.get(input.filePath);
+  if (spans === undefined) {
+    spans = findTestSpans(input.languageId, input.filePath, input.lines);
+    cache?.set(input.filePath, spans);
   }
-  if (input.languageId === "csharp") {
-    let spans = input.csharpTestSpanCache?.get(input.filePath);
-    if (spans === undefined) {
-      spans = findCSharpTestMethodSpans(input.lines, input.filePath);
-      input.csharpTestSpanCache?.set(input.filePath, spans);
-    }
-    return spans.some((span) => input.line0 >= span.startLine0 && input.line0 <= span.endLine0);
-  }
-  return false;
+  return isInSpans(spans, input.line0);
 }

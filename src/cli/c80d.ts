@@ -2909,6 +2909,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
       if (projectRoot === "" || languageId === "" || file === "") {
         throw new Error("outline needs projectRoot, languageId, and file");
       }
+      const workspaceRoot = resolveProjectRootParam(params.workspaceRoot) ?? repoRoot;
       if (!(await ensureReady(params, projectRoot, languageId))) {
         return { warming: true, languageId, projectRoot };
       }
@@ -2942,6 +2943,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
           depthSpecified,
           ...(params.noDoc === true ? { noDoc: true } : {}),
           ...(params.comments === true ? { comments: true } : {}),
+          workspaceRoot,
           ...(match !== undefined ? { match } : {}),
           ...(kinds !== undefined && kinds.length > 0 ? { kinds } : {}),
         }),
@@ -3099,6 +3101,7 @@ async function dispatch(request: DaemonRequest): Promise<unknown> {
                   depthSpecified,
                   ...(params.noDoc === true ? { noDoc: true } : {}),
                   ...(params.comments === true ? { comments: true } : {}),
+                  workspaceRoot,
                   budget: 0,
                   ...(match !== undefined ? { match } : {}),
                   ...(kinds !== undefined && kinds.length > 0 ? { kinds } : {}),

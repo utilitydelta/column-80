@@ -60,7 +60,8 @@ import { clampDocSummary, dedentDocLines, sliceUtf16Safe, summarizeDocLines } fr
 import { languageForFile } from "./language";
 import { findStrictLeadingTriviaStart } from "./leadingTrivia";
 import { isIgnoredScanDir } from "./ignoreDirs";
-import { canonicalRoot } from "./paths";
+import { canonicalRoot, isInsideWorkspace } from "./paths";
+import { findTestSpans, isInSpans, isTestFilePath } from "./testSite";
 import {
   scanRustWrapperMacros,
   type RustMacroHostContainer,
@@ -99,6 +100,8 @@ export interface OutlineSymbol {
   /** `--comments`, callables only: comments at the body's own depth, one entry
    *  per comment line, in source order. */
   bodyComments?: string[];
+  /** `--comments`: present when `defLine` is test code by the rules of `--no-tests`. */
+  isTest?: true;
   /** Count of collapsed nested members when depth-2 compaction omitted `children`. */
   childCount?: number;
   children?: OutlineSymbol[];
@@ -135,8 +138,10 @@ export interface OutlineParams {
   depthSpecified?: boolean;
   /** `--no-doc`: leave doc summaries out, so they cost no budget. */
   noDoc?: boolean;
-  /** `--comments`: add `docText` and `bodyComments`. Callers pass `budget: 0`. */
+  /** `--comments`: add `docText`, `bodyComments` and `isTest`. Callers pass `budget: 0`. */
   comments?: boolean;
+  /** Folder names count towards `isTest` only below this root. */
+  workspaceRoot?: string;
   /** Optional case-insensitive JavaScript regex pattern (`--match <regex>`). */
   match?: string;
   /** Optional canonical symbol kind filter (`--kind <kinds>`). */
@@ -2880,6 +2885,15 @@ function pruneToDepth(node: BuiltOutlineNode, currentDepth: number, maxDepth: nu
   return base;
 }
 
+function markTests(symbols: readonly OutlineSymbol[], isTestLine: (line0: number) => boolean): void {
+  for (const symbol of symbols) {
+    if (isTestLine(symbol.defLine - 1)) {
+      symbol.isTest = true;
+    }
+    markTests(symbol.children ?? [], isTestLine);
+  }
+}
+
 function filterExportedNodes(nodes: readonly BuiltOutlineNode[]): BuiltOutlineNode[] {
   const out: BuiltOutlineNode[] = [];
   for (const node of nodes) {
@@ -3589,6 +3603,13 @@ export async function outlineWithExtractor(
   }
   if (params.noDoc === true) {
     allTopLevel = withoutOutlineDocs(allTopLevel);
+  }
+  if (params.comments === true) {
+    const root = params.workspaceRoot ?? "";
+    const inWorkspace = root !== "" && isInsideWorkspace(canonFile, root);
+    const wholeFile = isTestFilePath(params.languageId, canonFile, root, inWorkspace);
+    const spans = wholeFile ? [] : findTestSpans(params.languageId, canonFile, lines);
+    markTests(allTopLevel, (line0) => wholeFile || isInSpans(spans, line0));
   }
 
   const budget = Number.isInteger(params.budget) && params.budget > 0 ? params.budget : 0;

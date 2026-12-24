@@ -59,7 +59,9 @@ export {
   type LineSpan0,
 };
 import { findCSharpTopLevelArrow } from "./outlineCore";
-import { canonicalRoot } from "./paths";
+import { canonicalRoot, isInsideWorkspace } from "./paths";
+
+export { isInsideWorkspace };
 import { csharpRestoreHealthFor, type CSharpRestoreHealth } from "./roslynDiscovery";
 import {
   checkRustFileCargoMembership,
@@ -194,14 +196,6 @@ export const CALLERS_SHELL_SAFE_BYTES = 9_500;
 const USAGE_WINDOW_MAX_CHARS = 4000;
 
 
-
-/** Strict canonical path-boundary check. Trailing `path.sep` prevents sibling
- *  prefix collisions such as `/tmp/ws` matching `/tmp/ws-external/file.ts`. */
-export function isInsideWorkspace(candidatePath: string, canonicalWorkspaceRoot: string): boolean {
-  const realCandidate = canonicalRoot(candidatePath);
-  const realRoot = canonicalRoot(canonicalWorkspaceRoot);
-  return realCandidate === realRoot || realCandidate.startsWith(`${realRoot}${path.sep}`);
-}
 
 /** True when `candidatePath` lies inside `canonicalWorkspaceRoot` AND none of
  *  its workspace-relative path segments belong to an installed dependency,
