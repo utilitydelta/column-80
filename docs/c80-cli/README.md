@@ -18,6 +18,18 @@ c80 --version
 
 ## 10-Second Agent Setup
 
+### Google Antigravity (macOS, Linux, Windows — Sandbox-Safe)
+
+Antigravity's terminal sandbox intentionally blocks Unix socket connects (`EPERM` on macOS Seatbelt), host config directories, and out-of-container pipes. Install `@utilitydelta/c80` globally first (avoid ephemeral `npx`, which cleans up its cache path), then install the native Antigravity plugin once from a normal terminal so agents use `c80` over a local stdio MCP server without weakening the sandbox:
+
+```bash
+c80 antigravity install
+```
+
+That writes `~/.gemini/config/plugins/c80/` (`plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `skills/c80/SKILL.md`), exposing 9 read-only navigation/inspection tools (`c80_find`, `c80_outline`, `c80_body`, `c80_pack`, `c80_shape`, `c80_callers`, `c80_refs`, `c80_status`, `c80_stats`, each annotated `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`) plus `c80_warm` (starts the local daemon) and `c80_verify` (runs project native compiler checks), backed by the warm local `c80d` daemon. Remove it cleanly with `c80 antigravity uninstall`. Restart Antigravity or run `agy plugin list` to verify. You can also run `c80 mcp` directly with any MCP-compatible client.
+
+### Repo-Local Skill Install (Claude Code, Codex, OpenCode)
+
 Install `SKILL.md` into your repo (auto-detecting `.claude` vs `.agents`, or pass `--target auto|all|claude|agents`), or print the skill and pointer without writing files:
 
 ```bash

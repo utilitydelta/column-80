@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`c80` `0.12.0`: native Google Antigravity plugin (`c80 antigravity install`), stdio MCP server (`c80 mcp`), and sandbox fail-fast.**
+  - `c80 mcp` serves 9 read-only navigation/inspection tools (`c80_find`, `c80_outline`, `c80_body`, `c80_pack`, `c80_shape`, `c80_callers`, `c80_refs`, `c80_status`, `c80_stats`, annotated `readOnlyHint: true`) plus `c80_warm` (starts the local daemon) and `c80_verify` (runs project native compiler checks) over newline-delimited JSON-RPC 2.0 on stdio, keeping Antigravity's terminal sandbox intact on macOS, Linux, and Windows.
+  - `c80 antigravity install` / `uninstall` manages `~/.gemini/config/plugins/c80/` (`plugin.json`, `0o600` `mcp_config.json`, `rules/AGENTS.md`, `skills/c80/SKILL.md`) with strict no-symlink-chain guards and zero daemon spawn.
+  - `ensureDaemon` / `spawnAndWaitCurrentDaemon` / `stopDaemon` fail fast on socket `EPERM`/`EACCES` (including `stat()` errors and early child exit/error) instead of stalling 15 s, leaving an unreachable `c80d` running, or unlinking a live daemon's socket/lock.
 - **`c80 outline --comments` gives indexing tools the comments of a whole repo.** With `--json`, each
   symbol carries its full doc comment (`docText`) and each function the comments at the top level of
   its body (`bodyComments`). Nothing is truncated, and a directory returns every supported file.

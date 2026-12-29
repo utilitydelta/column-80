@@ -6,7 +6,7 @@
  * Neither path ever spawns `c80d`, starts an LSP extractor, or writes stats
  * to disk.
  */
-import { peekSocketPathFor, requestOnce } from "../daemonClient";
+import { extractPermissionError, peekSocketPathFor, requestOnce } from "../daemonClient";
 import { canonicalRoot, repoRootFor } from "../paths";
 import { EXIT_OK, EXIT_REFUSAL, type CliEnvelope } from "../protocol";
 import {
@@ -311,21 +311,34 @@ export async function runStats(opts: StatsOptions): Promise<StatsOutcome> {
   }
 
   let result: StatsResult;
+  const warnings: string[] = [];
+  let permError: string | undefined;
   try {
     result = (await requestOnce(root, "stats", rpcParams, QUERY_STATS_TIMEOUT_MS)) as StatsResult;
-  } catch {
+  } catch (err) {
+    permError = extractPermissionError(err);
+    if (permError !== undefined) {
+      warnings.push(
+        `sandbox blocked connecting to c80d socket (${socketPath}): ${permError}; use c80 MCP tools in Antigravity`,
+      );
+    }
     // Never spawns. Report stopped cleanly when no live daemon answers.
     result = emptyStoppedStatsResult(socketPath);
   }
 
+  const text =
+    permError !== undefined
+      ? `blocked (${permError}) socket=${socketPath}; use c80 MCP tools in Antigravity\n${formatStatsText(result)}`
+      : formatStatsText(result);
+
   return {
     exitCode: EXIT_OK,
-    text: formatStatsText(result),
+    text,
     envelope: {
       ok: true,
       command: "stats",
       result,
-      meta: meta(root, started, opts.processStartMs),
+      meta: { ...meta(root, started, opts.processStartMs), warnings },
     },
   };
 }

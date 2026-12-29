@@ -39,6 +39,7 @@ interface SocketProbe {
   socketPath: string;
   exists: boolean;
   unsafeError?: string;
+  permissionError?: string;
 }
 
 function uid(): string {
@@ -69,7 +70,7 @@ function readOnlyCanonical(targetPath: string): string {
   }
 }
 
-function inspectExistingDir(dir: string): "missing" | "safe" | "unsafe" {
+function inspectExistingDir(dir: string): "missing" | "safe" | "unsafe" | "eperm" {
   if (process.platform === "win32") {
     return "safe";
   }
@@ -77,7 +78,11 @@ function inspectExistingDir(dir: string): "missing" | "safe" | "unsafe" {
   let st: fs.Stats;
   try {
     st = fs.lstatSync(target);
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "EPERM" || code === "EACCES") {
+      return "eperm";
+    }
     return "missing";
   }
   if (st.isSymbolicLink() || !st.isDirectory()) {
@@ -87,6 +92,19 @@ function inspectExistingDir(dir: string): "missing" | "safe" | "unsafe" {
     return "unsafe";
   }
   return "safe";
+}
+
+function statSocketExists(socketPath: string): { exists: boolean; permissionError?: string } {
+  try {
+    fs.lstatSync(socketPath);
+    return { exists: true };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "EPERM" || code === "EACCES") {
+      return { exists: false, permissionError: err instanceof Error ? err.message : code };
+    }
+    return { exists: false };
+  }
 }
 
 /** Read-only mirror of `src/cli/paths.ts` (`runtimeDir`/`baseDirFor`/`socketPathFor`):
@@ -100,9 +118,16 @@ function probeSocketPathFor(repoRoot: string): SocketProbe {
   const override = process.env.C80_RUNTIME_DIR;
   const rawBase = override && override.length > 0 ? override : path.join(os.tmpdir(), `c80-${uid()}`);
   const baseState = inspectExistingDir(rawBase);
-  const base = baseState === "unsafe" ? path.resolve(rawBase) : readOnlyCanonical(rawBase);
+  const base = baseState === "unsafe" || baseState === "eperm" ? path.resolve(rawBase) : readOnlyCanonical(rawBase);
   const candidate = path.join(base, `${key}.sock`);
   if (Buffer.byteLength(candidate) < MAX_SOCKET_BYTES) {
+    if (baseState === "eperm") {
+      return {
+        socketPath: candidate,
+        exists: false,
+        permissionError: `EPERM inspecting runtime directory: ${path.resolve(rawBase)}`,
+      };
+    }
     if (baseState === "unsafe") {
       return {
         socketPath: candidate,
@@ -113,20 +138,35 @@ function probeSocketPathFor(repoRoot: string): SocketProbe {
     if (baseState === "missing") {
       return { socketPath: candidate, exists: false };
     }
-    return { socketPath: candidate, exists: fs.existsSync(candidate) };
+    const st = statSocketExists(candidate);
+    return { socketPath: candidate, ...st };
   }
   const rawShort = path.join(
     os.tmpdir(),
     `c80-${uid()}-${crypto.createHash("sha256").update(base).digest("hex").slice(0, 8)}`,
   );
   const shortState = inspectExistingDir(rawShort);
-  const shortBase = shortState === "unsafe" ? path.resolve(rawShort) : readOnlyCanonical(rawShort);
+  const shortBase = shortState === "unsafe" || shortState === "eperm" ? path.resolve(rawShort) : readOnlyCanonical(rawShort);
   const shortSocket = path.join(shortBase, `${key}.sock`);
+  if (baseState === "eperm") {
+    return {
+      socketPath: shortSocket,
+      exists: false,
+      permissionError: `EPERM inspecting runtime directory: ${path.resolve(rawBase)}`,
+    };
+  }
   if (baseState === "unsafe") {
     return {
       socketPath: shortSocket,
       exists: false,
       unsafeError: `unsafe runtime directory: ${path.resolve(rawBase)}`,
+    };
+  }
+  if (shortState === "eperm") {
+    return {
+      socketPath: shortSocket,
+      exists: false,
+      permissionError: `EPERM inspecting runtime directory: ${path.resolve(rawShort)}`,
     };
   }
   if (shortState === "unsafe") {
@@ -139,7 +179,8 @@ function probeSocketPathFor(repoRoot: string): SocketProbe {
   if (baseState === "missing" || shortState === "missing") {
     return { socketPath: shortSocket, exists: false };
   }
-  return { socketPath: shortSocket, exists: fs.existsSync(shortSocket) };
+  const st = statSocketExists(shortSocket);
+  return { socketPath: shortSocket, ...st };
 }
 
 /** Return the expected daemon socket path for `repoRoot` without creating
@@ -158,6 +199,11 @@ export function requestOnce(
   const probe = probeSocketPathFor(repoRoot);
   if (probe.unsafeError !== undefined) {
     return Promise.reject(new Error(probe.unsafeError));
+  }
+  if (probe.permissionError !== undefined) {
+    const permErr = new Error(probe.permissionError) as Error & { code?: string };
+    permErr.code = "EPERM";
+    return Promise.reject(permErr);
   }
   if (process.platform !== "win32" && !probe.exists) {
     return Promise.reject(new Error(`no daemon socket at ${probe.socketPath}`));
@@ -231,10 +277,35 @@ interface PingProbe {
   alive: boolean;
   version?: string;
   pid?: number;
+  permissionError?: string;
 }
 
 const RESTART_LOCK_STALE_MS = 10_000;
 const CROSS_NS_RESTART_LOCK_STALE_MS = 1_500;
+
+export function extractPermissionError(err: unknown): string | undefined {
+  if (err === null || err === undefined || typeof err !== "object") {
+    return undefined;
+  }
+  const code = typeof (err as { code?: unknown }).code === "string" ? (err as { code: string }).code : undefined;
+  const message = extractErrorMessage(err);
+  if (code === "EPERM" || code === "EACCES") {
+    return message.length > 0 ? message : code;
+  }
+  if (/\b(?:EPERM|EACCES)\b/.test(message)) {
+    return message;
+  }
+  return undefined;
+}
+
+function sandboxConnectError(root: string, detail: string): Error {
+  const err = new Error(
+    `sandbox blocked connecting to c80d socket (${peekSocketPathFor(root)}): ${detail}. ` +
+      `In Antigravity, use the c80 MCP tools (set up once in a normal terminal with 'c80 antigravity install') or run outside the sandbox.`,
+  ) as Error & { code?: string };
+  err.code = "daemon-error";
+  return err;
+}
 
 async function probePing(repoRoot: string): Promise<PingProbe> {
   try {
@@ -260,8 +331,9 @@ async function probePing(repoRoot: string): Promise<PingProbe> {
       ...(version !== undefined ? { version } : {}),
       ...(pid !== undefined ? { pid } : {}),
     };
-  } catch {
-    return { alive: false };
+  } catch (err) {
+    const permissionError = extractPermissionError(err);
+    return permissionError !== undefined ? { alive: false, permissionError } : { alive: false };
   }
 }
 
@@ -342,6 +414,9 @@ export function isTransientDaemonDisconnectError(err: unknown): boolean {
     return false;
   }
   if ((err as { [DAEMON_RPC_ERROR]?: unknown })[DAEMON_RPC_ERROR] === true) {
+    return false;
+  }
+  if (extractPermissionError(err) !== undefined) {
     return false;
   }
   const code = typeof (err as { code?: unknown }).code === "string" ? (err as { code: string }).code : undefined;
@@ -750,6 +825,8 @@ async function spawnAndWaitCurrentDaemon(root: string, timeoutMs: number): Promi
   // daemon serving a different root merely because both bundles live in the
   // same repo. Resolve C80_RUNTIME_DIR before spawning so relative values
   // never diverge between the caller's cwd and the bundle directory.
+  let spawnFailure: string | undefined;
+  let exitedInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   const child = spawn(process.execPath, ["c80d.cjs", root], {
     cwd: path.dirname(daemonPath),
     detached: true,
@@ -757,12 +834,45 @@ async function spawnAndWaitCurrentDaemon(root: string, timeoutMs: number): Promi
     env: childEnv,
     windowsHide: true,
   });
+  child.once("error", (err) => {
+    spawnFailure = err instanceof Error ? err.message : String(err);
+  });
+  child.once("exit", (code, signal) => {
+    exitedInfo = { code, signal };
+  });
   child.unref();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (spawnFailure !== undefined) {
+      throw new Error(`c80d failed to spawn for ${root}: ${spawnFailure}`);
+    }
     const probe = await probePing(root);
+    if (probe.permissionError !== undefined) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // already exited
+      }
+      throw sandboxConnectError(root, probe.permissionError);
+    }
     if (probe.alive && probe.version === C80_VERSION) {
       return;
+    }
+    if (exitedInfo !== undefined) {
+      // Another racing starter may have won the lock and exited our child cleanly;
+      // probe once more before reporting an unexpected exit.
+      const recheck = await probePing(root);
+      if (recheck.permissionError !== undefined) {
+        throw sandboxConnectError(root, recheck.permissionError);
+      }
+      if (recheck.alive && recheck.version === C80_VERSION) {
+        return;
+      }
+      if (exitedInfo.code !== 0 || exitedInfo.signal !== null) {
+        throw new Error(
+          `c80d exited before listening for ${root} (code=${exitedInfo.code}, signal=${exitedInfo.signal})`,
+        );
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -788,6 +898,9 @@ export async function ensureDaemon(repoRoot: string, timeoutMs = 15_000): Promis
   const root = canonicalRoot(repoRoot);
   const deadline = Date.now() + timeoutMs;
   const initial = await probePing(root);
+  if (initial.permissionError !== undefined) {
+    throw sandboxConnectError(root, initial.permissionError);
+  }
   if (initial.alive) {
     if (initial.version === C80_VERSION) {
       return;
@@ -832,7 +945,11 @@ export async function stopDaemon(repoRoot: string, timeoutMs = 10_000): Promise<
   const root = canonicalRoot(repoRoot);
   const socketPath = socketPathFor(root);
   const lockPath = lockPathFor(root);
-  if (!(await isAlive(root))) {
+  const probe = await probePing(root);
+  if (probe.permissionError !== undefined) {
+    throw sandboxConnectError(root, probe.permissionError);
+  }
+  if (!probe.alive) {
     // A SIGKILLed daemon left its socket/lock behind. `stop` is the explicit
     // cleanup gesture, so remove them rather than making the next warm pay a
     // stale-lock eviction.

@@ -3,7 +3,7 @@
  * daemon request, except that `status` must NOT spawn a daemon.
  */
 import { canonicalRoot, repoRootFor, socketPathFor, validateExplicitRoot } from "../paths";
-import { requestOnce, requestWithRetry, stopDaemon } from "../daemonClient";
+import { extractPermissionError, requestOnce, requestWithRetry, stopDaemon } from "../daemonClient";
 import { parseLanguageFlag, VALID_LANGUAGE_FLAG_LIST } from "../language";
 import type { DaemonStatus, WarmEntry } from "../protocol";
 import type { CliEnvelope } from "../protocol";
@@ -103,27 +103,57 @@ export async function runStatus(opts: DaemonCommandOptions): Promise<DaemonOutco
   const root = opts.root !== undefined ? canonicalRoot(opts.root) : repoRootFor(process.cwd());
   const started = Date.now();
   const socketPath = socketPathFor(root);
+  const warnings: string[] = [];
   let result: DaemonStatus;
+  let permError: string | undefined;
   try {
     result = (await requestOnce(root, "status", undefined, 5000)) as DaemonStatus;
-  } catch {
-    // Never spawns. A stale socket is reported as stopped, not repaired here.
+  } catch (err) {
+    permError = extractPermissionError(err);
+    if (permError !== undefined) {
+      warnings.push(
+        `sandbox blocked connecting to c80d socket (${socketPath}): ${permError}; use c80 MCP tools in Antigravity`,
+      );
+    }
+    // Never spawns. A stale or blocked socket is reported as not reachable here.
     result = { running: false, socketPath };
   }
   const text = result.running
     ? `running pid=${result.pid} socket=${result.socketPath} extractors=${(result.extractors ?? []).length}`
-    : `stopped socket=${socketPath}`;
+    : permError !== undefined
+      ? `blocked (${permError}) socket=${socketPath}; use c80 MCP tools in Antigravity`
+      : `stopped socket=${socketPath}`;
   return {
     exitCode: EXIT_OK,
     text,
-    envelope: { ok: true, command: "status", result, meta: meta(root, started, opts.processStartMs) },
+    envelope: {
+      ok: true,
+      command: "status",
+      result,
+      meta: { ...meta(root, started, opts.processStartMs), warnings },
+    },
   };
 }
 
 export async function runStop(opts: DaemonCommandOptions): Promise<DaemonOutcome<{ stopped: boolean }>> {
   const root = opts.root !== undefined ? canonicalRoot(opts.root) : repoRootFor(process.cwd());
   const started = Date.now();
-  const wasRunning = await stopDaemon(root);
+  let wasRunning: boolean;
+  try {
+    wasRunning = await stopDaemon(root);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      exitCode: EXIT_REFUSAL,
+      text: `daemon-error: ${message}`,
+      envelope: {
+        ok: false,
+        command: "stop",
+        error: { code: "daemon-error", message },
+        meta: meta(root, started, opts.processStartMs),
+      },
+    };
+  }
   const result = { stopped: true };
   return {
     exitCode: EXIT_OK,

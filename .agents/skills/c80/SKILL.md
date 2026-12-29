@@ -69,6 +69,7 @@ Finds reads/writes of struct fields, enum variants, constants, types, and callab
 - `c80 stats [--root <dir>] [--actor <id>] [--since <iso|duration>] [--recent <n>] [--reset] [--json]`: in-memory daemon usage stats (never spawns `c80d`, never writes to disk). On `stats`, `--actor <id>` filters entries.
 - `c80 warm [--root <dir>] [--lang <id>] [--actor <id>]` / `c80 status [--root <dir>]` / `c80 stop [--root <dir>]`: start/pre-warm, inspect (`status` never spawns), or stop `c80d` (30-min default idle timeout, `C80_IDLE_MS`).
 - `c80 skill [--pointer] [--install [--target auto|all|claude|agents] [--dir <path>]] [--json]`: prints or installs `SKILL.md` (`--target` defaults to `auto`: detects `.claude`/`.agents` dirs, then `CLAUDE.md`/`AGENTS.md`, then agent env vars, else `all`; follows in-repo symlinks with dedup, refuses outside-workspace escapes).
+- `c80 antigravity <install|uninstall> [--dir <path>] [--json]` / `c80 mcp`: installs a native Antigravity plugin bundling the sandbox-safe stdio MCP server (`c80_*` MCP tools), rules, and skill so Antigravity keeps its terminal sandbox enabled on macOS, Linux, and Windows.
 
 ## Epistemic Honesty & C# Roslyn Setup
 

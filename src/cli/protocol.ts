@@ -160,6 +160,8 @@ export type CliCommand =
   | "body"
   | "pack"
   | "skill"
+  | "mcp"
+  | "antigravity"
   | "stats"
   | "warm"
   | "status"

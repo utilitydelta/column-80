@@ -17,6 +17,8 @@ import { runOutline } from "./commands/outline";
 import { runBody } from "./commands/body";
 import { runPack } from "./commands/pack";
 import { runSkill, type SkillInstallTarget } from "./commands/skill";
+import { runMcpServer } from "./commands/mcp";
+import { runAntigravity, type AntigravityAction } from "./commands/antigravity";
 import { runStats, tryRecordStat } from "./commands/stats";
 import { classifyTargetInput } from "./addressing";
 import { DEFAULT_FIND_BUDGET, DEFAULT_FIND_MAX_RESULTS, parseFindKindFilter } from "./findCore";
@@ -94,6 +96,8 @@ Commands:
   body <target...> [--lang <id>] [--no-doc] [--max-lines <n>] [--context <n>] [--budget <tokens>] [--raw] [--with-imports] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   pack <target> [--budget <tokens>] [--max-types <n>] [--max-lines <n>] [--max-callers <n>] [--context <n>] [--with-imports] [--no-shapes] [--no-reach] [--no-callers] [--no-tests] [--usages] [--root <dir>] [--actor <id>] [--wait-ready <ms>] [--no-wait] [--json]
   skill [--pointer] [--install [--target auto|all|claude|agents] [--dir <path>]] [--json]
+  antigravity <install|uninstall> [--dir <path>] [--json]
+  mcp
   stats [--root <dir>] [--actor <id>] [--since <iso|duration>] [--recent <n>] [--reset] [--json]
   warm [--root <dir>] [--lang <id>] [--actor <id>] [--json]
   status [--root <dir>] [--json]
@@ -465,6 +469,8 @@ const KNOWN_COMMANDS: readonly CliCommand[] = [
   "body",
   "pack",
   "skill",
+  "mcp",
+  "antigravity",
   "stats",
   "warm",
   "status",
@@ -1906,6 +1912,74 @@ async function main(): Promise<void> {
     const outcome = runSkill({
       mode: install ? "install" : pointer ? "pointer" : "print",
       target,
+      ...(dir !== undefined ? { dir } : {}),
+      processStartMs: PROCESS_START_MS,
+    });
+    if (json) {
+      process.stdout.write(`${JSON.stringify(outcome.envelope)}\n`);
+    } else if (outcome.exitCode !== EXIT_OK) {
+      process.stderr.write(`${outcome.text}\n`);
+    } else {
+      process.stdout.write(`${outcome.text}\n`);
+    }
+    process.exitCode = outcome.exitCode;
+    return;
+  }
+
+  if (command === "mcp") {
+    for (const arg of rest) {
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
+      await emitUsageError("mcp", `unknown option ${arg}`, json);
+      return;
+    }
+    process.exitCode = await runMcpServer();
+    return;
+  }
+
+  if (command === "antigravity") {
+    let action: AntigravityAction | undefined;
+    let dir: string | undefined;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--help" || arg === "-h") {
+        process.stdout.write(`${USAGE}\n`);
+        process.exitCode = EXIT_OK;
+        return;
+      }
+      if (arg === "--json") {
+        continue;
+      }
+      const opt = parseValueOption(rest, i, ["--dir"]);
+      if (opt !== undefined) {
+        if ("error" in opt) {
+          await emitUsageError("antigravity", opt.error, json);
+          return;
+        }
+        dir = opt.value;
+        i = opt.nextIndex;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        await emitUsageError("antigravity", `unknown option ${arg}`, json);
+        return;
+      }
+      if (action === undefined && (arg === "install" || arg === "uninstall")) {
+        action = arg;
+        continue;
+      }
+      await emitUsageError("antigravity", `expected 'install' or 'uninstall', got '${arg}'`, json);
+      return;
+    }
+    if (action === undefined) {
+      await emitUsageError("antigravity", "antigravity needs an action: install or uninstall", json);
+      return;
+    }
+    const outcome = runAntigravity({
+      action,
       ...(dir !== undefined ? { dir } : {}),
       processStartMs: PROCESS_START_MS,
     });
