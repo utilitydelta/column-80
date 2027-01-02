@@ -119,7 +119,7 @@ knock politely and carry good references.
 ### No object-oriented world modeling
 
 Mike Acton's CppCon 2014 talk (transcript at
-`~/work/utilitydelta/personal/talks/Mike-Acton-data-driven-design.txt`) names the three
+mike-acton-data-oriented-design.txt names the three
 lies: that software is a platform, that code should be designed around a model of the
 world, and that code is more important than data. The second lie is the one that ruins
 functions. World modeling says a chair is a chair, so `Chair` gets a class; the reality is
